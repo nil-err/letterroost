@@ -98,9 +98,15 @@ private struct LoginCookie: Codable {
         return HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: site.base).first
     }
 
+    static func keychainService(bundleIdentifier: String?) -> String {
+        guard let identifier = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !identifier.isEmpty else { return "org.example.letterroost.ios.websession" }
+        return identifier + ".websession"
+    }
+
     private static var key: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "org.teyvat.letterroost.websession",
+         kSecAttrService as String: keychainService(bundleIdentifier: Bundle.main.bundleIdentifier),
          kSecAttrAccount as String: "active"]
     }
 
