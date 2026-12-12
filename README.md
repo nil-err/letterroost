@@ -6,7 +6,7 @@ LetterRoost 是单用户自托管邮件服务。你可以在 Web 中接入多个
 
 服务端与 Web 仓库为 `nil-err/letterroost`，Go 模块为 `github.com/nil-err/letterroost`。为兼容已有实例，命令仍为 `mailhub`，数据文件名、`MAILHUB_*` 配置、MCP 服务标识和 `X-MailHub-*` Webhook 签名头保持不变。请保留原有主密钥和数据目录。
 
-[v0.2.0 已在 GitHub 发布](https://github.com/nil-err/letterroost/releases/tag/v0.2.0)，提供 Linux amd64 和 arm64 服务端镜像以及 iOS 客户端源码。v0.2.1 的计划改动见[版本记录](CHANGELOG.md)。
+[v0.2.0 已在 GitHub 发布](https://github.com/nil-err/letterroost/releases/tag/v0.2.0)，提供 Linux amd64 和 arm64 服务端镜像以及 iOS 客户端源码。v0.2.2 的计划改动见[版本记录](CHANGELOG.md)。
 
 请先阅读[安装、备份与升级](INSTALL.md)、[安全说明](SECURITY.md)和[贡献指南](CONTRIBUTING.md)。
 
