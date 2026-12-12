@@ -32,10 +32,12 @@ func runBackupDB(args []string, stdout, stderr io.Writer) int {
 
 	dataDir := strings.TrimSpace(os.Getenv("MAILHUB_DATA_DIR"))
 	var outputPath string
+	var overwrite bool
 	keep := db.DefaultSnapshotKeep
 
 	fs.StringVar(&dataDir, "data-dir", dataDir, "Path to LetterRoost data directory (env MAILHUB_DATA_DIR)")
 	fs.StringVar(&outputPath, "output", "", "Optional explicit output path for the SQLite snapshot")
+	fs.BoolVar(&overwrite, "overwrite", false, "Allow replacing an existing regular file specified by --output")
 	fs.IntVar(&keep, "keep", keep, "Number of recent managed snapshots to retain in db/snapshots (when --output is omitted)")
 
 	if err := fs.Parse(args); err != nil {
@@ -55,9 +57,15 @@ func runBackupDB(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if overwrite && strings.TrimSpace(outputPath) == "" {
+		fmt.Fprintln(stderr, "error: --overwrite requires --output")
+		return 2
+	}
+
 	res, err := db.BackupDatabase(context.Background(), db.BackupOptions{
 		DataDir:    dataDir,
 		OutputPath: outputPath,
+		Overwrite:  overwrite,
 		Keep:       keep,
 	})
 	if err != nil {

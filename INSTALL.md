@@ -70,8 +70,8 @@ mkdir backup
 cp -a trial-data/archive trial-data/collections trial-data/drafts backup/
 ```
 
-2. 确认输出含 `integrity=ok`。快照只包含 SQLite。核验所有文件数量、大小与 SHA-256，另存运行版本、配置和加密保护的密钥备份。保留原实例。
-3. 在隔离、禁止外联的环境恢复到空目录，不带入旧数据库的 WAL 或 SHM 文件。注入匹配的配置及密钥。**有实验设备的 v6 或 v7 恢复副本必须在验密后、启动前执行下方失效步骤。**
+2. 确认输出含 `integrity=ok`。v0.2.1 起，`backup-db --output` 默认拒绝已有目标。确认需要替换已有普通文件时，再显式传入 `--overwrite`。快照只包含 SQLite。核验所有文件数量、大小与 SHA-256，另存运行版本、配置和加密保护的密钥备份。保留原实例。
+3. 在隔离、禁止外联的环境恢复到空目录，不带入旧数据库的 WAL 或 SHM 文件。注入匹配的配置及密钥。**有实验设备的 v6 及更新版本恢复副本必须在验密后、启动前执行下方失效步骤。**
 
 ```sh
 set -e
@@ -80,7 +80,7 @@ mkdir restored restored/db
 cp -a backup/mailhub.sqlite restored/db/
 cp -a backup/archive backup/collections backup/drafts restored/
 ./mailhub check-master-key --data-dir ./restored || exit $?
-# 恢复 v6 或 v7 副本时先执行。仅对已核实的恢复副本操作，切勿指向原库或原备份。
+# 恢复 v6 及更新版本的副本时先执行。仅对已核实的恢复副本操作，切勿指向原库或原备份。
 # v5 及以前没有持久设备，跳过下面两行。
 counts=$(sqlite3 -bail ./restored/db/mailhub.sqlite < internal/clientapi/reset-after-restore.sql) || exit 1
 test "$counts" = '0|0|0' || exit 1
@@ -99,9 +99,9 @@ test "$counts" = '0|0|0' || exit 1
 
 实验副本按上述流程停机、备份、验密、清授权并核对计数。在启动副本前放回实验 TLS 证书和私钥，保留原回环地址、端口及注册参数。将步骤 3 的普通启动命令换成实验命令，健康检查使用同端口 HTTPS 并仅在本次进程信任实验自签证书。实验模式不提供普通 Web 收发、账号管理、MCP 或 Webhook 路由。自动回归检查原件、快照和模拟发送记录。常规实例仍需单独完成步骤 4 的全部检查。
 
-## SQLite v7 与实验设备恢复
+## SQLite 迁移与实验设备恢复
 
-用旧版本对升级前的库执行备份和验证。新版只读结构检查和快照验证要求至少 v7，不能用它们直接验证 v5 或 v6。独立的 `check-master-key` 不迁移数据库。可在停机副本用 `sqlite3 -readonly ./restored/db/mailhub.sqlite 'SELECT max(version) FROM schema_migrations'` 核对版本。新版首次可写打开会按需追加迁移 6 `client_device_grants` 和迁移 7 `web_authenticator`，即使实验接口关闭也会建表。v5 的进程内设备需重新授权。
+用旧版本对升级前的库执行备份和验证。新版只读结构检查和快照验证要求至少 v7，不能用它们直接验证 v5 或 v6。独立的 `check-master-key` 不迁移数据库。可在停机副本用 `sqlite3 -readonly ./restored/db/mailhub.sqlite 'SELECT max(version) FROM schema_migrations'` 核对版本。新版首次可写打开会按需追加迁移 6 `client_device_grants` 和迁移 7 `web_authenticator`，即使实验接口关闭也会建表。v0.2.1 追加迁移 8，为按草稿查找发送记录建立索引。v7 快照仍可只读验证。v5 的进程内设备需重新授权。
 
 **恢复旧快照会回退撤销和轮换记录。** 单靠库内数据无法辨别正常重启与快照回退。使用上面的 SQLite 命令清除恢复副本全部实验设备，外键级联清除旧刷新令牌摘要和增量游标。要求命令成功且三项计数均为零，否则保持离线。脚本不改邮件、草稿或模拟发送记录。正常重启不要运行该脚本。恢复演练时复查旧访问令牌返回 401、旧刷新令牌返回 invalid_grant，重新授权后旧游标返回 410，再重建快照并核对发送记录。不要依据旧快照自动重发。此流程只处理 Client API，其他身份与密钥按各自恢复流程处理。
 

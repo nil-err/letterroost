@@ -4,11 +4,13 @@
 
 LetterRoost 是单用户自托管邮件服务。你可以在 Web 中接入多个邮箱、搜索本地归档、按目录整理邮件并确认发送草稿。原信以独立的 `.eml` 文件保存。移除处理目录中的条目只会移除目录关联，归档原件仍保留。
 
-服务端与 Web 仓库为 `nil-err/letterroost`，Go 模块为 `github.com/nil-err/letterroost`。为兼容已有实例，命令仍为 `mailhub`，数据文件名、`MAILHUB_*` 配置、MCP 服务标识和 `X-MailHub-*` Webhook 签名头保持不变。请保留原有主密钥和数据目录。候选版本尚未完成分发审核。
+服务端与 Web 仓库为 `nil-err/letterroost`，Go 模块为 `github.com/nil-err/letterroost`。为兼容已有实例，命令仍为 `mailhub`，数据文件名、`MAILHUB_*` 配置、MCP 服务标识和 `X-MailHub-*` Webhook 签名头保持不变。请保留原有主密钥和数据目录。
 
-请先阅读[安装、备份与升级](INSTALL.md)、[安全说明](SECURITY.md)、[贡献指南](CONTRIBUTING.md)和[候选版本说明](CHANGELOG.md)。
+[v0.2.0 已在 GitHub 发布](https://github.com/nil-err/letterroost/releases/tag/v0.2.0)，提供 Linux amd64 和 arm64 服务端镜像以及 iOS 客户端源码。v0.2.1 的计划改动见[版本记录](CHANGELOG.md)。
 
-## iOS 主客户端 0.2.0 (3)
+请先阅读[安装、备份与升级](INSTALL.md)、[安全说明](SECURITY.md)和[贡献指南](CONTRIBUTING.md)。
+
+## iOS 主客户端
 
 [信巢 iOS](ios/README.md) 使用普通 `mailhub serve` 模式。输入 Web 站点的 HTTPS 基址，在系统网页完成同站登录。应用通过 `/api/mobile/authorize` 和 `/api/mobile/exchange` 建立会话，之后与 Web 共用同站 `/api/` 接口。请配套构建服务端和 Web。
 
@@ -20,6 +22,7 @@ LetterRoost 是单用户自托管邮件服务。你可以在 Web 中接入多个
 
 ```sh
 (cd web && npm ci --ignore-scripts && npm test && npm run lint && npm run build)
+go vet ./...
 go test -p 1 -race -count=1 ./cmd/... ./internal/... ./web
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -o mailhub ./cmd/mailhub
 ./mailhub help

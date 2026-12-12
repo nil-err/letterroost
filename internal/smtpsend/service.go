@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/db"
 	"github.com/nil-err/letterroost/internal/mimeparse"
@@ -176,6 +177,14 @@ func (s *Service) WaitBackground() {
 // SendDraft validates, sends, and archives an existing draft, then atomically removes the draft
 // and cleans up its temporary attachment files on disk. Supports idempotencyKey to prevent double sends.
 func (s *Service) SendDraft(ctx context.Context, draftID, idempotencyKey string) (*SendResult, error) {
+	return s.SendReviewedDraft(ctx, draftID, idempotencyKey, "")
+}
+
+var ErrDraftContentChanged = errors.New("draft changed; reopen and review it before sending")
+
+// SendReviewedDraft binds a new delivery to the draft and attachment metadata
+// the editor reviewed. A retry of an existing delivery only recovers its status.
+func (s *Service) SendReviewedDraft(ctx context.Context, draftID, idempotencyKey, expectedDigest string) (*SendResult, error) {
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
 
 	// Fast-path: inspect existing idempotency state (even after draft deletion!) BEFORE loading draft or dialing SMTP.
@@ -192,13 +201,32 @@ func (s *Service) SendDraft(ctx context.Context, draftID, idempotencyKey string)
 		}
 	}
 
-	draft, err := db.GetDraftByID(ctx, s.store.DB(), draftID)
-	if err != nil {
-		return nil, err
+	if existing, err := db.GetActiveDraftSend(ctx, s.store.DB(), draftID); err == nil {
+		if res, handled, herr := s.handleExistingIdempotency(ctx, existing); handled {
+			return res, herr
+		}
+	} else if !errors.Is(err, db.ErrNotFound) {
+		return nil, fmt.Errorf("check draft delivery status: %w", err)
 	}
-	draftAtts, err := db.ListDraftAttachments(ctx, s.store.DB(), draft.ID)
-	if err != nil {
-		return nil, fmt.Errorf("load draft attachments: %w", err)
+
+	var draft *db.Draft
+	var draftAtts []*db.DraftAttachment
+	if err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		draft, err = db.GetDraftByID(ctx, tx, draftID)
+		if err != nil {
+			return err
+		}
+		draftAtts, err = db.ListDraftAttachments(ctx, tx, draft.ID)
+		if err != nil {
+			return fmt.Errorf("load draft attachments: %w", err)
+		}
+		if expectedDigest != "" && db.ComputeDraftContentDigest(draft, draftAtts) != expectedDigest {
+			return ErrDraftContentChanged
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	req := SendRequest{
@@ -421,6 +449,10 @@ func (s *Service) executePreparedSend(ctx context.Context, p preparedSend) (*Sen
 	resolvedFrom := p.resolvedFrom
 	draftID := p.draftID
 	idemKey := p.idempotencyKey
+	// Draft sends must record delivery even when the client omits a request key.
+	if idemKey == "" && draftID != "" {
+		idemKey = "draft-send-" + uuid.NewString()
+	}
 
 	// 3) Compose complete RFC 5322 MIME byte stream (strictly rejecting CRLF injection & guaranteeing zero Bcc header).
 	now := s.now().UTC()
@@ -518,11 +550,15 @@ func (s *Service) executePreparedSend(ctx context.Context, p preparedSend) (*Sen
 	//      local Sent archival so a subsequent archive failure can NEVER fall back to 'failed' or re-send SMTP.
 	bccJSON := mimeparse.FormatAddressesJSON(composed.BCC)
 	if idemKey != "" {
-		if merr := db.MarkSendDeliveredPendingArchive(
-			ctx, s.store.DB(), idemKey,
+		// The SMTP result outlives a closed editor or HTTP connection.
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		merr := db.MarkSendDeliveredPendingArchive(
+			recordCtx, s.store.DB(), idemKey,
 			composed.EnvelopeFrom, composed.MessageID, stagedTmpPath, bccJSON,
 			composed.Date, s.now().UTC(),
-		); merr != nil {
+		)
+		cancel()
+		if merr != nil {
 			s.logger.Warn("smtp DATA succeeded but failed to persist delivered_pending_archive marker",
 				"draft_id", draftID, "error_type", fmt.Sprintf("%T", merr))
 		}
@@ -547,7 +583,7 @@ func (s *Service) executePreparedSend(ctx context.Context, p preparedSend) (*Sen
 	})
 	if err != nil {
 		// Mail was ALREADY delivered over SMTP; NEVER mark idempotency 'failed'!
-		// Keep 'delivered_pending_archive' and staged tmp file so retry with same idempotency_key recovers archival only.
+		// Keep the delivery record and staged tmp file so retry recovers archival only.
 		if idemKey != "" {
 			_ = db.UpdateSendPendingArchiveError(ctx, s.store.DB(), idemKey, "sent via smtp but local archive failed: "+err.Error(), s.now().UTC())
 		}
@@ -574,6 +610,7 @@ func (s *Service) executePreparedSend(ctx context.Context, p preparedSend) (*Sen
 	if err != nil {
 		s.logger.Warn("sent message archived but post-send draft/idempotency finalize failed",
 			"message_id", sentMsg.ID, "draft_id", draftID, "error_type", fmt.Sprintf("%T", err))
+		return nil, fmt.Errorf("%w: finalize archived send: %v", ErrSentArchivePending, err)
 	}
 
 	// 9) Clean up staged tmp file and temporary draft attachment directory on disk (never touches archive/).
@@ -747,6 +784,7 @@ func (s *Service) recoverPendingSentArchive(ctx context.Context, rec *db.SendIde
 	}); err != nil {
 		s.logger.Warn("recovered Sent archive but post-send draft/idempotency finalize failed",
 			"message_id", sentMsg.ID, "draft_id", latest.DraftID, "error_type", fmt.Sprintf("%T", err))
+		return nil, fmt.Errorf("%w: finalize recovered send: %v", ErrSentArchivePending, err)
 	}
 
 	if latest.PendingArchiveTmpPath != "" && s.storage != nil {

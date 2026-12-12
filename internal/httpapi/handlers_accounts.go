@@ -354,23 +354,49 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
-		// P0-4: Detect any attempt to rebind remote mailbox identity (email, imap_host, provider_type).
 		newEmail := strings.TrimSpace(req.Email)
 		newIMAPHost := strings.TrimSpace(req.IMAPHost)
+		newSMTPHost := strings.TrimSpace(req.SMTPHost)
 		newProvider := strings.TrimSpace(req.ProviderType)
+		newAuthType := strings.TrimSpace(req.AuthType)
 
-		identityChanged := false
-		if newEmail != "" && existing.Email != "" && !strings.EqualFold(newEmail, existing.Email) {
-			identityChanged = true
-		}
-		if newIMAPHost != "" && existing.IMAPHost != "" && !strings.EqualFold(newIMAPHost, existing.IMAPHost) {
-			identityChanged = true
-		}
-		if newProvider != "" && existing.ProviderType != "" && !strings.EqualFold(newProvider, existing.ProviderType) {
-			identityChanged = true
+		identityChanged := (newEmail != "" && !strings.EqualFold(newEmail, existing.Email)) ||
+			(newIMAPHost != "" && !strings.EqualFold(newIMAPHost, existing.IMAPHost)) ||
+			(req.IMAPPort > 0 && req.IMAPPort != existing.IMAPPort) ||
+			(newProvider != "" && !strings.EqualFold(newProvider, existing.ProviderType)) ||
+			(newAuthType != "" && newAuthType != existing.AuthType)
+		smtpEndpointChanged := (newSMTPHost != "" && !strings.EqualFold(newSMTPHost, existing.SMTPHost)) ||
+			(req.SMTPPort > 0 && req.SMTPPort != existing.SMTPPort)
+
+		username := strings.TrimSpace(req.Username)
+		if req.Password != "" {
+			if s.cipher == nil {
+				return errors.New("credential cipher not configured")
+			}
+			currentUsername := strings.TrimSpace(existing.Email)
+			if existing.EncryptedCredentials != "" {
+				creds, err := s.cipher.DecryptCredentials(existing.EncryptedCredentials)
+				if err != nil {
+					return fmt.Errorf("read current login identity: %w", err)
+				}
+				if stored := strings.TrimSpace(creds.Username); stored != "" {
+					currentUsername = stored
+				}
+			} else if msgCount > 0 && existing.SyncStatus == "disabled" {
+				// Disabling used to clear the credentials, including the login name.
+				// With no stored binding, there is no way to verify a proposed login.
+				return errAccountIdentityLocked
+			}
+			if username == "" {
+				username = currentUsername
+				if identityChanged && newEmail != "" && strings.EqualFold(currentUsername, existing.Email) {
+					username = newEmail
+				}
+			}
+			identityChanged = identityChanged || username != currentUsername
 		}
 
-		if identityChanged && msgCount > 0 {
+		if (identityChanged || smtpEndpointChanged) && msgCount > 0 {
 			return errAccountIdentityLocked
 		}
 
@@ -393,14 +419,14 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		if req.IMAPPort > 0 {
 			existing.IMAPPort = req.IMAPPort
 		}
-		if req.SMTPHost != "" {
-			existing.SMTPHost = strings.TrimSpace(req.SMTPHost)
+		if newSMTPHost != "" {
+			existing.SMTPHost = newSMTPHost
 		}
 		if req.SMTPPort > 0 {
 			existing.SMTPPort = req.SMTPPort
 		}
-		if req.AuthType != "" {
-			existing.AuthType = strings.TrimSpace(req.AuthType)
+		if newAuthType != "" {
+			existing.AuthType = newAuthType
 		}
 		if req.Sensitivity != "" {
 			existing.Sensitivity = strings.TrimSpace(req.Sensitivity)
@@ -449,13 +475,6 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 
 		// Only replace credentials when a new password is explicitly supplied.
 		if req.Password != "" {
-			if s.cipher == nil {
-				return errors.New("credential cipher not configured")
-			}
-			username := strings.TrimSpace(req.Username)
-			if username == "" {
-				username = existing.Email
-			}
 			enc, err := s.cipher.EncryptCredentials(&crypto.AccountCredentials{
 				Username: username,
 				Password: req.Password,
@@ -483,7 +502,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, errAccountIdentityLocked) {
 			writeJSON(w, http.StatusConflict, map[string]any{
-				"error":         "cannot change email, imap_host, or provider_type on an account with archived messages; create a new account instead",
+				"error":         "cannot change or verify the login identity or mail endpoint on an account with archived messages; create a new account instead",
 				"message_count": msgCount,
 			})
 			return

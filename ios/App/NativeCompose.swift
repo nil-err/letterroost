@@ -356,6 +356,9 @@ struct NativeCompose: View {
         Task { @MainActor in
             defer { progress = nil }
             do { try await action() }
+            catch WebError.response(409) {
+                problem = "草稿或附件已在其他位置变更。请先复制未保存的文字，再从草稿箱重新打开核对。"
+            }
             catch { problem = error.localizedDescription }
         }
     }
@@ -425,7 +428,8 @@ struct NativeCompose: View {
             endpoint += "/" + (try path(draft.id))
         }
         let body = try fields.payload(original: draft)
-        let data = try await session.request(endpoint, method: draft == nil ? "POST" : "PUT", body: body)
+        let data = try await session.request(endpoint, method: draft == nil ? "POST" : "PUT", body: body,
+                                             draftDigest: draft?.content_digest)
         let result = try JSONDecoder().decode(DraftResponse.self, from: data).draft
         let reviewedFiles = Set((draft?.attachments ?? []).map(\.id))
         draft = result
@@ -440,7 +444,10 @@ struct NativeCompose: View {
         let current = try await save()
         let endpoint = "/api/drafts/\(try path(current.id))/send"
         // The same draft keeps its key even after closing and reopening the composer.
-        let body = try JSONEncoder().encode(["idempotency_key": "ios-draft-" + current.id])
+        let body = try JSONEncoder().encode([
+            "idempotency_key": "ios-draft-" + current.id,
+            "expected_content_digest": current.content_digest,
+        ])
         do {
             let result = try await session.request(endpoint, method: "POST", body: body)
             guard try JSONDecoder().decode(SendResponse.self, from: result).sent else {
@@ -463,7 +470,8 @@ struct NativeCompose: View {
                 try Self.multipart(url, boundary: boundary)
             }.value
             let data = try await session.request(endpoint, method: "POST", body: body,
-                                                 contentType: "multipart/form-data; boundary=\(boundary)")
+                                                 contentType: "multipart/form-data; boundary=\(boundary)",
+                                                 draftDigest: draft?.content_digest)
             let response = try JSONDecoder().decode(UploadResponse.self, from: data)
             draft?.attachments.append(response.attachment)
             draft?.content_digest = response.content_digest
@@ -474,7 +482,7 @@ struct NativeCompose: View {
         guard let draft else { return }
         try await verify(draft)
         let endpoint = "/api/drafts/\(try path(draft.id))/attachments/\(try path(file.id))"
-        let data = try await session.request(endpoint, method: "DELETE")
+        let data = try await session.request(endpoint, method: "DELETE", draftDigest: draft.content_digest)
         let response = try JSONDecoder().decode(RemovalResponse.self, from: data)
         guard response.deleted else { throw ComposeProblem("未能移除附件。") }
         self.draft?.attachments.removeAll { $0.id == file.id }

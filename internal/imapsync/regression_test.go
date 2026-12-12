@@ -28,6 +28,14 @@ import (
 // the real goIMAPSession.FetchRawPeek + go-imap/v2 LiteralReader against wire-level faults.
 func runWireFetchServer(t *testing.T, onFetch func(tag string, w io.Writer)) (*goIMAPSession, func()) {
 	t.Helper()
+	return runWireFetchCommands(t, func(tag, _ string, w io.Writer) bool {
+		onFetch(tag, w)
+		return false
+	})
+}
+
+func runWireFetchCommands(t *testing.T, onFetch func(tag, command string, w io.Writer) bool) (*goIMAPSession, func()) {
+	t.Helper()
 	clientConn, serverConn := net.Pipe()
 
 	done := make(chan struct{})
@@ -49,9 +57,10 @@ func runWireFetchServer(t *testing.T, onFetch func(tag string, w io.Writer)) (*g
 			tag := parts[0]
 			upper := strings.ToUpper(parts[1])
 			switch {
-			case strings.HasPrefix(upper, "UID FETCH"):
-				onFetch(tag, serverConn)
-				return
+			case strings.HasPrefix(upper, "UID FETCH "), strings.HasPrefix(upper, "FETCH "):
+				if !onFetch(tag, upper, serverConn) {
+					return
+				}
 			case strings.HasPrefix(upper, "LOGOUT"):
 				_, _ = io.WriteString(serverConn, "* BYE\r\n"+tag+" OK Logout\r\n")
 				return
@@ -164,6 +173,54 @@ func TestP01FetchRawPeekDeliversExactVerifiedBytesOnOK(t *testing.T) {
 	}
 	if got != fullBody || !gotFlagged {
 		t.Fatalf("unexpected fetched payload or flags: flagged=%v len=%d want=%d", gotFlagged, len(got), len(fullBody))
+	}
+}
+
+func TestFetchRawPeekBodyBeforeUIDAndFlags(t *testing.T) {
+	fullBody := syntheticRawEmail("<out-of-order@example.invalid>", "sender@example.invalid", "recipient@example.invalid", "Fixture", "Exact bytes")
+	for _, tc := range []struct {
+		name     string
+		wrongUID bool
+	}{{name: "matching UID"}, {name: "sequence reassigned", wrongUID: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, cleanup := runWireFetchCommands(t, func(tag, command string, w io.Writer) bool {
+				switch {
+				case strings.HasPrefix(command, "UID FETCH 9 ") && !strings.Contains(command, "BODY.PEEK[]"):
+					_, _ = fmt.Fprintf(w, "* 4 FETCH (UID 9)\r\n%s OK lookup\r\n", tag)
+				case strings.HasPrefix(command, "UID FETCH 9 "), strings.HasPrefix(command, "FETCH 4 "):
+					uid := 9
+					if tc.wrongUID && strings.HasPrefix(command, "FETCH ") {
+						uid = 10
+					}
+					_, _ = fmt.Fprintf(w, "* 4 FETCH (BODY[] {%d}\r\n%s UID %d FLAGS (\\Seen \\Flagged) INTERNALDATE \"12-Dec-2026 10:30:00 +0000\")\r\n%s OK complete\r\n", len(fullBody), fullBody, uid, tag)
+				default:
+					t.Errorf("unexpected command %q", command)
+					return false
+				}
+				return true
+			})
+			defer cleanup()
+			called := false
+			err := sess.FetchRawPeek(context.Background(), 9, func(meta MessageMeta, raw io.Reader) error {
+				called = true
+				got, err := io.ReadAll(raw)
+				if err != nil {
+					return err
+				}
+				if string(got) != fullBody || meta.UID != 9 || !meta.Seen || !meta.Flagged ||
+					!meta.InternalDate.Equal(time.Date(2026, 12, 12, 10, 30, 0, 0, time.UTC)) {
+					t.Errorf("unexpected literal or metadata: bytes=%d meta=%+v", len(got), meta)
+				}
+				return nil
+			})
+			if tc.wrongUID {
+				if called || err == nil || !strings.Contains(err.Error(), "UID mismatch") {
+					t.Fatalf("wrong UID was not explicitly rejected: called=%v err=%v", called, err)
+				}
+			} else if !called || err != nil {
+				t.Fatalf("body-first delivery: called=%v err=%v", called, err)
+			}
+		})
 	}
 }
 

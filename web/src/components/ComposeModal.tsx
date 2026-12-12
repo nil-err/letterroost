@@ -125,6 +125,7 @@ export function ComposeModal({
 
   const [subject, setSubject] = useState('')
   const [textBody, setTextBody] = useState('')
+  const htmlBody = initialDraft?.html_body || ''
   const [replyToMessageId, setReplyToMessageId] = useState('')
   const [inReplyTo, setInReplyTo] = useState('')
   const [references, setReferences] = useState<string[]>([])
@@ -359,6 +360,7 @@ export function ComposeModal({
       bcc: resolvedBcc,
       subject,
       text_body: textBody,
+      html_body: htmlBody,
       reply_to_message_id: replyToMessageId,
       in_reply_to: inReplyTo,
       references,
@@ -379,6 +381,7 @@ export function ComposeModal({
     resolvedBcc,
     subject,
     textBody,
+    htmlBody,
     replyToMessageId,
     inReplyTo,
     references,
@@ -404,7 +407,7 @@ export function ComposeModal({
         try {
           let savedDraft: DraftDTO
           if (curDraftId) {
-            const res = await api.updateDraft(curDraftId, payload)
+            const res = await api.updateDraft(curDraftId, payload, contentDigestRef.current)
             savedDraft = res.draft
           } else {
             const res = await api.createDraft(payload)
@@ -512,16 +515,12 @@ export function ComposeModal({
       if (!activeId) return
 
       for (const file of files) {
-        const res = await api.uploadDraftAttachment(activeId, file)
+        const res = await api.uploadDraftAttachment(activeId, file, contentDigestRef.current)
         setDraftAttachments((prev) => [...prev, res.attachment])
-        if (res.content_digest) {
-          contentDigestRef.current = res.content_digest
-        } else {
-          contentDigestRef.current = ''
-        }
+        contentDigestRef.current = res.content_digest
+        setMcpApproval(null)
+        onDraftChanged()
       }
-      setMcpApproval(null)
-      onDraftChanged()
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : '上传附件失败'
       setErrorMsg(msg)
@@ -532,15 +531,18 @@ export function ComposeModal({
   }
 
   const handleRemoveDraftAttachment = async (att: DraftAttachmentDTO) => {
-    if (!draftId) return
+    if (!draftId || uploading) return
+    setUploading(true)
     try {
-      const res = await api.deleteDraftAttachment(draftId, att.id)
+      const res = await api.deleteDraftAttachment(draftId, att.id, contentDigestRef.current)
       setDraftAttachments((prev) => prev.filter((a) => a.id !== att.id))
       contentDigestRef.current = res.content_digest || ''
       setMcpApproval(null)
       onDraftChanged()
     } catch (err) {
       onNotify(err instanceof ApiError ? err.message : '移除附件失败', true)
+    } finally {
+      setUploading(false)
     }
   }
 
@@ -582,43 +584,20 @@ export function ComposeModal({
     sendingRef.current = true
     setSending(true)
     try {
-      // Wait for any in-flight auto-save before deciding draft vs direct send to prevent orphan drafts.
       if (savingPromiseRef.current) {
         await savingPromiseRef.current
       }
-      const idemKey = idempotencyKeyRef.current
-      let res: SendResultResponse
-      if (draftIdRef.current || draftId || draftAttachments.length > 0) {
-        // Ensure latest edits are saved to the draft before sending.
-        const saved = await persistDraft(false, true)
-        if (!saved?.id) {
-          sendingRef.current = false
-          setSending(false)
-          return
-        }
-        res = await api.sendDraft(saved.id, idemKey)
-      } else {
-        res = await api.sendDirect({
-          account_id: accountId,
-          from_address: fromAddress.trim(),
-          from_name: fromName.trim(),
-          reply_to: replyTo.trim(),
-          to: toList,
-          cc: ccList,
-          bcc: bccList,
-          subject,
-          text_body: textBody,
-          in_reply_to: inReplyTo,
-          references,
-          forward_source_message_id: forwardSourceMessageId,
-          forward_attachment_ids: pendingForwardAtts.map((a) => a.id),
-          idempotency_key: idemKey,
-        })
+      // Persist every send as a draft so its delivery can be recovered after reopening.
+      const saved = await persistDraft(false, true)
+      if (!saved?.id || !saved.contentDigest) return
+      if (editVersionRef.current !== lastSavedVersionRef.current) {
+        throw new Error('草稿在保存期间已变更，请核对后再发送。')
       }
+      const res = await api.sendDraft(saved.id, idempotencyKeyRef.current, saved.contentDigest)
       onSent(res)
       onClose()
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : '发送邮件失败'
+      const msg = err instanceof Error ? err.message : '发送邮件失败'
       setErrorMsg(msg)
       onNotify(msg, true)
     } finally {
@@ -650,7 +629,11 @@ export function ComposeModal({
         targetId = saved.id
         expectedDigest = saved.contentDigest
       }
+      const approvedVersion = editVersionRef.current
       const res = await api.approveDraftMCPSend(targetId, expectedDigest, 15)
+      if (editVersionRef.current !== approvedVersion || contentDigestRef.current !== expectedDigest) {
+        throw new Error('草稿在审批期间已变更，请核对后重新签发令牌。')
+      }
       setMcpApproval(res)
       setCopiedApprovalToken(false)
       onDraftChanged()
@@ -1002,6 +985,15 @@ export function ComposeModal({
                   className="w-full px-3 py-2 text-sm border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8] leading-relaxed resize-y"
                 />
               </div>
+
+              {htmlBody && (
+                <div>
+                  <div className="mb-1 text-[11px] font-medium text-[#667085]">HTML 正文源码（随邮件发送）</div>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[#D0D5DD] p-2 text-xs">
+                    {htmlBody}
+                  </pre>
+                </div>
+              )}
 
               {/* Attachments */}
               {(draftAttachments.length > 0 || pendingForwardAtts.length > 0) && (

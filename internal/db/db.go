@@ -116,7 +116,8 @@ func Open(ctx context.Context, path string) (*Store, error) {
 // It validates schema compatibility and returns ErrIncompatibleSchema if the existing database
 // does not contain the expected LetterRoost tables and migration level.
 func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
-	return openReadOnly(ctx, path, migrations[len(migrations)-1].Version)
+	// Migration 8 adds an index only. Existing v7 snapshots remain readable.
+	return openReadOnly(ctx, path, 7)
 }
 
 // OpenClientSource reads v5 mail without installing the v6 grant tables.

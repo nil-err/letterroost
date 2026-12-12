@@ -524,6 +524,26 @@ WHERE idempotency_key = ?`, key)
 	return &rec, nil
 }
 
+// GetActiveDraftSend finds the delivery state even when the caller changes keys
+// or the sent draft has already been deleted. Old databases can contain more
+// than one delivery for a draft. Prefer recovering a pending archive.
+func GetActiveDraftSend(ctx context.Context, q DBTX, draftID string) (*SendIdempotencyRecord, error) {
+	var key string
+	err := q.QueryRowContext(ctx, `
+SELECT idempotency_key FROM send_idempotency
+WHERE draft_id = ? AND draft_id != '' AND status != 'failed'
+ORDER BY CASE status WHEN 'delivered_pending_archive' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END,
+         created_at, idempotency_key
+LIMIT 1`, draftID).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return GetSendIdempotency(ctx, q, key)
+}
+
 // ClaimSendIdempotency atomically claims key in 'sending' state.
 // If key is already 'sending', 'delivered_pending_archive', 'delivery_uncertain', or 'sent',
 // it returns (existing, false, nil) without modifying state — preventing duplicate SMTP delivery.
@@ -536,9 +556,20 @@ func ClaimSendIdempotency(ctx context.Context, s *Store, key, accountID, draftID
 	var existing *SendIdempotencyRecord
 	var claimed bool
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		if draftID != "" {
+			rec, err := GetActiveDraftSend(ctx, tx, draftID)
+			if err == nil {
+				existing = rec
+				return nil
+			}
+			if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+		}
+
 		rec, err := GetSendIdempotency(ctx, tx, key)
 		if err == nil {
-			if rec.Status == SendIdempotencyFailed {
+			if rec.Status == SendIdempotencyFailed && rec.AccountID == accountID && rec.DraftID == draftID {
 				res, uerr := tx.ExecContext(ctx, `
 UPDATE send_idempotency
 SET account_id = ?, draft_id = ?, status = ?, message_id = '',

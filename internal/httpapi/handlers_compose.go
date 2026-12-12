@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -17,7 +18,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nil-err/letterroost/internal/db"
-	"github.com/nil-err/letterroost/internal/mcp"
 	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
@@ -221,7 +221,7 @@ func (s *Server) toDraftDTO(d *db.Draft, acc *db.Account, atts []*db.DraftAttach
 		refs = []string{}
 	}
 	now := s.now().UTC()
-	digest := mcp.ComputeDraftContentDigest(d, atts)
+	digest := db.ComputeDraftContentDigest(d, atts)
 	approvalActive := strings.TrimSpace(d.ApprovalTokenHash) != "" &&
 		d.ApprovalExpiresAt != nil &&
 		now.Before(*d.ApprovalExpiresAt) &&
@@ -489,19 +489,57 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"draft": s.toDraftDTO(d, acc, fwdAtts)})
 }
 
+var errDraftContentChanged = errors.New("draft changed; reopen and review it before making changes")
+
+func readDraftForMutation(ctx context.Context, tx *sql.Tx, id, ifMatch string) (*db.Draft, []*db.DraftAttachment, error) {
+	draft, err := db.GetDraftByID(ctx, tx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	atts, err := db.ListDraftAttachments(ctx, tx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if ifMatch != "" && ifMatch != fmt.Sprintf("%q", db.ComputeDraftContentDigest(draft, atts)) {
+		return nil, nil, errDraftContentChanged
+	}
+	return draft, atts, nil
+}
+
+func (s *Server) mutateDraftAttachments(ctx context.Context, id, ifMatch string, mutate func(*sql.Tx) error) (string, error) {
+	var digest string
+	err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		draft, _, err := readDraftForMutation(ctx, tx, id, ifMatch)
+		if err != nil {
+			return err
+		}
+		if err := mutate(tx); err != nil {
+			return err
+		}
+		atts, err := db.ListDraftAttachments(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		digest = db.ComputeDraftContentDigest(draft, atts)
+		return nil
+	})
+	return digest, err
+}
+
+func writeDraftMutationError(w http.ResponseWriter, err error, fallback string) {
+	switch {
+	case errors.Is(err, errDraftContentChanged):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, db.ErrNotFound):
+		writeError(w, http.StatusNotFound, "draft, attachment, or account not found")
+	default:
+		writeError(w, http.StatusInternalServerError, fallback)
+	}
+}
+
 func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
-	existing, err := db.GetDraftByID(ctx, s.store.DB(), id)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "draft not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "failed to load draft")
-		return
-	}
-
 	var req draftUpsertRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
@@ -512,51 +550,57 @@ func (s *Server) handleUpdateDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nextAccountID := existing.AccountID
-	if strings.TrimSpace(req.AccountID) != "" {
-		nextAccountID = strings.TrimSpace(req.AccountID)
-	}
-	acc, err := db.GetAccountByID(ctx, s.store.DB(), nextAccountID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "account not found")
-			return
+	var acc *db.Account
+	var existing *db.Draft
+	var atts []*db.DraftAttachment
+	err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		existing, atts, err = readDraftForMutation(ctx, tx, id, r.Header.Get("If-Match"))
+		if err != nil {
+			return err
 		}
-		writeError(w, http.StatusInternalServerError, "failed to load account")
+		nextAccountID := existing.AccountID
+		if strings.TrimSpace(req.AccountID) != "" {
+			nextAccountID = strings.TrimSpace(req.AccountID)
+		}
+		acc, err = db.GetAccountByID(ctx, tx, nextAccountID)
+		if err != nil {
+			return err
+		}
+
+		existing.AccountID = acc.ID
+		existing.FromAddress = strings.TrimSpace(req.FromAddress)
+		existing.FromName = strings.TrimSpace(req.FromName)
+		existing.ReplyTo = strings.TrimSpace(req.ReplyTo)
+		if strings.TrimSpace(req.Mode) != "" {
+			existing.Mode = normalizeDraftMode(req.Mode)
+		}
+		existing.ToJSON = mimeparse.FormatAddressesJSON(req.To)
+		existing.CCJSON = mimeparse.FormatAddressesJSON(req.CC)
+		existing.BCCJSON = mimeparse.FormatAddressesJSON(req.BCC)
+		existing.Subject = req.Subject
+		existing.TextBody = req.TextBody
+		existing.HTMLBody = req.HTMLBody
+		if req.ReplyToMessageID != "" {
+			existing.ReplyToMessageID = strings.TrimSpace(req.ReplyToMessageID)
+		}
+		if req.InReplyTo != "" {
+			existing.InReplyTo = strings.TrimSpace(req.InReplyTo)
+		}
+		if req.References != nil {
+			existing.ReferencesJSON = mimeparse.FormatStringsJSON(req.References)
+		}
+		if req.ForwardSourceMessageID != "" {
+			existing.ForwardSourceMessageID = strings.TrimSpace(req.ForwardSourceMessageID)
+		}
+
+		return db.UpdateDraft(ctx, tx, existing)
+	})
+	if err != nil {
+		writeDraftMutationError(w, err, "failed to update draft")
 		return
 	}
 
-	existing.AccountID = acc.ID
-	existing.FromAddress = strings.TrimSpace(req.FromAddress)
-	existing.FromName = strings.TrimSpace(req.FromName)
-	existing.ReplyTo = strings.TrimSpace(req.ReplyTo)
-	if strings.TrimSpace(req.Mode) != "" {
-		existing.Mode = normalizeDraftMode(req.Mode)
-	}
-	existing.ToJSON = mimeparse.FormatAddressesJSON(req.To)
-	existing.CCJSON = mimeparse.FormatAddressesJSON(req.CC)
-	existing.BCCJSON = mimeparse.FormatAddressesJSON(req.BCC)
-	existing.Subject = req.Subject
-	existing.TextBody = req.TextBody
-	existing.HTMLBody = req.HTMLBody
-	if req.ReplyToMessageID != "" {
-		existing.ReplyToMessageID = strings.TrimSpace(req.ReplyToMessageID)
-	}
-	if req.InReplyTo != "" {
-		existing.InReplyTo = strings.TrimSpace(req.InReplyTo)
-	}
-	if req.References != nil {
-		existing.ReferencesJSON = mimeparse.FormatStringsJSON(req.References)
-	}
-	if req.ForwardSourceMessageID != "" {
-		existing.ForwardSourceMessageID = strings.TrimSpace(req.ForwardSourceMessageID)
-	}
-
-	if err := db.UpdateDraft(ctx, s.store.DB(), existing); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to update draft")
-		return
-	}
-	atts, _ := db.ListDraftAttachments(ctx, s.store.DB(), existing.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"draft": s.toDraftDTO(existing, acc, atts)})
 }
 
@@ -578,12 +622,9 @@ func (s *Server) handleDeleteDraft(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUploadDraftAttachment(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	draftID := r.PathValue("id")
-	if _, err := db.GetDraftByID(ctx, s.store.DB(), draftID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "draft not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "failed to load draft")
+	ifMatch := r.Header.Get("If-Match")
+	if ifMatch == "" {
+		writeError(w, http.StatusPreconditionRequired, "If-Match with the reviewed draft digest is required")
 		return
 	}
 
@@ -621,15 +662,16 @@ func (s *Server) handleUploadDraftAttachment(w http.ResponseWriter, r *http.Requ
 			SourceMessageID:    srcAtt.MessageID,
 			SourceAttachmentID: srcAtt.ID,
 		}
-		if err := db.InsertDraftAttachment(ctx, s.store.DB(), da); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to link forward attachment")
+		digest, err := s.mutateDraftAttachments(ctx, draftID, ifMatch, func(tx *sql.Tx) error {
+			return db.InsertDraftAttachment(ctx, tx, da)
+		})
+		if err != nil {
+			writeDraftMutationError(w, err, "failed to link forward attachment")
 			return
 		}
-		refreshedDrf, _ := db.GetDraftByID(ctx, s.store.DB(), draftID)
-		refreshedAtts, _ := db.ListDraftAttachments(ctx, s.store.DB(), draftID)
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"attachment":     toDraftAttachmentDTO(da),
-			"content_digest": mcp.ComputeDraftContentDigest(refreshedDrf, refreshedAtts),
+			"content_digest": digest,
 		})
 		return
 	}
@@ -708,16 +750,17 @@ func (s *Server) handleUploadDraftAttachment(w http.ResponseWriter, r *http.Requ
 			StorageRelPath: relPath,
 			ContentSHA256:  hex.EncodeToString(hasher.Sum(nil)),
 		}
-		if err := db.InsertDraftAttachment(ctx, s.store.DB(), da); err != nil {
+		digest, err := s.mutateDraftAttachments(ctx, draftID, ifMatch, func(tx *sql.Tx) error {
+			return db.InsertDraftAttachment(ctx, tx, da)
+		})
+		if err != nil {
 			_ = s.storage.RemoveDraftAttachment(relPath)
-			writeError(w, http.StatusInternalServerError, "failed to persist draft attachment metadata")
+			writeDraftMutationError(w, err, "failed to persist draft attachment metadata")
 			return
 		}
-		refreshedDrf, _ := db.GetDraftByID(ctx, s.store.DB(), draftID)
-		refreshedAtts, _ := db.ListDraftAttachments(ctx, s.store.DB(), draftID)
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"attachment":     toDraftAttachmentDTO(da),
-			"content_digest": mcp.ComputeDraftContentDigest(refreshedDrf, refreshedAtts),
+			"content_digest": digest,
 		})
 		return
 	}
@@ -728,36 +771,41 @@ func (s *Server) handleDeleteDraftAttachment(w http.ResponseWriter, r *http.Requ
 	draftID := r.PathValue("id")
 	attID := r.PathValue("attId")
 
-	att, err := db.GetDraftAttachmentByID(ctx, s.store.DB(), draftID, attID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "draft attachment not found")
-			return
+	ifMatch := r.Header.Get("If-Match")
+	if ifMatch == "" {
+		writeError(w, http.StatusPreconditionRequired, "If-Match with the reviewed draft digest is required")
+		return
+	}
+	var att *db.DraftAttachment
+	digest, err := s.mutateDraftAttachments(ctx, draftID, ifMatch, func(tx *sql.Tx) error {
+		var err error
+		att, err = db.GetDraftAttachmentByID(ctx, tx, draftID, attID)
+		if err != nil {
+			return err
 		}
-		writeError(w, http.StatusInternalServerError, "failed to load draft attachment")
+		return db.DeleteDraftAttachment(ctx, tx, draftID, attID)
+	})
+	if err != nil {
+		writeDraftMutationError(w, err, "failed to delete draft attachment")
 		return
 	}
-	if err := db.DeleteDraftAttachment(ctx, s.store.DB(), draftID, attID); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to delete draft attachment")
-		return
-	}
+
 	// Only remove temporary uploaded file under drafts/; NEVER touch archive/ originals for forwarded refs.
 	if strings.TrimSpace(att.StorageRelPath) != "" {
 		_ = s.storage.RemoveDraftAttachment(att.StorageRelPath)
 	}
-	refreshedDrf, _ := db.GetDraftByID(ctx, s.store.DB(), draftID)
-	refreshedAtts, _ := db.ListDraftAttachments(ctx, s.store.DB(), draftID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":        true,
 		"id":             attID,
-		"content_digest": mcp.ComputeDraftContentDigest(refreshedDrf, refreshedAtts),
+		"content_digest": digest,
 	})
 }
 
 // ---------- Send Draft & Direct Send ----------
 
 type sendDraftRequest struct {
-	IdempotencyKey string `json:"idempotency_key"`
+	IdempotencyKey        string `json:"idempotency_key"`
+	ExpectedContentDigest string `json:"expected_content_digest"`
 }
 
 type sendDirectRequest struct {
@@ -794,7 +842,7 @@ func (s *Server) handleSendDraft(w http.ResponseWriter, r *http.Request) {
 		idemKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
 
-	res, err := s.sender.SendDraft(r.Context(), draftID, idemKey)
+	res, err := s.sender.SendReviewedDraft(r.Context(), draftID, idemKey, req.ExpectedContentDigest)
 	if err != nil {
 		s.writeSendError(w, err)
 		return
@@ -856,7 +904,8 @@ func (s *Server) writeSendError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, db.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, smtpsend.ErrSendInProgress),
+	case errors.Is(err, smtpsend.ErrDraftContentChanged),
+		errors.Is(err, smtpsend.ErrSendInProgress),
 		errors.Is(err, smtpsend.ErrSMTPDeliveryAmbiguous):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, smtpsend.ErrSentArchivePending):
