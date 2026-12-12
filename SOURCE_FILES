@@ -23,8 +23,11 @@ cmd/mailhub/main.go
 cmd/mailhub/main_test.go
 cmd/mailhub/ops.go
 cmd/mailhub/ops_test.go
+cmd/mailhub/revoke_sessions.go
+cmd/mailhub/revoke_sessions_test.go
 cmd/mailhub/serve.go
 cmd/mailhub/testdata/client_lab.py
+docs/mobile-api.md
 go.mod
 go.sum
 internal/archive/fsm.go
@@ -61,6 +64,7 @@ internal/db/repository.go
 internal/db/repository_m1b.go
 internal/db/repository_m2.go
 internal/db/repository_m3.go
+internal/db/sessions.go
 internal/httpapi/authenticator.go
 internal/httpapi/client_restart_test.go
 internal/httpapi/client_v1_browser_test.go
@@ -85,6 +89,7 @@ internal/httpapi/security_page.go
 internal/httpapi/security_page_test.go
 internal/httpapi/server.go
 internal/httpapi/server_test.go
+internal/httpapi/session_revocation_test.go
 internal/httpapi/testdata/client_v1_browser.cjs
 internal/imapsync/cleaner.go
 internal/imapsync/gmail_api.go

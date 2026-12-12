@@ -445,4 +445,15 @@ CREATE INDEX idx_send_idempotency_active_draft ON send_idempotency(draft_id)
 WHERE draft_id != '' AND status != 'failed';
 `,
 	},
+	{
+		Version: 9,
+		Name:    "web_session_revocation",
+		SQL: `
+CREATE TABLE web_session_revoked (
+ jti TEXT PRIMARY KEY NOT NULL,
+ expires_at INTEGER NOT NULL
+);
+CREATE INDEX web_session_revoked_expiry ON web_session_revoked(expires_at);
+`,
+	},
 }

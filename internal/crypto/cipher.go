@@ -3,7 +3,9 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -36,6 +38,7 @@ var (
 type Cipher struct {
 	aead cipher.AEAD
 	rand io.Reader
+	key  []byte
 }
 
 // ParseKey decodes a 32-byte AES-256 master key from hex (64 chars) or base64.
@@ -92,6 +95,7 @@ func New(key []byte) (*Cipher, error) {
 	return &Cipher{
 		aead: aead,
 		rand: rand.Reader,
+		key:  append([]byte(nil), key...),
 	}, nil
 }
 
@@ -124,6 +128,15 @@ func NewFromEnv(envVar string) (*Cipher, error) {
 // Encrypt encrypts plaintext using a fresh random 12-byte nonce and returns "v1:<base64(nonce||ct||tag)>".
 func (c *Cipher) Encrypt(plaintext []byte) (string, error) {
 	return c.EncryptBound(plaintext, nil)
+}
+
+// DeriveKey returns a 32-byte key bound to purpose under the master key.
+// It lets callers derive independent subkeys without exposing the master key.
+func (c *Cipher) DeriveKey(purpose string) []byte {
+	mac := hmac.New(sha256.New, c.key)
+	mac.Write([]byte("letterroost.derive.v1\x00"))
+	mac.Write([]byte(purpose))
+	return mac.Sum(nil)
 }
 
 // AuthenticatorPurpose separates TOTP data from mail credentials and other administrators.

@@ -52,6 +52,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "backup-db":
 		return runBackupDB(args[1:], stdout, stderr)
 
+	case "revoke-sessions":
+		return runRevokeSessions(args[1:], stdout, stderr)
+
 	case "healthcheck":
 		return runHealthcheck(args[1:], stdout, stderr)
 
@@ -78,6 +81,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  import-mbox          Import Thunderbird Local Folders mbox tree losslessly")
 	fmt.Fprintln(w, "  check-master-key     Verify MAILHUB_MASTER_KEY against an offline snapshot (--data-dir DIR)")
 	fmt.Fprintln(w, "  backup-db            Create an atomic, integrity-verified SQLite VACUUM INTO snapshot")
+	fmt.Fprintln(w, "  revoke-sessions      Invalidate all Web and iOS sessions in an offline snapshot (--data-dir DIR)")
 	fmt.Fprintln(w, "  healthcheck          Probe LetterRoost /health endpoint (zero-dependency Docker HEALTHCHECK)")
 	fmt.Fprintln(w, "  rebuild-collections  Verify archive SHA-256 and rebuild collections/ hard links from SQLite")
 	fmt.Fprintln(w, "  reparse-dates        Re-parse unparseable Date headers from verified archive .eml files")

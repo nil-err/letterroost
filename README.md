@@ -14,7 +14,9 @@ LetterRoost 是单用户自托管邮件服务。你可以在 Web 中接入多个
 
 [信巢 iOS](ios/README.md) 使用普通 `mailhub serve` 模式。输入 Web 站点的 HTTPS 基址，在系统网页完成同站登录。应用通过 `/api/mobile/authorize` 和 `/api/mobile/exchange` 建立会话，之后与 Web 共用同站 `/api/` 接口。请配套构建服务端和 Web。
 
-[旧协议草案](protocol/README.zh-CN.md)、[实验接口](internal/clientapi/README.md)和[试验客户端](ios/Experimental.md)仅作历史存档。主客户端无需启用 `--client-lab`、`--client-personal` 或旧版 `/api/v1/`。
+这些接口的请求、响应与状态码见[主客户端接口文档](docs/mobile-api.md)，包括登录与移动端换码、账号、邮件、归档目录、草稿、附件的 `If-Match` 校验，以及发送流程。
+
+[旧协议草案](protocol/README.zh-CN.md)、[实验接口](internal/clientapi/README.md)和[试验客户端](ios/Experimental.md)仅作历史存档，其中 `protocol/` 描述的是旧版 `/api/v1/` 实验接口。主客户端无需启用 `--client-lab`、`--client-personal` 或旧版 `/api/v1/`。
 
 ## 构建与检查
 

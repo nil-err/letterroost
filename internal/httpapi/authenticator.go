@@ -1,9 +1,13 @@
 package httpapi
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -11,6 +15,7 @@ import (
 
 	"github.com/nil-err/letterroost/internal/auth"
 	"github.com/nil-err/letterroost/internal/crypto"
+	"github.com/nil-err/letterroost/internal/db"
 )
 
 var errFactor = errors.New("Web authenticator state unavailable or incompatible")
@@ -30,7 +35,20 @@ type factorState struct {
 	Epoch    string
 	Secret   string
 	LastStep int64
-	sealed   string
+	// PasswordFingerprint is an HMAC of the configured password hash under a
+	// key derived from the master key. It reveals nothing about the password
+	// and changes whenever MAILHUB_ADMIN_PASSWORD_HASH changes.
+	PasswordFingerprint string `json:",omitempty"`
+	sealed              string
+}
+
+// passwordFingerprint binds the session epoch to the configured password.
+// A keyed digest is used so the stored value cannot be compared against
+// guessed password hashes without the master key.
+func (a *authenticator) passwordFingerprint(passwordHash string) string {
+	mac := hmac.New(sha256.New, a.cipher.DeriveKey("letterroost.web-password-fingerprint.v1"))
+	mac.Write([]byte(passwordHash))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 type enrollment struct {
@@ -62,30 +80,56 @@ func (s *Server) initAuthenticator() error {
 	if err := a.db.QueryRow("SELECT sealed FROM web_authenticator WHERE id=1").Scan(&raw); err != nil {
 		return errFactor
 	}
+	// Work out every change this start needs before writing any of them.
+	// Each write replaces the stored ciphertext, so a second write that
+	// still compared against the old one would match no row.
+	var f factorState
+	passwordChanged := false
 	if raw == "fresh" {
-		f := factorState{sealed: raw, Secret: s.cfg.AdminTOTPSecret, Epoch: randomBase32()}
-		if err := a.save(f); err != nil {
+		// A new installation. Only the migration creates a fresh row.
+		f = factorState{sealed: raw, Secret: s.cfg.AdminTOTPSecret, Epoch: randomBase32()}
+	} else {
+		var err error
+		if f, err = a.read(); err != nil {
 			return err
 		}
+		// Allow operators to add the initial factor to a password-only Web.
+		// Once enabled, only a verified enrollment can replace it.
+		if f.Secret == "" && s.cfg.AdminTOTPSecret != "" {
+			f.Secret = s.cfg.AdminTOTPSecret
+			f.Epoch = randomBase32()
+		}
 	}
-	f, err := a.read()
-	if err != nil {
+	// A changed administrator password revokes every session issued before
+	// the change. Upgrading an existing installation only records the
+	// fingerprint, so the upgrade itself does not log anybody out.
+	fingerprint := a.passwordFingerprint(s.cfg.AdminPasswordHash)
+	if f.PasswordFingerprint == "" {
+		// First start after the upgrade, or a brand new installation.
+		f.PasswordFingerprint = fingerprint
+	} else if f.PasswordFingerprint != fingerprint {
+		f.PasswordFingerprint, f.Epoch = fingerprint, randomBase32()
+		passwordChanged = true
+	}
+	if err := a.save(f); err != nil {
 		return err
 	}
-	// Allow operators to add the initial factor to a password-only Web.
-	// Once enabled, only a verified enrollment can replace it.
-	if f.Secret == "" && s.cfg.AdminTOTPSecret != "" {
-		f.Secret = s.cfg.AdminTOTPSecret
-		f.Epoch = randomBase32()
-		if err := a.save(f); err != nil {
-			return err
-		}
+	if passwordChanged {
+		s.logger.Warn("administrator password changed; all previous sessions revoked")
 	}
 	s.cfg.AdminTOTPSecret = ""
 	s.sessions = s.sessions.WithValidation(func(c *auth.SessionClaims) bool {
 		f, err := a.read()
-		return err == nil && c.Username == s.cfg.AdminUser && c.Epoch == f.Epoch
+		if err != nil || c.Username != s.cfg.AdminUser || c.Epoch != f.Epoch {
+			return false
+		}
+		// A logged-out token stays invalid across restarts.
+		revoked, err := db.IsSessionRevoked(context.Background(), a.db, c.Nonce)
+		return err == nil && !revoked
 	})
+	if err := db.PruneRevokedSessions(context.Background(), a.db, s.now()); err != nil {
+		return errFactor
+	}
 	return nil
 }
 
