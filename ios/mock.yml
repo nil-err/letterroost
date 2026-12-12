@@ -1,0 +1,28 @@
+name: LetterRoostMock
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  LetterRoostMock:
+    type: application
+    platform: iOS
+    sources:
+      - MockApp
+      - path: Core
+        excludes: [Live]
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.letterroost.mock
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        SUPPORTS_MACCATALYST: "NO"
+    info:
+      path: MockApp/Info.plist
+      properties:
+        CFBundleDisplayName: LetterRoost Mock
+        UILaunchScreen: {}
+        CFBundleURLTypes:
+          - CFBundleURLName: org.example.letterroost.compose
+            CFBundleURLSchemes: [mailto]

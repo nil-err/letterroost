@@ -1,0 +1,743 @@
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Bookmark,
+  BookmarkPlus,
+  ChevronDown,
+  CloudOff,
+  Download,
+  Eye,
+  FileCode,
+  FolderInput,
+  Forward,
+  HardDrive,
+  Image as ImageIcon,
+  Loader2,
+  MailCheck,
+  MailOpen,
+  Paperclip,
+  Reply,
+  ReplyAll,
+  RotateCw,
+  Star,
+  X,
+} from '../icons'
+import { api } from '../api'
+import type { AttachmentMeta, MessageDetail, NavFolder } from '../types'
+import {
+  buildSandboxedEmailDoc,
+  formatBytes,
+  formatFullDateTime,
+  formatRelativeDate,
+  getAccountBadgeStyle,
+  getMessageRemoteActionState,
+  isPreviewableImage,
+  remoteRemoveModeLabel,
+  stateBadgeInfo,
+} from '../utils'
+
+interface MessageReaderProps {
+  message: MessageDetail | null
+  loading: boolean
+  removing?: boolean
+  folders: NavFolder[]
+  onBackMobile?: () => void
+  onReply: (msg: MessageDetail) => void
+  onReplyAll: (msg: MessageDetail) => void
+  onForward: (msg: MessageDetail) => void
+  onCopyToFolder: (msgId: string, folderPath: string) => Promise<void>
+  onRemoveFromFolder: (msgId: string, folderId: string, folderPath: string) => Promise<void>
+  onRemoveRemote: (msgId: string, copyToFolder?: string) => Promise<void>
+  onToggleFlags: (msgId: string, flags: { is_read?: boolean; is_starred?: boolean }) => Promise<void>
+  onSelectThreadMessage: (msgId: string) => void
+}
+
+export function MessageReader({
+  message,
+  loading,
+  removing = false,
+  folders,
+  onBackMobile,
+  onReply,
+  onReplyAll,
+  onForward,
+  onCopyToFolder,
+  onRemoveFromFolder,
+  onRemoveRemote,
+  onToggleFlags,
+  onSelectThreadMessage,
+}: MessageReaderProps) {
+  const [allowRemoteImages, setAllowRemoteImages] = useState(false)
+  const [viewMode, setViewMode] = useState<'html' | 'text'>('html')
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false)
+  const [customFolder, setCustomFolder] = useState('')
+  const [collectRemovePickerOpen, setCollectRemovePickerOpen] = useState(false)
+  const [customCollectRemoveFolder, setCustomCollectRemoveFolder] = useState('')
+  const [previewAttachment, setPreviewAttachment] = useState<AttachmentMeta | null>(null)
+
+  const messageId = message?.id ?? null
+  const hasHtml = Boolean(message?.sanitized_html)
+
+  // Reset per-message privacy & view toggles whenever switching message.
+  useEffect(() => {
+    setAllowRemoteImages(false)
+    setFolderPickerOpen(false)
+    setCollectRemovePickerOpen(false)
+    setPreviewAttachment(null)
+    if (messageId) {
+      setViewMode(hasHtml ? 'html' : 'text')
+    }
+  }, [messageId, hasHtml])
+
+  const collectRemoveFolders = useMemo(() => {
+    const collectExisting = folders.find((fl) => fl.path === 'Collect')
+    const others = folders.filter((fl) => fl.path !== 'Collect')
+    const collectItem: NavFolder = collectExisting ?? {
+      id: '__collect__',
+      path: 'Collect',
+      name: 'Collect',
+      parent_path: '',
+      kind: 'collection',
+      count: 0,
+    }
+    return [collectItem, ...others]
+  }, [folders])
+
+  const sandboxDoc = useMemo(() => {
+    if (!message?.sanitized_html) {
+      return { srcDoc: '', blockedRemoteImages: 0 }
+    }
+    return buildSandboxedEmailDoc(message.sanitized_html, allowRemoteImages)
+  }, [message?.sanitized_html, allowRemoteImages])
+
+  const submitCustomFolder = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!message || !customFolder.trim()) return
+    await onCopyToFolder(message.id, customFolder.trim())
+    setCustomFolder('')
+    setFolderPickerOpen(false)
+  }
+
+  const submitCustomCollectRemoveFolder = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!message || !customCollectRemoveFolder.trim()) return
+    await onRemoveRemote(message.id, customCollectRemoveFolder.trim())
+    setCustomCollectRemoveFolder('')
+    setCollectRemovePickerOpen(false)
+  }
+
+  if (loading && !message) {
+    return (
+      <div className="h-full flex items-center justify-center bg-white text-sm text-[#667085]">
+        正在加载邮件正文...
+      </div>
+    )
+  }
+
+  if (!message) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center bg-white px-6 text-center">
+        <div className="w-12 h-12 rounded-xl bg-[#F7F8FA] border border-[#E4E7EC] flex items-center justify-center text-[#667085] mb-3">
+          <MailOpen className="w-6 h-6" />
+        </div>
+        <p className="text-sm font-medium text-[#101828]">选择一封邮件开始阅读与处理</p>
+        <p className="text-xs text-[#667085] mt-1.5 max-w-sm leading-relaxed">
+          快捷键：<kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">r</kbd> 回复 ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">a</kbd> 全部回复 ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">f</kbd> 转发 ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">e</kbd> 移出线上 ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">c</kbd> 加入 Collect ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">/</kbd> 搜索
+        </p>
+      </div>
+    )
+  }
+
+  const badge = getAccountBadgeStyle(message.account_name || 'Mail', message.account_sensitivity)
+  const stateInfo = stateBadgeInfo(message.state, { isSent: message.is_sent })
+  const actionState = getMessageRemoteActionState(message, removing)
+  const showFailureBanner =
+    !message.is_sent && (message.state === 'REMOTE_REMOVE_FAILED' || Boolean(message.remote_remove_error))
+
+  return (
+    <article className="h-full flex flex-col bg-white min-w-0">
+      {/* Top Action Toolbar */}
+      <div className="px-4 py-2.5 border-b border-[#E4E7EC] flex items-center justify-between gap-2 flex-wrap bg-white shrink-0">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {onBackMobile && (
+            <button
+              type="button"
+              onClick={onBackMobile}
+              className="lg:hidden inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-[#344054] hover:bg-slate-100 rounded-lg cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              返回列表
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onReply(message)}
+            title="回复发件人（快捷键 r，自动匹配原收件别名）"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+          >
+            <Reply className="w-3.5 h-3.5 text-[#1D4ED8]" />
+            回复
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onReplyAll(message)}
+            title="全部回复（快捷键 a，自动排除自身地址）"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+          >
+            <ReplyAll className="w-3.5 h-3.5" />
+            全部回复
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onForward(message)}
+            title="转发邮件（快捷键 f，可选携带原附件）"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+          >
+            <Forward className="w-3.5 h-3.5" />
+            转发
+          </button>
+
+          <span className="hidden sm:inline-block h-4 w-px bg-[#E4E7EC] mx-0.5" />
+
+          <button
+            type="button"
+            onClick={() => onCopyToFolder(message.id, 'Collect')}
+            title="仅加入 Collect 处理夹（保留线上状态与本地归档原件，快捷键 c）"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+          >
+            <Bookmark className="w-3.5 h-3.5 text-[#1D4ED8]" />
+            加入 Collect
+          </button>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setCollectRemovePickerOpen(false)
+                setFolderPickerOpen((v) => !v)
+              }}
+              title="仅加入处理文件夹（保留线上状态与本地归档原件）"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+            >
+              <FolderInput className="w-3.5 h-3.5" />
+              加入处理夹
+            </button>
+
+            {folderPickerOpen && (
+              <div className="absolute left-0 mt-1.5 w-64 bg-white border border-[#D0D5DD] rounded-xl shadow-lg p-2.5 z-30">
+                <div className="text-[11px] font-semibold text-[#667085] px-1 pb-1.5">
+                  加入处理文件夹（保留线上与本地归档）
+                </div>
+                <div className="max-h-44 overflow-y-auto space-y-0.5 mb-2">
+                  {folders.map((fl) => (
+                    <button
+                      key={fl.id}
+                      type="button"
+                      onClick={async () => {
+                        await onCopyToFolder(message.id, fl.path)
+                        setFolderPickerOpen(false)
+                      }}
+                      className="w-full text-left px-2 py-1.5 text-xs text-[#344054] hover:bg-blue-50 hover:text-[#1D4ED8] rounded-md truncate cursor-pointer"
+                    >
+                      {fl.path}
+                    </button>
+                  ))}
+                </div>
+                <form onSubmit={submitCustomFolder} className="flex gap-1 pt-2 border-t border-[#E4E7EC]">
+                  <input
+                    type="text"
+                    value={customFolder}
+                    onChange={(e) => setCustomFolder(e.target.value)}
+                    placeholder="新建夹路径..."
+                    className="flex-1 min-w-0 px-2 py-1 text-xs border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-2 py-1 text-xs font-medium bg-[#1D4ED8] text-white rounded hover:bg-blue-800 cursor-pointer"
+                  >
+                    加入
+                  </button>
+                </form>
+              </div>
+            )}
+          </div>
+
+          {actionState.showRemoveButton && (
+            <button
+              type="button"
+              disabled={actionState.removeButtonDisabled}
+              onClick={() => {
+                if (actionState.canRemove) {
+                  void onRemoveRemote(message.id)
+                }
+              }}
+              title={actionState.removeButtonTitle}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                actionState.isInProgress
+                  ? 'text-amber-800 bg-amber-50 border border-amber-200 cursor-not-allowed'
+                  : actionState.isRetry
+                    ? 'text-white bg-[#B91C1C] hover:bg-red-800 cursor-pointer'
+                    : 'text-white bg-[#1D4ED8] hover:bg-blue-800 cursor-pointer'
+              }`}
+            >
+              {actionState.isInProgress ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : actionState.isRetry ? (
+                <RotateCw className="w-3.5 h-3.5" />
+              ) : (
+                <CloudOff className="w-3.5 h-3.5" />
+              )}
+              {actionState.removeButtonLabel}
+            </button>
+          )}
+
+          {actionState.canCollectAndRemove && (
+            <div className="relative inline-flex">
+              <button
+                type="button"
+                onClick={() => void onRemoveRemote(message.id, 'Collect')}
+                title={actionState.collectAndRemoveTitle}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-l-lg transition-colors cursor-pointer"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+                {actionState.collectAndRemoveLabel}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFolderPickerOpen(false)
+                  setCollectRemovePickerOpen((v) => !v)
+                }}
+                title="选择指定处理文件夹并同时移出线上"
+                aria-label="选择处理夹并移出线上"
+                className="inline-flex items-center px-1.5 py-1.5 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-l-0 border-blue-200 rounded-r-lg transition-colors cursor-pointer"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+              </button>
+
+              {collectRemovePickerOpen && (
+                <div className="absolute left-0 top-full mt-1.5 w-64 bg-white border border-[#D0D5DD] rounded-xl shadow-lg p-2.5 z-30">
+                  <div className="text-[11px] font-semibold text-[#667085] px-1 pb-1.5">
+                    复制到处理夹并移出线上
+                  </div>
+                  <div className="max-h-44 overflow-y-auto space-y-0.5 mb-2">
+                    {collectRemoveFolders.map((fl) => (
+                      <button
+                        key={fl.id}
+                        type="button"
+                        onClick={async () => {
+                          setCollectRemovePickerOpen(false)
+                          await onRemoveRemote(message.id, fl.path)
+                        }}
+                        className="w-full text-left px-2 py-1.5 text-xs text-[#344054] hover:bg-blue-50 hover:text-[#1D4ED8] rounded-md truncate cursor-pointer flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate">{fl.path}</span>
+                        {fl.path === 'Collect' && (
+                          <span className="text-[10px] text-[#1D4ED8] bg-blue-50 px-1.5 py-0.5 rounded shrink-0">
+                            默认
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                  <form
+                    onSubmit={submitCustomCollectRemoveFolder}
+                    className="flex gap-1 pt-2 border-t border-[#E4E7EC]"
+                  >
+                    <input
+                      type="text"
+                      value={customCollectRemoveFolder}
+                      onChange={(e) => setCustomCollectRemoveFolder(e.target.value)}
+                      placeholder="新建夹并移出..."
+                      className="flex-1 min-w-0 px-2 py-1 text-xs border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                    <button
+                      type="submit"
+                      className="px-2 py-1 text-xs font-medium bg-[#1D4ED8] text-white rounded hover:bg-blue-800 cursor-pointer shrink-0"
+                    >
+                      收藏移出
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
+          )}
+
+          {actionState.mode === 'local_only' && (
+            <span
+              title={stateInfo.description}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 border border-slate-200 rounded-lg"
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              {stateInfo.label}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onToggleFlags(message.id, { is_read: !message.is_read })}
+            title={message.is_read ? '标记为未读' : '标记为已读'}
+            className="p-1.5 text-[#475467] hover:bg-slate-100 rounded-lg cursor-pointer"
+          >
+            {message.is_read ? <MailOpen className="w-4 h-4" /> : <MailCheck className="w-4 h-4 text-[#1D4ED8]" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleFlags(message.id, { is_starred: !message.is_starred })}
+            title={message.is_starred ? '取消星标' : '加星标'}
+            className="p-1.5 text-[#475467] hover:bg-slate-100 rounded-lg cursor-pointer"
+          >
+            <Star className={`w-4 h-4 ${message.is_starred ? 'fill-amber-400 text-amber-400' : ''}`} />
+          </button>
+
+          <a
+            href={api.rawUrl(message.id)}
+            download
+            title="下载不可变 .eml 原件"
+            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-[#475467] hover:bg-slate-100 rounded-lg"
+          >
+            <FileCode className="w-3.5 h-3.5" />
+            .eml 原件
+          </a>
+        </div>
+      </div>
+
+      {/* Scrollable Header + Body + Attachments + Thread */}
+      <div className="flex-1 flex flex-col overflow-y-auto">
+        {/* Email Header */}
+        <div className="px-6 py-4 border-b border-[#F2F4F7] shrink-0">
+          <div className="flex items-center flex-wrap gap-2 mb-2">
+            <span
+              className={`inline-flex items-center px-2 py-0.5 text-xs font-medium rounded border ${badge.bg} ${badge.text} ${badge.border}`}
+            >
+              {message.account_name}
+              {message.account_sensitivity === 'work' ? ' · 工作邮箱' : ''}
+            </span>
+            <span
+              title={stateInfo.description}
+              className={`inline-flex items-center px-2 py-0.5 text-xs rounded border ${stateInfo.className}`}
+            >
+              {stateInfo.label}
+            </span>
+            <span className="text-[11px] text-[#667085]">{stateInfo.description}</span>
+            {!message.is_sent && message.remote_remove_mode && (
+              <span className="text-[11px] text-[#667085] font-mono">
+                移出方式: {remoteRemoveModeLabel(message.remote_remove_mode)}
+              </span>
+            )}
+            {!message.is_sent && message.state === 'REMOTE_REMOVED' && message.remote_removed_at && (
+              <span className="text-[11px] text-[#667085] tabular-nums">
+                移出时间: {formatFullDateTime(message.remote_removed_at)}
+              </span>
+            )}
+          </div>
+
+          <h1 className="text-lg font-semibold text-[#101828] leading-snug">
+            {message.subject || '(无主题)'}
+          </h1>
+
+          <div className="mt-3 space-y-1 text-xs text-[#475467]">
+            <div className="flex gap-2">
+              <span className="text-[#98A2B3] w-12 shrink-0">发件人</span>
+              <span className="text-[#101828] font-medium break-all">{message.from_text || '(未知)'}</span>
+            </div>
+            <div className="flex gap-2">
+              <span className="text-[#98A2B3] w-12 shrink-0">收件人</span>
+              <span className="break-all">{message.to_text || message.account_email}</span>
+            </div>
+            {message.cc && message.cc.length > 0 && (
+              <div className="flex gap-2">
+                <span className="text-[#98A2B3] w-12 shrink-0">抄送</span>
+                <span className="break-all">
+                  {message.cc.map((c) => (c.name ? `${c.name} <${c.address}>` : c.address)).join(', ')}
+                </span>
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+              <div className="flex gap-2">
+                <span className="text-[#98A2B3] w-12 shrink-0">时间</span>
+                <span className="tabular-nums">{formatFullDateTime(message.date_utc)}</span>
+              </div>
+              <span className="text-[11px] text-[#98A2B3] font-mono truncate" title={message.archive_rel_path}>
+                {message.archive_rel_path} ({formatBytes(message.raw_size)})
+              </span>
+            </div>
+          </div>
+
+          {/* Assigned Processing Folders */}
+          {message.folders.length > 0 && (
+            <div className="mt-3 flex items-center flex-wrap gap-1.5">
+              <span className="text-[11px] text-[#667085]">所属处理夹：</span>
+              {message.folders.map((fl) => (
+                <span
+                  key={fl.id}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md"
+                >
+                  {fl.path}
+                  <button
+                    type="button"
+                    onClick={() => onRemoveFromFolder(message.id, fl.id, fl.path)}
+                    title={`仅从「${fl.path}」移除副本，保留本地归档原件`}
+                    className="hover:text-[#B91C1C] cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Warnings / Remote Remove Error */}
+          {showFailureBanner && (
+            <div className="mt-3 flex items-start justify-between gap-3 text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3 py-2.5">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="font-medium">
+                    移出线上失败（本地按月归档原件完好，可点击重试）
+                  </div>
+                  {message.remote_remove_error && (
+                    <div className="mt-0.5 font-mono text-[11px] break-all">
+                      {message.remote_remove_error}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {actionState.showRemoveButton && (
+                <button
+                  type="button"
+                  disabled={actionState.removeButtonDisabled}
+                  onClick={() => {
+                    if (actionState.canRemove) {
+                      void onRemoveRemote(message.id)
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-[#B91C1C] hover:bg-red-800 disabled:opacity-60 rounded-md shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  {actionState.isInProgress ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCw className="w-3.5 h-3.5" />
+                  )}
+                  {actionState.isInProgress ? '移出线上中...' : '重试移出线上'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {message.parse_warning && (
+            <div className="mt-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
+              解析提示：{message.parse_warning}（已保留完整 .eml 原件）
+            </div>
+          )}
+        </div>
+
+        {/* Remote Image Blocker + HTML/Text Switcher */}
+        {(sandboxDoc.blockedRemoteImages > 0 || (message.sanitized_html && message.text_body)) && (
+          <div className="px-6 py-2 bg-[#F7F8FA] border-b border-[#E4E7EC] flex items-center justify-between gap-2 flex-wrap shrink-0">
+            <div className="flex items-center gap-2 text-xs text-[#475467]">
+              {sandboxDoc.blockedRemoteImages > 0 && !allowRemoteImages && (
+                <>
+                  <ImageIcon className="w-3.5 h-3.5 text-amber-600" />
+                  <span>已默认拦截 {sandboxDoc.blockedRemoteImages} 张外链远程图片以防追踪。</span>
+                  <button
+                    type="button"
+                    onClick={() => setAllowRemoteImages(true)}
+                    className="px-2 py-0.5 font-medium text-[#1D4ED8] bg-white border border-blue-200 hover:bg-blue-50 rounded cursor-pointer"
+                  >
+                    加载远程图片
+                  </button>
+                </>
+              )}
+              {allowRemoteImages && message.sanitized_html && (
+                <>
+                  <ImageIcon className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>已允许当前邮件在隔离沙箱内加载远程图片。</span>
+                  <button
+                    type="button"
+                    onClick={() => setAllowRemoteImages(false)}
+                    className="px-2 py-0.5 text-[#475467] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded cursor-pointer"
+                  >
+                    重新拦截
+                  </button>
+                </>
+              )}
+            </div>
+
+            {message.sanitized_html && message.text_body && (
+              <div className="inline-flex rounded-md border border-[#D0D5DD] bg-white p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('html')}
+                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                    viewMode === 'html' ? 'bg-[#1D4ED8] text-white font-medium' : 'text-[#475467]'
+                  }`}
+                >
+                  HTML 沙箱
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('text')}
+                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                    viewMode === 'text' ? 'bg-[#1D4ED8] text-white font-medium' : 'text-[#475467]'
+                  }`}
+                >
+                  纯文本
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Email Body (Strictly sandboxed <iframe sandbox=""> for HTML) */}
+        <div className="flex-1 min-h-[360px] flex flex-col">
+          {viewMode === 'html' && message.sanitized_html ? (
+            <iframe
+              title={`邮件正文 ${message.subject || message.id}`}
+              sandbox=""
+              srcDoc={sandboxDoc.srcDoc}
+              className="w-full flex-1 min-h-[420px] border-0 bg-white"
+            />
+          ) : (
+            <pre className="p-6 text-sm text-[#101828] whitespace-pre-wrap break-words font-sans leading-relaxed max-w-3xl">
+              {message.text_body || '(无文本正文)'}
+            </pre>
+          )}
+        </div>
+
+        {/* Attachments */}
+        {message.attachments.length > 0 && (
+          <div className="px-6 py-4 border-t border-[#E4E7EC] bg-[#F7F8FA]/60 shrink-0">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#344054] mb-2.5">
+              <Paperclip className="w-3.5 h-3.5" />
+              附件 ({message.attachments.length})
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {message.attachments.map((att) => (
+                <div
+                  key={att.id}
+                  className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-[#E4E7EC] rounded-lg"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[#101828] truncate" title={att.filename}>
+                      {att.filename || `part-${att.part_id}`}
+                    </div>
+                    <div className="text-[11px] text-[#667085] tabular-nums">
+                      {att.content_type} · {formatBytes(att.size)}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {isPreviewableImage(att.content_type) && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewAttachment(att)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs text-[#344054] hover:bg-slate-100 rounded cursor-pointer"
+                        title="预览图片"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        预览
+                      </button>
+                    )}
+                    <a
+                      href={api.attachmentUrl(message.id, att.id, false)}
+                      download={att.filename || undefined}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-[#1D4ED8] hover:bg-blue-50 rounded"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      下载
+                    </a>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Thread Messages */}
+        {message.thread.length > 1 && (
+          <div className="px-6 py-4 border-t border-[#E4E7EC] bg-white shrink-0">
+            <div className="text-xs font-semibold text-[#344054] mb-2">
+              同线索邮件 ({message.thread.length})
+            </div>
+            <div className="space-y-1.5">
+              {message.thread.map((tm) => (
+                <button
+                  key={tm.id}
+                  type="button"
+                  onClick={() => onSelectThreadMessage(tm.id)}
+                  className={`w-full text-left px-3 py-2 rounded-lg border text-xs transition-colors cursor-pointer ${
+                    tm.is_current
+                      ? 'bg-blue-50 border-blue-200 text-[#1D4ED8]'
+                      : 'bg-white border-[#E4E7EC] hover:bg-slate-50 text-[#344054]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium truncate">{tm.from_text || '(未知)'}</span>
+                    <span className="text-[11px] text-[#667085] tabular-nums shrink-0">
+                      {formatRelativeDate(tm.date_utc)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[#667085] truncate">{tm.snippet || tm.subject}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Inline Image Attachment Preview Modal */}
+      {previewAttachment && (
+        <div
+          className="fixed inset-0 bg-slate-900/60 flex items-center justify-center p-4 z-50"
+          onClick={() => setPreviewAttachment(null)}
+        >
+          <div
+            className="bg-white rounded-xl max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-2.5 border-b border-[#E4E7EC] flex items-center justify-between gap-4">
+              <span className="text-sm font-medium text-[#101828] truncate">
+                {previewAttachment.filename || '图片预览'}
+              </span>
+              <div className="flex items-center gap-2">
+                <a
+                  href={api.attachmentUrl(message.id, previewAttachment.id, false)}
+                  download={previewAttachment.filename || undefined}
+                  className="text-xs text-[#1D4ED8] hover:underline"
+                >
+                  下载原图
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPreviewAttachment(null)}
+                  className="p-1 text-[#667085] hover:text-[#101828] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-4 overflow-auto bg-[#F7F8FA] flex items-center justify-center">
+              <img
+                src={api.attachmentUrl(message.id, previewAttachment.id, true)}
+                alt={previewAttachment.filename}
+                className="max-w-full max-h-[75vh] object-contain rounded"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </article>
+  )
+}

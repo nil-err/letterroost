@@ -1,0 +1,424 @@
+package mimeparse
+
+import (
+	"bytes"
+	"encoding/base64"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/transform"
+)
+
+func encodeGBK(t *testing.T, s string) []byte {
+	t.Helper()
+	b, _, err := transform.Bytes(simplifiedchinese.GB18030.NewEncoder(), []byte(s))
+	if err != nil {
+		t.Fatalf("encodeGBK: %v", err)
+	}
+	return b
+}
+
+func TestParseUTF8SimpleAndHeaders(t *testing.T) {
+	raw := strings.Join([]string{
+		"Message-ID: <msg-001@example.com>",
+		"In-Reply-To: <msg-000@example.com>",
+		"References: <root@example.com> <msg-000@example.com>",
+		"Delivered-To: billing@sample.test",
+		"From: =?UTF-8?B?5byg5LiJ?= <alice@example.com>",
+		"To: Owner <billing@sample.test>, Ops <ops@sample.test>",
+		"Cc: manager@example.com",
+		"Subject: =?UTF-8?B?5rWL6K+V57O757uf6YCa55+l?=",
+		"Date: Tue, 08 Dec 2026 07:30:00 +0800",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"这是一封 UTF-8 合成测试邮件正文，包含多行内容。",
+		"第二行信息。",
+	}, "\r\n")
+
+	p := ParseBytes([]byte(raw))
+	if p.ParseWarning != "" {
+		t.Fatalf("unexpected parse warning: %q", p.ParseWarning)
+	}
+	if p.MessageID != "<msg-001@example.com>" {
+		t.Fatalf("MessageID = %q", p.MessageID)
+	}
+	if p.InReplyTo != "<msg-000@example.com>" || len(p.References) != 2 {
+		t.Fatalf("threading headers wrong: InReplyTo=%q Refs=%v", p.InReplyTo, p.References)
+	}
+	if p.DeliveredTo != "billing@sample.test" {
+		t.Fatalf("DeliveredTo = %q", p.DeliveredTo)
+	}
+	if p.Subject != "测试系统通知" {
+		t.Fatalf("Subject = %q", p.Subject)
+	}
+	if len(p.From) != 1 || p.From[0].Name != "张三" || p.From[0].Address != "alice@example.com" {
+		t.Fatalf("From = %+v", p.From)
+	}
+	if len(p.To) != 2 || len(p.CC) != 1 {
+		t.Fatalf("To=%+v CC=%+v", p.To, p.CC)
+	}
+	wantDate := time.Date(2026, 12, 7, 23, 30, 0, 0, time.UTC)
+	if !p.HasDate || !p.DateUTC.Equal(wantDate) {
+		t.Fatalf("DateUTC = %v (HasDate=%v), want %v", p.DateUTC, p.HasDate, wantDate)
+	}
+	if !strings.Contains(p.TextBody, "合成测试邮件正文") {
+		t.Fatalf("TextBody = %q", p.TextBody)
+	}
+	if !strings.Contains(p.Snippet, "第二行信息") {
+		t.Fatalf("Snippet = %q", p.Snippet)
+	}
+}
+
+func TestParseGBKAndGB18030Chinese(t *testing.T) {
+	subjGBK := base64.StdEncoding.EncodeToString(encodeGBK(t, "财务发票报销回执—GB18030测试"))
+	bodyGBK := encodeGBK(t, "您好，附件是 2026 年 12 月合成测试发票，请及时查收。")
+
+	var buf bytes.Buffer
+	buf.WriteString("Message-ID: <gbk-1@corp.test>\r\n")
+	buf.WriteString("From: finance@corp.test\r\n")
+	buf.WriteString("To: user@example.com\r\n")
+	buf.WriteString("Subject: =?GB2312?B?" + subjGBK + "?=\r\n")
+	buf.WriteString("Date: Mon, 07 Dec 2026 10:00:00 +0800\r\n")
+	buf.WriteString("Content-Type: text/plain; charset=gb2312\r\n")
+	buf.WriteString("\r\n")
+	buf.Write(bodyGBK)
+
+	p := ParseBytes(buf.Bytes())
+	if p.ParseWarning != "" {
+		t.Fatalf("unexpected parse warning: %q", p.ParseWarning)
+	}
+	if p.Subject != "财务发票报销回执—GB18030测试" {
+		t.Fatalf("GBK subject decode mismatch: got %q", p.Subject)
+	}
+	if !strings.Contains(p.TextBody, "合成测试发票") {
+		t.Fatalf("GBK body decode mismatch: got %q", p.TextBody)
+	}
+	if !utf8.ValidString(p.Subject) || !utf8.ValidString(p.TextBody) {
+		t.Fatal("decoded fields must be valid UTF-8")
+	}
+}
+
+func TestParseMultipartAlternativeAndMixedAttachments(t *testing.T) {
+	attContent := bytes.Repeat([]byte("PDFDATA123456789"), 64) // 1024 bytes
+	attB64 := base64.StdEncoding.EncodeToString(attContent)
+
+	raw := strings.Join([]string{
+		"Message-ID: <multi-1@example.com>",
+		"X-Original-To: alias@sample.test",
+		"From: Sender <sender@example.com>",
+		"To: alias@sample.test",
+		"Subject: Quarterly Report & Attachment",
+		"Date: Tue, 08 Dec 2026 09:00:00 +0000",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/mixed; boundary="MIXED_BOUND"`,
+		"",
+		"--MIXED_BOUND",
+		`Content-Type: multipart/alternative; boundary="ALT_BOUND"`,
+		"",
+		"--ALT_BOUND",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Plain text summary of the synthetic report.",
+		"--ALT_BOUND",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<html><body><h1>Synthetic Report</h1><p>HTML summary.</p></body></html>",
+		"--ALT_BOUND--",
+		"--MIXED_BOUND",
+		`Content-Type: application/pdf; name="report_2026.pdf"`,
+		`Content-Disposition: attachment; filename="report_2026.pdf"`,
+		"Content-Transfer-Encoding: base64",
+		"",
+		attB64,
+		"--MIXED_BOUND",
+		`Content-Type: image/png; name="logo.png"`,
+		`Content-Disposition: inline; filename="logo.png"`,
+		"Content-ID: <logo@example.com>",
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString([]byte("PNG-BYTES")),
+		"--MIXED_BOUND--",
+	}, "\r\n")
+
+	p := ParseBytes([]byte(raw))
+	if p.ParseWarning != "" {
+		t.Fatalf("unexpected parse warning: %q", p.ParseWarning)
+	}
+	if p.DeliveredTo != "alias@sample.test" {
+		t.Fatalf("expected X-Original-To fallback in DeliveredTo, got %q", p.DeliveredTo)
+	}
+	if !strings.Contains(p.TextBody, "Plain text summary") {
+		t.Fatalf("TextBody = %q", p.TextBody)
+	}
+	if !strings.Contains(p.HTMLBody, "<h1>Synthetic Report</h1>") {
+		t.Fatalf("HTMLBody = %q", p.HTMLBody)
+	}
+	if len(p.Attachments) != 2 {
+		t.Fatalf("expected 2 attachments, got %d: %+v", len(p.Attachments), p.Attachments)
+	}
+	if p.Attachments[0].Filename != "report_2026.pdf" || p.Attachments[0].Size != int64(len(attContent)) || p.Attachments[0].IsInline {
+		t.Fatalf("unexpected first attachment: %+v", p.Attachments[0])
+	}
+	if p.Attachments[1].Filename != "logo.png" || p.Attachments[1].ContentID != "logo@example.com" || !p.Attachments[1].IsInline {
+		t.Fatalf("unexpected inline attachment: %+v", p.Attachments[1])
+	}
+}
+
+func TestParseHTMLOnlySnippetAndMalformedTolerance(t *testing.T) {
+	// HTML-only email builds clean snippet without tags or style blocks.
+	htmlOnly := strings.Join([]string{
+		"From: news@example.com",
+		"To: reader@example.com",
+		"Subject: HTML Newsletter",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<html><head><style>body{color:red}</style></head><body><p>Hello&nbsp;<b>World</b>!</p></body></html>",
+	}, "\r\n")
+	pHTML := ParseBytes([]byte(htmlOnly))
+	if pHTML.Snippet != "Hello World!" {
+		t.Fatalf("HTML snippet = %q, want %q", pHTML.Snippet, "Hello World!")
+	}
+
+	// Malformed headers, bad charset, bad date, broken From must NEVER panic and must record ParseWarning.
+	malformed := strings.Join([]string{
+		"From: Broken <<>> Display Name broken@example.com",
+		"To: someone@example.com",
+		"Subject: Broken Charset Test",
+		"Date: Not-A-Real-Date-At-All",
+		"Content-Type: text/plain; charset=x-unknown-fake-charset-999",
+		"",
+		"Raw payload still preserved.",
+	}, "\r\n")
+	pBad := ParseBytes([]byte(malformed))
+	if pBad.ParseWarning == "" {
+		t.Fatalf("expected non-empty ParseWarning for malformed message")
+	}
+	if pBad.Subject != "Broken Charset Test" {
+		t.Fatalf("expected best-effort subject preserved, got %q", pBad.Subject)
+	}
+	if len(pBad.From) == 0 || pBad.From[0].Address != "broken@example.com" {
+		t.Fatalf("expected fallback address extraction, got %+v", pBad.From)
+	}
+	if !strings.Contains(pBad.TextBody, "Raw payload still preserved") {
+		t.Fatalf("expected body preserved on unknown charset, got %q", pBad.TextBody)
+	}
+
+	// Completely broken non-RFC5322 garbage must not panic either.
+	garbage := ParseBytes([]byte{0xff, 0xfe, 0x00, 0x01, 'b', 'a', 'd'})
+	if garbage == nil {
+		t.Fatal("ParseBytes returned nil on garbage")
+	}
+	if !utf8.ValidString(garbage.TextBody) {
+		t.Fatal("garbage fallback body must be valid UTF-8")
+	}
+}
+
+func TestParseFlexibleDateHeaders(t *testing.T) {
+	validCases := []struct {
+		name string
+		date string
+		want time.Time
+	}{
+		{
+			name: "no_weekday_no_tz_oct",
+			date: "20 Oct 2025 19:13:08",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "no_weekday_no_tz_nov",
+			date: "20 Nov 2025 19:46:59",
+			want: time.Date(2025, 11, 20, 19, 46, 59, 0, time.UTC),
+		},
+		{
+			name: "multiple_spaces",
+			date: "20  Oct  2025  19:13:08",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "tabs_and_folded_whitespace",
+			date: "Mon,20\tOct\r\n  2025   19:13:08",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "trailing_utc_comment",
+			date: "20 Oct 2025 19:13:08 (UTC)",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "trailing_hkt_comment_with_offset",
+			date: "Mon, 20 Oct 2025 19:13:08 +0800 (HKT)",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "trailing_gmt_comment_with_offset",
+			date: "20 Oct 2025 19:13:08 +0800 (GMT+08:00)",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "colon_offset_no_weekday",
+			date: "20 Oct 2025 19:13:08 +08:00",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "colon_offset_with_weekday_and_comment",
+			date: "Mon, 20 Oct 2025 19:13:08 +08:00 (CST)",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "gmt_colon_offset",
+			date: "20 Oct 2025 19:13:08 GMT+08:00",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "gmt_compact_offset",
+			date: "20 Oct 2025 19:13:08 GMT+0800",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "utc_short_positive_offset",
+			date: "20 Oct 2025 19:13:08 UTC+8",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "utc_short_negative_offset",
+			date: "20 Oct 2025 19:13:08 UTC-5",
+			want: time.Date(2025, 10, 21, 0, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "gmt_half_hour_offset",
+			date: "20 Oct 2025 19:13:08 GMT+5:30",
+			want: time.Date(2025, 10, 20, 13, 43, 8, 0, time.UTC),
+		},
+		{
+			name: "bare_gmt_preserved",
+			date: "20  Oct  2025  19:13:08  GMT",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "bare_utc_preserved",
+			date: "20  Oct  2025  19:13:08  UTC",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "explicit_negative_offset_with_est_comment",
+			date: "20  Oct  2025  19:13:08  -0500  (EST)",
+			want: time.Date(2025, 10, 21, 0, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "missing_seconds_no_tz",
+			date: "20 Oct 2025 19:13",
+			want: time.Date(2025, 10, 20, 19, 13, 0, 0, time.UTC),
+		},
+		{
+			name: "missing_seconds_with_weekday_and_offset",
+			date: "Mon, 20 Oct 2025 19:13 +0800",
+			want: time.Date(2025, 10, 20, 11, 13, 0, 0, time.UTC),
+		},
+		{
+			name: "two_digit_year_no_tz",
+			date: "20 Oct 25 19:13:08",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "two_digit_year_with_weekday_and_offset",
+			date: "Mon, 20 Oct 25 19:13:08 +0800",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "full_month_name_no_tz",
+			date: "20 October 2025 19:13:08",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "full_month_name_with_weekday_and_offset",
+			date: "Mon, 20 October 2025 19:13:08 +0800",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "iso_without_tz",
+			date: "2025-10-20T19:13:08",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "slash_date_with_offset",
+			date: "2025/10/20 19:13:08 +0800",
+			want: time.Date(2025, 10, 20, 11, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "slash_date_no_tz",
+			date: "2025/10/20 19:13:08",
+			want: time.Date(2025, 10, 20, 19, 13, 8, 0, time.UTC),
+		},
+		{
+			name: "ansic_double_space_single_digit_day",
+			date: "Mon Jan  2 15:04:05 2006",
+			want: time.Date(2006, 1, 2, 15, 4, 5, 0, time.UTC),
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			raw := strings.Join([]string{
+				"Message-ID: <date-valid-" + tc.name + "@example.com>",
+				"From: sender@example.com",
+				"To: recipient@example.com",
+				"Subject: Synthetic Date Test",
+				"Date: " + tc.date,
+				"",
+				"Synthetic body.",
+			}, "\r\n")
+			p := ParseBytes([]byte(raw))
+			if !p.HasDate {
+				t.Fatalf("Date %q: expected HasDate=true, got false (warning=%q)", tc.date, p.ParseWarning)
+			}
+			if !p.DateUTC.Equal(tc.want) {
+				t.Fatalf("Date %q: DateUTC = %v, want %v", tc.date, p.DateUTC, tc.want)
+			}
+			if p.ParseWarning != "" {
+				t.Fatalf("Date %q: unexpected ParseWarning = %q", tc.date, p.ParseWarning)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		date string
+	}{
+		{name: "nonsense", date: "invalid-date-foo"},
+		{name: "plain_text", date: "not a date"},
+		{name: "bad_iso_month_day", date: "2025-99-99"},
+		{name: "day_out_of_range", date: "32 Oct 2025 19:13:08"},
+		{name: "hour_out_of_range", date: "20 Oct 2025 25:13:08"},
+		{name: "invalid_named_tz_hour", date: "20 Oct 2025 19:13:08 UTC+25:00"},
+		{name: "invalid_named_tz_minute", date: "20 Oct 2025 19:13:08 GMT+08:99"},
+		{name: "only_comment", date: "(UTC)"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			raw := strings.Join([]string{
+				"Message-ID: <date-invalid-" + tc.name + "@example.com>",
+				"From: sender@example.com",
+				"To: recipient@example.com",
+				"Subject: Synthetic Invalid Date Test",
+				"Date: " + tc.date,
+				"",
+				"Synthetic body.",
+			}, "\r\n")
+			p := ParseBytes([]byte(raw))
+			if p.HasDate {
+				t.Fatalf("Date %q: expected HasDate=false, got true (%v)", tc.date, p.DateUTC)
+			}
+			if !strings.Contains(p.ParseWarning, "unparseable Date header") {
+				t.Fatalf("Date %q: expected unparseable Date header warning, got %q", tc.date, p.ParseWarning)
+			}
+		})
+	}
+
+	if dt, ok := parseFlexibleDate(""); ok || !dt.IsZero() {
+		t.Fatalf("parseFlexibleDate(%q) = (%v, %v), want zero/false", "", dt, ok)
+	}
+}
