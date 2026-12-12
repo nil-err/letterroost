@@ -151,8 +151,9 @@ func TestSecurityEnrollment(t *testing.T) {
 	f, secret = begin()
 	f.Set("new_code", code(secret))
 	call(200, "logout", origin, "application/json", "{}")
-	// Replaying the previous cookie cannot complete the abandoned flow.
-	page(409, f)
+	// Logout now revokes the token server-side, so replaying the previous
+	// cookie is rejected as unauthenticated before the form is examined.
+	page(401, f)
 	cookie = login(200, "")
 	csrf = extract(page(200, nil), `name="csrf" value="([^"]+)"`)
 	start.Set("csrf", csrf)

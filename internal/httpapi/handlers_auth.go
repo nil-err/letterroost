@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nil-err/letterroost/internal/auth"
+	"github.com/nil-err/letterroost/internal/db"
 )
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -134,13 +135,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if s.factor != nil {
-		if c, err := s.sessions.AuthenticateRequest(r); err == nil {
+	if c, err := s.sessions.AuthenticateRequest(r); err == nil {
+		if s.factor != nil {
 			s.factor.mu.Lock()
 			if p := s.factor.pending; p != nil && p.session == c.Nonce {
 				s.factor.pending = nil
 			}
 			s.factor.mu.Unlock()
+		}
+		// Revoke server-side so a copy of this cookie stops working too,
+		// including after a restart. A token that is already invalid has
+		// nothing left to revoke.
+		if s.store != nil {
+			if err := db.RevokeSession(r.Context(), s.store.DB(), c.Nonce, time.Unix(c.ExpiresAt, 0)); err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to revoke session")
+				return
+			}
 		}
 	}
 	s.sessions.ClearCookie(w, r)
