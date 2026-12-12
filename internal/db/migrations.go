@@ -437,4 +437,12 @@ CREATE TRIGGER web_authenticator_no_reset BEFORE UPDATE ON web_authenticator
  WHEN NEW.sealed='fresh' BEGIN SELECT RAISE(ABORT,'cannot reset authenticator'); END;
 `,
 	},
+	{
+		Version: 8,
+		Name:    "draft_send_lookup",
+		SQL: `
+CREATE INDEX idx_send_idempotency_active_draft ON send_idempotency(draft_id)
+WHERE draft_id != '' AND status != 'failed';
+`,
+	},
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -140,7 +141,7 @@ func newComposeTestHarness(t *testing.T, maxAttBytes int64) *composeTestHarness 
 	}
 }
 
-func uploadMultipartFile(t *testing.T, client *http.Client, endpoint, origin, filename string, data []byte) (*http.Response, []byte) {
+func uploadMultipartFile(t *testing.T, client *http.Client, endpoint, origin, filename string, data []byte, ifMatch ...string) (*http.Response, []byte) {
 	t.Helper()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -158,6 +159,9 @@ func uploadMultipartFile(t *testing.T, client *http.Client, endpoint, origin, fi
 		t.Fatalf("NewRequest multipart: %v", err)
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if len(ifMatch) != 0 {
+		req.Header.Set("If-Match", ifMatch[0])
+	}
 	req.Header.Set("Accept", "application/json")
 	if origin != "" {
 		req.Header.Set("Origin", origin)
@@ -366,30 +370,32 @@ func TestHTTPAPIM2IdentitiesDraftsAttachmentsComposeContextAndSend(t *testing.T)
 	}
 
 	// Upload a valid attachment (<= 256 bytes) AND an oversized attachment (> 256 bytes -> 413).
-	resp, raw = uploadMultipartFile(t, client, h.server.URL+"/api/drafts/"+draftID+"/attachments", h.server.URL, "note.txt", []byte("small note"))
+	resp, raw = uploadMultipartFile(t, client, h.server.URL+"/api/drafts/"+draftID+"/attachments", h.server.URL, "note.txt", []byte("small note"), fmt.Sprintf("%q", drfWrap.Draft.ContentDigest))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("upload draft attachment: %d %s", resp.StatusCode, string(raw))
 	}
 	var attWrap struct {
-		Attachment draftAttachmentDTO `json:"attachment"`
+		Attachment    draftAttachmentDTO `json:"attachment"`
+		ContentDigest string             `json:"content_digest"`
 	}
 	_ = json.Unmarshal(raw, &attWrap)
 
-	bigResp, _ := uploadMultipartFile(t, client, h.server.URL+"/api/drafts/"+draftID+"/attachments", h.server.URL, "big.bin", bytes.Repeat([]byte("X"), 400))
+	bigResp, _ := uploadMultipartFile(t, client, h.server.URL+"/api/drafts/"+draftID+"/attachments", h.server.URL, "big.bin", bytes.Repeat([]byte("X"), 400), fmt.Sprintf("%q", attWrap.ContentDigest))
 	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized attachment, got %d", bigResp.StatusCode)
 	}
 
 	// Upload and delete a second attachment to verify DELETE /api/drafts/:id/attachments/:attId.
-	resp, raw = uploadMultipartFile(t, client, h.server.URL+"/api/drafts/"+draftID+"/attachments", h.server.URL, "temp.txt", []byte("to delete"))
+	resp, raw = uploadMultipartFile(t, client, h.server.URL+"/api/drafts/"+draftID+"/attachments", h.server.URL, "temp.txt", []byte("to delete"), fmt.Sprintf("%q", attWrap.ContentDigest))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("upload temp attachment: %d %s", resp.StatusCode, string(raw))
 	}
 	var tempAttWrap struct {
-		Attachment draftAttachmentDTO `json:"attachment"`
+		Attachment    draftAttachmentDTO `json:"attachment"`
+		ContentDigest string             `json:"content_digest"`
 	}
 	_ = json.Unmarshal(raw, &tempAttWrap)
-	resp, _ = doJSON(t, client, http.MethodDelete, h.server.URL+"/api/drafts/"+draftID+"/attachments/"+tempAttWrap.Attachment.ID, nil, h.server.URL)
+	resp, _ = doJSON(t, client, http.MethodDelete, h.server.URL+"/api/drafts/"+draftID+"/attachments/"+tempAttWrap.Attachment.ID, nil, h.server.URL, fmt.Sprintf("%q", tempAttWrap.ContentDigest))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("delete draft attachment: %d", resp.StatusCode)
 	}
@@ -472,5 +478,129 @@ func TestHTTPAPIM2IdentitiesDraftsAttachmentsComposeContextAndSend(t *testing.T)
 	resp, _ = doJSON(t, client, http.MethodDelete, h.server.URL+"/api/accounts/"+accID+"/identities/"+idn2Wrap.Identity.ID, nil, h.server.URL)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE identity failed: %d", resp.StatusCode)
+	}
+}
+
+func TestAccountHistoryLocksLoginAndPorts(t *testing.T) {
+	ctx := context.Background()
+	h := newComposeTestHarness(t, 256)
+	client := newAuthedClient(t, h.testAPIHarness)
+	resp, raw := doJSON(t, client, http.MethodPost, h.server.URL+"/api/accounts", map[string]any{
+		"name": "Archive", "email": "owner@example.invalid", "username": "archive-login",
+		"password": "fixture-old", "imap_host": "imap.example.invalid", "imap_port": 993,
+		"smtp_host": "smtp.example.invalid", "smtp_port": 465,
+	}, h.server.URL)
+	var created struct{ Account accountDTO }
+	if resp.StatusCode != http.StatusCreated || json.Unmarshal(raw, &created) != nil {
+		t.Fatalf("create account: status %d %s", resp.StatusCode, raw)
+	}
+	id := created.Account.ID
+	if _, err := h.engine.IngestLocal(ctx, archive.IngestRequest{AccountID: id, Raw: strings.NewReader("From: sender@example.invalid\r\nTo: owner@example.invalid\r\nSubject: Fixture\r\n\r\nBody\r\n")}); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := h.server.URL + "/api/accounts/" + id
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{"imap-port", map[string]any{"imap_port": 1993}},
+		{"smtp-port", map[string]any{"smtp_port": 2465}},
+		{"username", map[string]any{"username": "other-login", "password": "fixture-new"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, _ := doJSON(t, client, http.MethodPut, endpoint, tc.payload, h.server.URL)
+			if resp.StatusCode != http.StatusConflict {
+				t.Fatalf("status %d, want 409", resp.StatusCode)
+			}
+		})
+	}
+	resp, raw = doJSON(t, client, http.MethodPut, endpoint, map[string]any{"password": "fixture-rotated"}, h.server.URL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rotate password: %d %s", resp.StatusCode, raw)
+	}
+	account, err := db.GetAccountByID(ctx, h.store.DB(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := h.cipher.DecryptCredentials(account.EncryptedCredentials)
+	if err != nil || creds.Username != "archive-login" || creds.Password != "fixture-rotated" ||
+		account.IMAPPort != 993 || account.SMTPPort != 465 {
+		t.Fatal("password-only rotation changed the login or ports")
+	}
+}
+
+func TestDraftAttachmentMutationsRejectUnreviewedContent(t *testing.T) {
+	ctx := context.Background()
+	h := newComposeTestHarness(t, 256)
+	client := newAuthedClient(t, h.testAPIHarness)
+	account := &db.Account{Name: "Approval", Email: "owner@example.invalid", Sensitivity: db.SensitivityPersonal}
+	if err := db.CreateAccount(ctx, h.store.DB(), account); err != nil {
+		t.Fatal(err)
+	}
+	d := &db.Draft{AccountID: account.ID, Subject: "Original", TextBody: "Reviewed",
+		ToJSON: mimeparse.FormatAddressesJSON([]mimeparse.Address{{Address: "recipient@example.invalid"}})}
+	if err := db.CreateDraft(ctx, h.store.DB(), d); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := h.server.URL + "/api/drafts/" + d.ID
+	getDraft := func() draftDTO {
+		t.Helper()
+		resp, raw := doJSON(t, client, http.MethodGet, endpoint, nil, h.server.URL)
+		var wrapper struct{ Draft draftDTO }
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &wrapper) != nil || wrapper.Draft.ContentDigest == "" {
+			t.Fatalf("load draft: %d %s", resp.StatusCode, raw)
+		}
+		return wrapper.Draft
+	}
+	first := getDraft()
+	resp, raw := uploadMultipartFile(t, client, endpoint+"/attachments", h.server.URL, "first.txt", []byte("fixture"), fmt.Sprintf("%q", first.ContentDigest))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("fresh upload: %d %s", resp.StatusCode, raw)
+	}
+	reviewed := getDraft()
+	resp, raw = doJSON(t, client, http.MethodPut, endpoint, map[string]any{"subject": "Changed", "text_body": "Unreviewed", "to": []string{"other@example.invalid"}}, h.server.URL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("change draft: %d %s", resp.StatusCode, raw)
+	}
+	current := getDraft()
+
+	t.Run("upload", func(t *testing.T) {
+		resp, raw := uploadMultipartFile(t, client, endpoint+"/attachments", h.server.URL, "stale.txt", []byte("fixture"), fmt.Sprintf("%q", reviewed.ContentDigest))
+		if resp.StatusCode != http.StatusConflict {
+			t.Fatalf("stale upload: %d %s", resp.StatusCode, raw)
+		}
+	})
+	remove := func(digest string) (int, []byte) {
+		t.Helper()
+		resp, raw := doJSON(t, client, http.MethodDelete, endpoint+"/attachments/"+reviewed.Attachments[0].ID, nil, h.server.URL, fmt.Sprintf("%q", digest))
+		return resp.StatusCode, raw
+	}
+	t.Run("delete", func(t *testing.T) {
+		if code, raw := remove(reviewed.ContentDigest); code != http.StatusConflict {
+			t.Fatalf("stale delete: %d %s", code, raw)
+		}
+	})
+	resp, _ = doJSON(t, client, http.MethodPut, endpoint, map[string]any{"text_body": "Stale editor"}, h.server.URL, fmt.Sprintf("%q", reviewed.ContentDigest))
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale save status: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, client, http.MethodPost, endpoint+"/approve-mcp-send", map[string]any{"expected_content_digest": reviewed.ContentDigest}, h.server.URL)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale approval status: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, client, http.MethodPost, endpoint+"/send", map[string]any{"expected_content_digest": reviewed.ContentDigest}, h.server.URL)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale send status: %d", resp.StatusCode)
+	}
+	if after := getDraft(); after.ContentDigest != current.ContentDigest {
+		t.Fatal("a stale mutation changed the draft")
+	}
+	if code, raw := remove(current.ContentDigest); code != http.StatusOK {
+		t.Fatalf("reviewed delete: %d %s", code, raw)
+	}
+	approved := getDraft()
+	resp, raw = doJSON(t, client, http.MethodPost, endpoint+"/approve-mcp-send", map[string]any{"expected_content_digest": approved.ContentDigest}, h.server.URL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve refreshed draft: %d %s", resp.StatusCode, raw)
 	}
 }

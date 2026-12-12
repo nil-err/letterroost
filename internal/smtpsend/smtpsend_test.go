@@ -1428,11 +1428,16 @@ func TestSMTPData250ThenLocalArchiveFailureRetryRecoversWithoutResend(t *testing
 		t.Fatalf("expected staged tmp file %q to exist on disk: %v", stagedPath, serr)
 	}
 
-	// Attempt 2 with SAME idempotency_key: MUST NOT dial SMTP again; MUST recover local Sent archival + clean up draft!
-	res2, err := svc.SendDraft(ctx, drf.ID, idemKey)
+	// Build a new service as well as using a new key. The binding lives in SQLite.
+	reopened := NewService(store, storageMgr, eng, svc.dialer, svc.resolver)
+	res2, err := reopened.SendDraft(ctx, drf.ID, "reopened-editor-key")
 	if err != nil {
 		t.Fatalf("retry recovery failed: %v", err)
 	}
+	if got := fakeSrv.dataDelivered.Load(); got != 1 {
+		t.Fatalf("retry re-sent email over SMTP: deliveries=%d", got)
+	}
+
 	if !res2.Deduplicated || res2.Message == nil || !res2.Message.IsSent || res2.Message.State != db.StateRemoteRemoved || res2.Message.InboxActive {
 		t.Fatalf("unexpected recovered Sent result: %+v", res2)
 	}
@@ -1466,8 +1471,8 @@ func TestSMTPData250ThenLocalArchiveFailureRetryRecoversWithoutResend(t *testing
 		t.Fatalf("expected draft temp dir removed after recovery, got %v", derr)
 	}
 
-	// Attempt 3 with SAME idempotency_key after draft deletion: still returns cached Sent message, 0 extra SMTP sends.
-	res3, err := svc.SendDraft(ctx, drf.ID, idemKey)
+	// A retry after draft deletion still resolves against the original delivery.
+	res3, err := reopened.SendDraft(ctx, drf.ID, "")
 	if err != nil || !res3.Deduplicated || res3.Message.ID != res2.Message.ID {
 		t.Fatalf("third retry unexpected: res=%+v err=%v", res3, err)
 	}

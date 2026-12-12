@@ -155,7 +155,7 @@ func newAuthedClient(t *testing.T, h *testAPIHarness) *http.Client {
 	return client
 }
 
-func doJSON(t *testing.T, client *http.Client, method, endpoint string, payload any, origin string) (*http.Response, []byte) {
+func doJSON(t *testing.T, client *http.Client, method, endpoint string, payload any, origin string, ifMatch ...string) (*http.Response, []byte) {
 	t.Helper()
 	var body io.Reader
 	if payload != nil {
@@ -171,6 +171,9 @@ func doJSON(t *testing.T, client *http.Client, method, endpoint string, payload 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if len(ifMatch) != 0 {
+		req.Header.Set("If-Match", ifMatch[0])
+	}
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}

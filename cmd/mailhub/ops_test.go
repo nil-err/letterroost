@@ -82,6 +82,36 @@ func TestCLIBackupDB(t *testing.T) {
 	}
 }
 
+func TestCLIBackupDBRefusesExistingOutputUnlessOverwrite(t *testing.T) {
+	t.Setenv("MAILHUB_DATA_DIR", "")
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "mailhub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	dest := filepath.Join(t.TempDir(), "existing.sqlite")
+	const marker = "original output"
+	if err := os.WriteFile(dest, []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"backup-db", "--data-dir", dataDir, "--output", dest}
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	contents, err := os.ReadFile(dest)
+	if code != 1 || !strings.Contains(stderr.String(), "already exists") || err != nil || string(contents) != marker {
+		t.Fatalf("existing output was not protected: exit=%d unchanged=%t stderr=%q read=%v", code, string(contents) == marker, stderr.String(), err)
+	}
+	if code := run(append(args, "--overwrite"), &stdout, &stderr); code != 0 {
+		t.Fatalf("explicit overwrite exit=%d: %s", code, stderr.String())
+	}
+	if err := db.VerifySnapshotReadOnly(ctx, dest); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCLIHealthcheck(t *testing.T) {
 	// Ensure HTTP_PROXY cannot break localhost healthchecks.
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")

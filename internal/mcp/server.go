@@ -161,7 +161,7 @@ func (s *Server) ApproveDraftForMCPSend(ctx context.Context, draftID, expectedCo
 		if err != nil {
 			return fmt.Errorf("load draft attachments: %w", err)
 		}
-		digest := ComputeDraftContentDigest(draft, atts)
+		digest := db.ComputeDraftContentDigest(draft, atts)
 		if subtle.ConstantTimeCompare([]byte(digest), []byte(expectedDigest)) != 1 {
 			return ErrDraftContentMismatch
 		}

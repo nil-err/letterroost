@@ -1,0 +1,222 @@
+name: CI and GHCR
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      digest: ${{ steps.verify.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - id: meta
+        shell: bash
+        run: |
+          version=dev
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            [[ ${#GITHUB_REF_NAME} -le 128 ]]
+            version=${GITHUB_REF_NAME#v}
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - name: Test and build
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+          (cd web && npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run lint && npm run build)
+          python3 ci/test_latest.py
+          go vet ./...
+          (umask 077 && go test -p 1 -race -count=1 ./...)
+          git diff --exit-code HEAD
+          bash ci/build.sh "$RUNNER_TEMP" "$VERSION"
+      - id: verify
+        name: Boot both OCI layers
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          sudo unshare --net python3 ci/smoke.py "$RUNNER_TEMP/oci" "$VERSION" "$(git rev-parse HEAD)"
+          echo "digest=$(jq -er '.manifests[0].digest' "$RUNNER_TEMP/oci/index.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push' && github.event.created && github.ref_type == 'tag' && github.repository == 'nil-err/letterroost'
+        with:
+          name: verified-oci
+          path: ${{ runner.temp }}/oci
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    concurrency:
+      group: letterroost-ghcr
+      cancel-in-progress: false
+    if: github.event_name == 'push' && github.event.created && github.ref_type == 'tag' && github.repository == 'nil-err/letterroost'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-oci
+          path: oci
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+      - name: Publish verified index
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          DIGEST: ${{ needs.check.outputs.digest }}
+        run: |
+          image=ghcr.io/nil-err/letterroost
+          [[ "v$VERSION" == "$GITHUB_REF_NAME" ]]
+          [[ "sha256:$(skopeo inspect --raw oci:oci:candidate | sha256sum | cut -d' ' -f1)" == "$DIGEST" ]]
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/ghcr.json"
+          printf '%s' "$TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          # Inspect both aliases before the first copy. Only an explicit registry
+          # MANIFEST_UNKNOWN is a missing tag. Never infer absence from list-tags.
+          missing=$(python3 - "$image" "$VERSION" <<'PY'
+          import base64, hashlib, http.client, json, os, sys
+
+          image, version = sys.argv[1:]
+          host, repository = image.split("/", 1)
+
+          def get(path, authorization):
+              conn = http.client.HTTPSConnection(host, timeout=30)
+              try:
+                  conn.request("GET", path, headers={
+                      "Authorization": authorization,
+                      "Accept": "application/json, application/vnd.oci.image.index.v1+json, "
+                                "application/vnd.docker.distribution.manifest.list.v2+json",
+                  })
+                  response = conn.getresponse()
+                  return response.status, response.getheader("Docker-Content-Digest"), response.read()
+              finally:
+                  conn.close()
+
+          auth = os.environ["GITHUB_ACTOR"] + ":" + os.environ["TOKEN"]
+          status, _, body = get(f"/token?service={host}&scope=repository:{repository}:pull",
+                                "Basic " + base64.b64encode(auth.encode()).decode())
+          if status != 200:
+              sys.exit("Cannot authorize registry preflight")
+          token = json.loads(body)["token"]
+          if not isinstance(token, str) or not token:
+              sys.exit("Missing registry token")
+
+          missing = []
+          aliases = {
+              tag: get(f"/v2/{repository}/manifests/{tag}", "Bearer " + token)
+              for tag in (version, "v" + version)
+          }
+          for tag, (status, digest, body) in aliases.items():
+              if status == 404:
+                  errors = json.loads(body)["errors"]
+                  if isinstance(errors, list) and len(errors) == 1 and errors[0]["code"] == "MANIFEST_UNKNOWN":
+                      missing.append(tag)
+                      continue
+              if status != 200 or digest != "sha256:" + hashlib.sha256(body).hexdigest():
+                  sys.exit(f"Cannot verify {tag}, refusing to publish")
+              if digest != os.environ["DIGEST"]:
+                  sys.exit(f"Conflicting digest for {tag}, use a new version")
+          print(*missing)
+          PY
+          )
+          unset TOKEN
+          publish_tag() {
+            skopeo copy --all --preserve-digests oci:oci:candidate "docker://$image:$1"
+            local actual
+            actual=$(skopeo inspect --raw "docker://$image:$1" | sha256sum | cut -d' ' -f1)
+            [[ "sha256:$actual" == "$DIGEST" ]]
+          }
+          for tag in "$VERSION" "v$VERSION"; do
+            if [[ " $missing " == *" $tag "* ]]; then
+              publish_tag "$tag"
+            fi
+          done
+
+          # Keep the write job checkout-free. Only a successful comparison permits promotion.
+          if python3 - "$image" "$VERSION" <<'PY'
+          import json, re, subprocess, sys
+
+          image, candidate = sys.argv[1:]
+          repo = "docker://" + image
+          version = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+          def require(valid):
+              if not valid:
+                  raise ValueError("inconsistent registry response")
+
+          def read(*args):
+              return subprocess.check_output(["skopeo", *args], timeout=30, stderr=subprocess.DEVNULL)
+
+          def number(tag):
+              return tuple(map(int, version.fullmatch(tag).groups()))
+
+          def promote():
+              raw = read("inspect", "--raw", repo + ":latest")
+              index = json.loads(raw)
+              require(index["schemaVersion"] == 2 and index["mediaType"] in (
+                  "application/vnd.oci.image.index.v1+json",
+                  "application/vnd.docker.distribution.manifest.list.v2+json"))
+              platforms = {}
+              for entry in index["manifests"]:
+                  platform = entry["platform"]
+                  arch = platform["architecture"]
+                  require(platform["os"] == "linux" and arch not in platforms)
+                  digest = entry["digest"]
+                  require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest))
+                  cfg = json.loads(read("inspect", "--config", repo + "@" + digest))
+                  require(cfg["os"] == "linux" and cfg["architecture"] == arch)
+                  platforms[arch] = cfg["config"]["Labels"]["org.opencontainers.image.version"]
+              require(set(platforms) == {"amd64", "arm64"} and len(set(platforms.values())) == 1)
+              current = platforms["amd64"]
+              target = number(candidate)
+              if target <= number(current):
+                  return False
+
+              listing = json.loads(read("list-tags", repo))
+              tags = listing["Tags"]
+              require(listing["Repository"] == image and isinstance(tags, list))
+              require(all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", t) for t in tags))
+              require({"latest", candidate, "v" + candidate} <= set(tags))
+              require(current in tags or "v" + current in tags)
+              stable = [t.removeprefix("v") for t in tags]
+              if any(number(t) > target for t in stable if version.fullmatch(t)):
+                  return False
+              return read("inspect", "--raw", repo + ":latest") == raw
+
+          try:
+              allowed = promote()
+          except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+              print("::warning::Cannot verify stable versions. Keeping latest unchanged.")
+              sys.exit(1)
+          sys.exit(0 if allowed else 1)
+          PY
+          then
+            publish_tag latest
+          else
+            echo "Kept latest unchanged. Both version tags verified."
+          fi

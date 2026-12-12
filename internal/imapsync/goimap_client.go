@@ -592,76 +592,31 @@ func (s *goIMAPSession) FetchRawPeek(ctx context.Context, uid uint32, handle fun
 		dst = s.fetchWriterFactory(tmpFile)
 	}
 
-	meta := MessageMeta{UID: uid}
-	gotBody := false
+	var meta MessageMeta
 	op := fmt.Sprintf("FETCH UID %d", uid)
-
 	if err := s.runCommand(ctx, s.getFetchTimeout(), op, func() error {
-		bodySec := &imap.FetchItemBodySection{Peek: true} // STRICTLY BODY.PEEK[] — never modifies \Seen
-		fetchCmd := s.client.Fetch(imap.UIDSetNum(imap.UID(uid)), &imap.FetchOptions{
-			UID:          true,
-			Flags:        true,
-			InternalDate: true,
-			BodySection:  []*imap.FetchItemBodySection{bodySec},
-		})
-
-		var spoolErr error
-		if msg := fetchCmd.Next(); msg != nil {
-			for {
-				item := msg.Next()
-				if item == nil {
+		uidSet := imap.UIDSetNum(imap.UID(uid))
+		var gotBody bool
+		var err error
+		meta, gotBody, err = s.spoolFetchBody(uidSet, uid, dst)
+		if err == nil && !gotBody {
+			// go-imap routes UID FETCH literals before it can read a trailing UID.
+			// Resolve the current sequence number without a literal, then fetch using
+			// that number so routing is independent of field order. spoolFetchBody
+			// verifies the returned UID before its bytes can reach the caller.
+			matches, lookupErr := s.client.Fetch(uidSet, &imap.FetchOptions{UID: true}).Collect()
+			if lookupErr != nil {
+				return lookupErr
+			}
+			for _, match := range matches {
+				if match.UID == imap.UID(uid) {
+					meta, gotBody, err = s.spoolFetchBody(imap.SeqSetNum(match.SeqNum), uid, dst)
 					break
-				}
-				switch v := item.(type) {
-				case imapclient.FetchItemDataUID:
-					meta.UID = uint32(v.UID)
-				case imapclient.FetchItemDataFlags:
-					for _, f := range v.Flags {
-						switch f {
-						case imap.FlagSeen:
-							meta.Seen = true
-						case imap.FlagFlagged:
-							meta.Flagged = true
-						}
-					}
-				case imapclient.FetchItemDataInternalDate:
-					meta.InternalDate = v.Time.UTC()
-				case imapclient.FetchItemDataBodySection:
-					if v.Literal != nil && !gotBody {
-						gotBody = true
-						expectedSize := v.Literal.Size()
-						if expectedSize < 0 {
-							spoolErr = fmt.Errorf("%w: uid=%d negative declared size %d", ErrTruncatedFetch, uid, expectedSize)
-							s.abortLiteralFetch(v.Literal, false)
-							return spoolErr
-						}
-						tracker := &literalReadTracker{r: v.Literal}
-						written, copyErr := io.Copy(dst, tracker)
-						if copyErr != nil {
-							spoolErr = fmt.Errorf("read imap literal uid=%d: %w", uid, copyErr)
-							// Connection/write failed mid-literal; close underlying conn first and only
-							// drain literal if Read never errored (i.e. local Write failed), unblocking
-							// go-imap/v2's decoder without racing on bufio.Reader.
-							s.abortLiteralFetch(v.Literal, tracker.readErr)
-							return spoolErr
-						}
-						if written != expectedSize {
-							spoolErr = fmt.Errorf("%w: uid=%d got %d bytes, expected %d", ErrTruncatedFetch, uid, written, expectedSize)
-							s.abortLiteralFetch(v.Literal, tracker.readErr)
-							return spoolErr
-						}
-					}
 				}
 			}
 		}
-
-		// MANDATORY P0-1 GATE: Wait for full FETCH command completion BEFORE invoking handle/IngestLocal.
-		closeErr := fetchCmd.Close()
-		if spoolErr != nil {
-			return spoolErr
-		}
-		if closeErr != nil {
-			return fmt.Errorf("imap FETCH UID %d failed: %w", uid, closeErr)
+		if err != nil {
+			return err
 		}
 		if !gotBody {
 			return fmt.Errorf("imap FETCH UID %d returned empty body section", uid)
@@ -682,6 +637,66 @@ func (s *goIMAPSession) FetchRawPeek(ctx context.Context, uid uint32, handle fun
 		return fmt.Errorf("rewind imap fetch temp file: %w", err)
 	}
 	return handle(meta, tmpFile)
+}
+
+// spoolFetchBody keeps the literal private until the tagged response succeeds
+// and the response identifies the requested UID.
+func (s *goIMAPSession) spoolFetchBody(set imap.NumSet, uid uint32, dst io.Writer) (MessageMeta, bool, error) {
+	bodySec := &imap.FetchItemBodySection{Peek: true}
+	fetchCmd := s.client.Fetch(set, &imap.FetchOptions{
+		UID: true, Flags: true, InternalDate: true,
+		BodySection: []*imap.FetchItemBodySection{bodySec},
+	})
+	var meta MessageMeta
+	gotBody := false
+	if msg := fetchCmd.Next(); msg != nil {
+		for item := msg.Next(); item != nil; item = msg.Next() {
+			switch v := item.(type) {
+			case imapclient.FetchItemDataUID:
+				meta.UID = uint32(v.UID)
+			case imapclient.FetchItemDataFlags:
+				for _, f := range v.Flags {
+					switch f {
+					case imap.FlagSeen:
+						meta.Seen = true
+					case imap.FlagFlagged:
+						meta.Flagged = true
+					}
+				}
+			case imapclient.FetchItemDataInternalDate:
+				meta.InternalDate = v.Time.UTC()
+			case imapclient.FetchItemDataBodySection:
+				if v.Literal == nil || gotBody || !v.MatchCommand(bodySec) {
+					continue
+				}
+				expectedSize := v.Literal.Size()
+				if expectedSize < 0 {
+					s.abortLiteralFetch(v.Literal, false)
+					return meta, false, fmt.Errorf("%w: uid=%d negative declared size %d", ErrTruncatedFetch, uid, expectedSize)
+				}
+				tracker := &literalReadTracker{r: v.Literal}
+				written, err := io.Copy(dst, tracker)
+				if err != nil {
+					// Close the connection before draining on a local write failure so
+					// go-imap can exit without racing another reader.
+					s.abortLiteralFetch(v.Literal, tracker.readErr)
+					return meta, false, fmt.Errorf("read imap literal uid=%d: %w", uid, err)
+				}
+				if written != expectedSize {
+					s.abortLiteralFetch(v.Literal, tracker.readErr)
+					return meta, false, fmt.Errorf("%w: uid=%d got %d bytes, expected %d", ErrTruncatedFetch, uid, written, expectedSize)
+				}
+				gotBody = true
+			}
+		}
+	}
+	if err := fetchCmd.Close(); err != nil {
+		return meta, false, fmt.Errorf("imap FETCH UID %d failed: %w", uid, err)
+	}
+	if gotBody && meta.UID != uid {
+		return meta, false, fmt.Errorf("imap FETCH UID mismatch: requested %d, received %d", uid, meta.UID)
+	}
+	return meta, gotBody, nil
 }
 
 func (s *goIMAPSession) StoreDeleted(ctx context.Context, uid uint32) error {

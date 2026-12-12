@@ -7,7 +7,7 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
-private enum WebError: LocalizedError {
+enum WebError: LocalizedError {
     case address, login, storage, expired, response(Int)
 
     var errorDescription: String? {
@@ -242,13 +242,15 @@ final class WebSession: NSObject, ObservableObject, ASWebAuthenticationPresentat
     }
 
     private func send(_ site: Site, url: URL, method: String, body: Data?,
-                      contentType: String = "application/json", cookie: LoginCookie? = nil) async throws -> (Data, HTTPURLResponse) {
+                      contentType: String = "application/json", cookie: LoginCookie? = nil,
+                      draftDigest: String? = nil) async throws -> (Data, HTTPURLResponse) {
         guard site.contains(url), cookie == nil || cookie?.site.base == site.base else { throw WebError.address }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.httpBody = body
         request.setValue(site.origin, forHTTPHeaderField: "Origin")
         if body != nil { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+        if let draftDigest { request.setValue("\"\(draftDigest)\"", forHTTPHeaderField: "If-Match") }
         if let cookie {
             request.setValue("\(LoginCookie.name)=\(cookie.value)", forHTTPHeaderField: "Cookie")
         }
@@ -258,17 +260,18 @@ final class WebSession: NSObject, ObservableObject, ASWebAuthenticationPresentat
     }
 
     func request(_ path: String, method: String = "GET", body: Data? = nil,
-                 contentType: String = "application/json") async throws -> Data {
+                 contentType: String = "application/json", draftDigest: String? = nil) async throws -> Data {
         guard let login else { throw WebError.expired }
-        return try await fetch(login.site.api(path), method: method, body: body, contentType: contentType).0
+        return try await fetch(login.site.api(path), method: method, body: body,
+                               contentType: contentType, draftDigest: draftDigest).0
     }
 
     fileprivate func fetch(_ url: URL, method: String = "GET", body: Data? = nil,
-                           contentType: String = "application/json") async throws -> (Data, HTTPURLResponse) {
+                           contentType: String = "application/json", draftDigest: String? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let login, login.expires > Date() else { invalidate(); throw WebError.expired }
         let current = generation
         let (data, response) = try await send(login.site, url: url, method: method, body: body,
-                                              contentType: contentType, cookie: login)
+                                              contentType: contentType, cookie: login, draftDigest: draftDigest)
         guard generation == current else { throw CancellationError() }
         if response.statusCode == 401 { invalidate(); throw WebError.expired }
         guard (200..<300).contains(response.statusCode) else { throw WebError.response(response.statusCode) }

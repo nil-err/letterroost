@@ -1,3 +1,4 @@
+.github/workflows/ci.yml
 .gitignore
 CHANGELOG.md
 CONTRIBUTING.md
@@ -8,6 +9,10 @@ README.md
 SECURITY.md
 SOURCE_FILES
 THIRD_PARTY.md
+ci/build.sh
+ci/image.py
+ci/smoke.py
+ci/test_latest.py
 cmd/mailhub/check_master_key.go
 cmd/mailhub/check_master_key_test.go
 cmd/mailhub/client_lab.go
@@ -49,6 +54,7 @@ internal/db/backup.go
 internal/db/backup_test.go
 internal/db/db.go
 internal/db/db_test.go
+internal/db/draft_digest.go
 internal/db/migrations.go
 internal/db/models.go
 internal/db/repository.go

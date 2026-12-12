@@ -911,7 +911,7 @@ func TestMCPSendDraftImmutableSnapshotPreventsUpdateRace(t *testing.T) {
 	}
 	draftObj, _ := db.GetDraftByID(ctx, h.store.DB(), draftID)
 	draftAtts, _ := db.ListDraftAttachments(ctx, h.store.DB(), draftID)
-	approvedDigest := ComputeDraftContentDigest(draftObj, draftAtts)
+	approvedDigest := db.ComputeDraftContentDigest(draftObj, draftAtts)
 	apv, err := h.mcpServer.ApproveDraftForMCPSend(ctx, draftID, approvedDigest, 15*time.Minute)
 	if err != nil {
 		t.Fatalf("ApproveDraftForMCPSend: %v", err)
@@ -1181,7 +1181,7 @@ func TestMCPTwoDimensionalAuthReplyToAndForwardedAttachments(t *testing.T) {
 		t.Fatalf("InsertDraftAttachment cross: %v", err)
 	}
 	crossAtts, _ := db.ListDraftAttachments(ctx, h.store.DB(), crossDraft.ID)
-	crossDigest := ComputeDraftContentDigest(crossDraft, crossAtts)
+	crossDigest := db.ComputeDraftContentDigest(crossDraft, crossAtts)
 	apvCross, err := h.mcpServer.ApproveDraftForMCPSend(ctx, crossDraft.ID, crossDigest, 15*time.Minute)
 	if err != nil {
 		t.Fatalf("ApproveDraftForMCPSend cross: %v", err)
@@ -1228,7 +1228,7 @@ func TestMCPTwoDimensionalAuthReplyToAndForwardedAttachments(t *testing.T) {
 		t.Fatalf("InsertDraftAttachment attOnlyCross: %v", err)
 	}
 	attOnlyCrossList, _ := db.ListDraftAttachments(ctx, h.store.DB(), attOnlyCross.ID)
-	apvAttOnly, err := h.mcpServer.ApproveDraftForMCPSend(ctx, attOnlyCross.ID, ComputeDraftContentDigest(attOnlyCross, attOnlyCrossList), 15*time.Minute)
+	apvAttOnly, err := h.mcpServer.ApproveDraftForMCPSend(ctx, attOnlyCross.ID, db.ComputeDraftContentDigest(attOnlyCross, attOnlyCrossList), 15*time.Minute)
 	if err != nil {
 		t.Fatalf("ApproveDraftForMCPSend attOnlyCross: %v", err)
 	}
@@ -1286,7 +1286,7 @@ func TestMCPTwoDimensionalAuthReplyToAndForwardedAttachments(t *testing.T) {
 		SourceAttachmentID: persAtts[0].ID,
 	})
 	nrAtts, _ := db.ListDraftAttachments(ctx, h.store.DB(), noReadFwdDraft.ID)
-	apvNR, err := h.mcpServer.ApproveDraftForMCPSend(ctx, noReadFwdDraft.ID, ComputeDraftContentDigest(noReadFwdDraft, nrAtts), 15*time.Minute)
+	apvNR, err := h.mcpServer.ApproveDraftForMCPSend(ctx, noReadFwdDraft.ID, db.ComputeDraftContentDigest(noReadFwdDraft, nrAtts), 15*time.Minute)
 	if err != nil {
 		t.Fatalf("ApproveDraftForMCPSend nr: %v", err)
 	}

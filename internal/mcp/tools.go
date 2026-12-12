@@ -1837,7 +1837,7 @@ func (s *Server) toolCreateDraft(ctx context.Context, tc *TokenContext, rawArgs 
 	}
 	meta.MessageID = draft.ID
 
-	digest := ComputeDraftContentDigest(draft, nil)
+	digest := db.ComputeDraftContentDigest(draft, nil)
 	workBlocked := s.workAccountsBlockMCPSend && account.Sensitivity == db.SensitivityWork
 	nextStep := "Review and send this draft in LetterRoost Web UI at review_url."
 	if !workBlocked && tc.HasScope(ScopeSend) {
@@ -2023,7 +2023,7 @@ func (s *Server) toolUpdateDraft(ctx context.Context, tc *TokenContext, rawArgs 
 		return nil, meta, execErr("internal_error", "failed to update draft")
 	}
 	atts, _ := db.ListDraftAttachments(ctx, s.store.DB(), existing.ID)
-	digest := ComputeDraftContentDigest(existing, atts)
+	digest := db.ComputeDraftContentDigest(existing, atts)
 
 	return map[string]any{
 		"draft_id":             existing.ID,
@@ -2125,7 +2125,7 @@ func (s *Server) toolPrepareSendDraft(ctx context.Context, tc *TokenContext, raw
 		return nil, meta, aterr
 	}
 
-	digest := ComputeDraftContentDigest(draft, atts)
+	digest := db.ComputeDraftContentDigest(draft, atts)
 	approvalActive := draft.ApprovalTokenHash != "" &&
 		draft.ApprovalExpiresAt != nil &&
 		now.Before(*draft.ApprovalExpiresAt) &&
@@ -2572,7 +2572,7 @@ func (s *Server) toolSendDraft(ctx context.Context, tc *TokenContext, rawArgs js
 			return errors.New("tx aborted")
 		}
 
-		currentDigest := ComputeDraftContentDigest(draft, draftAtts)
+		currentDigest := db.ComputeDraftContentDigest(draft, draftAtts)
 		if strings.TrimSpace(draft.ApprovalContentDigest) == "" ||
 			subtle.ConstantTimeCompare([]byte(currentDigest), []byte(draft.ApprovalContentDigest)) != 1 {
 			txToolErr = deniedErr(

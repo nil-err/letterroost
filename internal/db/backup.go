@@ -24,6 +24,8 @@ const (
 var (
 	// ErrUnsafeBackupPath indicates a rejected output path (traversal, symlink, or protected path).
 	ErrUnsafeBackupPath = errors.New("unsafe backup output path")
+
+	ErrBackupOutputExists = errors.New("backup output already exists")
 	// ErrIntegrityCheckFailed indicates PRAGMA integrity_check did not return "ok".
 	ErrIntegrityCheckFailed = errors.New("sqlite integrity check failed")
 
@@ -32,6 +34,7 @@ var (
 
 // BackupOptions configures an online atomic SQLite VACUUM INTO snapshot.
 type BackupOptions struct {
+	Overwrite  bool
 	DataDir    string
 	OutputPath string
 	Keep       int
@@ -131,7 +134,7 @@ func VerifySnapshotReadOnly(ctx context.Context, snapshotPath string) error {
 //  2. Runs VACUUM INTO a sibling temporary file inside the target directory.
 //  3. Sets 0600 permissions and fsyncs the temporary snapshot file.
 //  4. Verifies the temporary snapshot strictly read-only (schema + non-WAL + PRAGMA integrity_check == "ok").
-//  5. Atomically renames the verified snapshot to its final path and fsyncs the parent directory.
+//  5. Atomically publishes the verified snapshot to its final path and fsyncs the parent directory.
 //  6. When writing to the managed <dataDir>/db/snapshots/ directory, prunes older managed snapshots beyond Keep.
 func BackupDatabase(ctx context.Context, opts BackupOptions) (*BackupResult, error) {
 	if strings.TrimSpace(opts.DataDir) == "" || strings.ContainsRune(opts.DataDir, 0) {
@@ -187,6 +190,11 @@ func BackupDatabase(ctx context.Context, opts BackupOptions) (*BackupResult, err
 		}
 	}
 
+	overwrite := !managed && opts.Overwrite
+	if err := checkBackupDestination(finalPath, overwrite); err != nil {
+		return nil, err
+	}
+
 	tmpPath := filepath.Join(targetDir, fmt.Sprintf(".mailhub-backup-%s.sqlite.tmp", uuid.NewString()))
 	committed := false
 	defer func() {
@@ -217,21 +225,27 @@ func BackupDatabase(ctx context.Context, opts BackupOptions) (*BackupResult, err
 		return nil, fmt.Errorf("verify snapshot before publish: %w", err)
 	}
 
-	// Reject symlink destination right before atomic rename.
-	if fi, err := os.Lstat(finalPath); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: destination %q is a symlink", ErrUnsafeBackupPath, finalPath)
+	if overwrite {
+		if err := checkBackupDestination(finalPath, true); err != nil {
+			return nil, err
 		}
-		if fi.IsDir() {
-			return nil, fmt.Errorf("%w: destination %q is a directory", ErrUnsafeBackupPath, finalPath)
+		if err := os.Rename(tmpPath, finalPath); err != nil {
+			return nil, fmt.Errorf("atomic rename snapshot to %q: %w", finalPath, err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("lstat destination %q: %w", finalPath, err)
+	} else {
+		// A hard link publishes the complete file atomically and fails if another
+		// backup or process created the destination after the initial check.
+		if err := os.Link(tmpPath, finalPath); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return nil, backupOutputExists(finalPath)
+			}
+			return nil, fmt.Errorf("publish snapshot to %q: %w", finalPath, err)
+		}
+		if err := os.Remove(tmpPath); err != nil {
+			return nil, fmt.Errorf("remove published snapshot's temporary link: %w", err)
+		}
 	}
 
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		return nil, fmt.Errorf("atomic rename snapshot to %q: %w", finalPath, err)
-	}
 	if err := syncDirectory(targetDir); err != nil {
 		return nil, fmt.Errorf("fsync snapshot directory %q: %w", targetDir, err)
 	}
@@ -250,6 +264,27 @@ func BackupDatabase(ctx context.Context, opts BackupOptions) (*BackupResult, err
 		SizeBytes:    sizeBytes,
 		PrunedPaths:  pruned,
 	}, nil
+}
+
+func checkBackupDestination(path string, overwrite bool) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lstat destination %q: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: destination %q is not a regular file", ErrUnsafeBackupPath, path)
+	}
+	if !overwrite {
+		return backupOutputExists(path)
+	}
+	return nil
+}
+
+func backupOutputExists(path string) error {
+	return fmt.Errorf("%w at %q; choose a new path or pass --overwrite with --output", ErrBackupOutputExists, path)
 }
 
 // ListCollectionRebuildItems returns all folder_items joined with their target folder,

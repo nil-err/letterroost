@@ -239,34 +239,37 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateDraft: (id: string, payload: Record<string, unknown>) =>
+  updateDraft: (id: string, payload: Record<string, unknown>, digest: string) =>
     apiFetch<{ draft: DraftDTO }>(`drafts/${encodeURIComponent(id)}`, {
       method: 'PUT',
+      headers: { 'If-Match': JSON.stringify(digest) },
       body: JSON.stringify(payload),
     }),
   deleteDraft: (id: string) =>
     apiFetch<{ deleted: boolean }>(`drafts/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  uploadDraftAttachment: (draftId: string, file: File) => {
+  uploadDraftAttachment: (draftId: string, file: File, digest: string) => {
     const fd = new FormData()
     fd.append('file', file, file.name)
-    return apiFetch<{ attachment: DraftAttachmentDTO; content_digest?: string }>(`drafts/${encodeURIComponent(draftId)}/attachments`, {
+    return apiFetch<{ attachment: DraftAttachmentDTO; content_digest: string }>(`drafts/${encodeURIComponent(draftId)}/attachments`, {
       method: 'POST',
+      headers: { 'If-Match': JSON.stringify(digest) },
       body: fd,
     })
   },
-  deleteDraftAttachment: (draftId: string, attId: string) =>
-    apiFetch<{ deleted: boolean; content_digest?: string }>(
+  deleteDraftAttachment: (draftId: string, attId: string, digest: string) =>
+    apiFetch<{ deleted: boolean; content_digest: string }>(
       `drafts/${encodeURIComponent(draftId)}/attachments/${encodeURIComponent(attId)}`,
       {
         method: 'DELETE',
+        headers: { 'If-Match': JSON.stringify(digest) },
       },
     ),
-  sendDraft: (draftId: string, idempotencyKey: string) =>
+  sendDraft: (draftId: string, idempotencyKey: string, digest: string) =>
     apiFetch<SendResultResponse>(`drafts/${encodeURIComponent(draftId)}/send`, {
       method: 'POST',
-      body: JSON.stringify({ idempotency_key: idempotencyKey }),
+      body: JSON.stringify({ idempotency_key: idempotencyKey, expected_content_digest: digest }),
     }),
   approveDraftMCPSend: (draftId: string, expectedContentDigest: string, ttlMinutes = 15) =>
     apiFetch<DraftApprovalResult>(`drafts/${encodeURIComponent(draftId)}/approve-mcp-send`, {
