@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"sort"
@@ -266,7 +267,7 @@ func (d *GoIMAPDialer) Dial(ctx context.Context, account *db.Account, auth AuthC
 		tlsClone := tlsCfg.Clone()
 		authCopy := auth
 		sess.xgmFetcher = func(qctx context.Context, mailbox string, uid uint32) (string, error) {
-			return fetchGmailXGMMessageID(qctx, addr, tlsClone, authCopy, mailbox, uid)
+			return fetchGmailXGMMessageID(qctx, addr, tlsClone, authCopy, mailbox, uid, sess.uidValidity)
 		}
 	}
 	return sess, nil
@@ -298,6 +299,7 @@ type goIMAPSession struct {
 	updateCh           chan struct{}
 	tempDir            string
 	selectedMailbox    string
+	uidValidity        uint32
 	commandTimeout     time.Duration
 	fetchTimeout       time.Duration
 	logoutTimeout      time.Duration
@@ -514,6 +516,7 @@ func (s *goIMAPSession) Select(ctx context.Context, mailbox string, readOnly boo
 		return nil, wrapIMAPOpErr(op, err)
 	}
 	s.selectedMailbox = mailbox
+	s.uidValidity = data.UIDValidity
 	return &MailboxStatus{
 		Name:        mailbox,
 		UIDValidity: data.UIDValidity,
@@ -628,8 +631,11 @@ func (s *goIMAPSession) FetchRawPeek(ctx context.Context, uid uint32, handle fun
 
 	// Capture Gmail X-GM-MSGID when server supports X-GM-EXT-1 (used by Gmail REST API INBOX label removal).
 	if s.xgmFetcher != nil && meta.RemoteMsgID == "" {
-		if xgmID, xerr := s.xgmFetcher(ctx, s.selectedMailbox, meta.UID); xerr == nil {
-			meta.RemoteMsgID = xgmID
+		id, err := s.fetchGmailIDWithRetry(ctx, meta.UID)
+		if err != nil {
+			slog.Warn("archiving without X-GM-MSGID", "mailbox", s.selectedMailbox, "uid", meta.UID, "error", gmailLookupError(err))
+		} else {
+			meta.RemoteMsgID = id
 		}
 	}
 
@@ -637,6 +643,54 @@ func (s *goIMAPSession) FetchRawPeek(ctx context.Context, uid uint32, handle fun
 		return fmt.Errorf("rewind imap fetch temp file: %w", err)
 	}
 	return handle(meta, tmpFile)
+}
+
+func (s *goIMAPSession) gmailMessageID(ctx context.Context, uid uint32) (string, error) {
+	if s.xgmFetcher == nil {
+		return "", ErrMissingGmailMsgID
+	}
+	return s.xgmFetcher(ctx, s.selectedMailbox, uid)
+}
+
+func (s *goIMAPSession) fetchGmailIDWithRetry(ctx context.Context, uid uint32) (string, error) {
+	var err error
+	for _, delay := range [...]time.Duration{0, 250 * time.Millisecond, 750 * time.Millisecond} {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var id string
+		id, err = s.gmailMessageID(ctx, uid)
+		if err == nil {
+			if _, err = FormatGmailMessageIDHex(id); err == nil {
+				return strings.TrimSpace(id), nil
+			}
+		}
+	}
+	return "", err
+}
+
+// Never include server text or credentials in logs or persisted removal errors.
+func gmailLookupError(err error) string {
+	var netErr net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.Is(err, errGmailUIDValidity):
+		return errGmailUIDValidity.Error()
+	case errors.Is(err, ErrMissingGmailMsgID):
+		return "missing or invalid X-GM-MSGID"
+	default:
+		return "IMAP lookup failed"
+	}
 }
 
 // spoolFetchBody keeps the literal private until the tagged response succeeds

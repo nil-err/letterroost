@@ -277,7 +277,7 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 	dialer := imapsync.NewGoIMAPDialer()
 	dialer.TempDir = filepath.Join(storageMgr.DataDir(), "tmp")
 	resolver := imapsync.NewCredentialResolver(cipher, oauthMgr)
-	cleaner := imapsync.NewRemoteCleaner(dialer, resolver)
+	cleaner := imapsync.NewRemoteCleaner(dialer, resolver, imapsync.WithMessageDB(store.DB()))
 	engine := archive.NewEngine(store, storageMgr,
 		archive.WithRemoteCleaner(cleaner),
 		archive.WithWebhookTrigger(webhookWorker.Trigger),
