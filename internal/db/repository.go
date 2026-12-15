@@ -523,6 +523,23 @@ LIMIT 1`, messageIDHeader)
 	return scanMessage(row)
 }
 
+// BackfillRemoteMsgID only fills an empty ID for the same remote binding and UID.
+func BackfillRemoteMsgID(ctx context.Context, q DBTX, m *Message, remoteID string) error {
+	res, err := q.ExecContext(ctx, `
+UPDATE messages SET remote_msg_id = ?, updated_at = ?
+WHERE id = ? AND account_id = ? AND remote_binding_gen = ? AND trim(remote_msg_id) = ''
+  AND imap_mailbox = ? AND imap_uidvalidity = ? AND imap_uid = ?`,
+		remoteID, FormatTime(time.Now()), m.ID, m.AccountID, m.RemoteBindingGen,
+		m.IMAPMailbox, m.IMAPUIDValidity, m.IMAPUID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func UpdateMessageFlags(ctx context.Context, q DBTX, id string, isRead, isStarred bool) error {
 	res, err := q.ExecContext(ctx, `
 UPDATE messages SET is_read = ?, is_starred = ?, updated_at = ? WHERE id = ?`,

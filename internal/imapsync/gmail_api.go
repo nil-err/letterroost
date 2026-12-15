@@ -21,6 +21,7 @@ import (
 const DefaultGmailAPIBaseURL = "https://gmail.googleapis.com"
 
 var (
+	errGmailUIDValidity      = errors.New("Gmail UIDValidity missing or changed")
 	ErrMissingGmailMsgID     = errors.New("gmail message is missing X-GM-MSGID; refusing unsafe IMAP expunge fallback")
 	ErrGmailOAuthUnavailable = errors.New("gmail oauth2 credentials unavailable; refusing unsafe IMAP expunge fallback")
 )
@@ -119,22 +120,13 @@ func sanitizeTokenErr(err error, secret string) error {
 	return errors.New(strings.ReplaceAll(err.Error(), secret, "[REDACTED]"))
 }
 
-var xgmMsgIDPattern = regexp.MustCompile(`(?i)\bX-GM-MSGID\s+(\d+)\b`)
-
-// parseXGMMessageIDLine extracts the decimal X-GM-MSGID value from an untagged IMAP FETCH response line.
-func parseXGMMessageIDLine(line string) (string, bool) {
-	m := xgmMsgIDPattern.FindStringSubmatch(line)
-	if len(m) != 2 {
-		return "", false
-	}
-	if _, err := strconv.ParseUint(m[1], 10, 64); err != nil {
-		return "", false
-	}
-	return m[1], true
-}
+var (
+	uidValidityPattern = regexp.MustCompile(`(?i)^\* OK \[UIDVALIDITY ([0-9]+)\]`)
+	xgmFetchPattern    = regexp.MustCompile(`(?i)^\* [0-9]+ FETCH \((?:UID ([0-9]+) X-GM-MSGID ([0-9]+)|X-GM-MSGID ([0-9]+) UID ([0-9]+))\)$`)
+)
 
 // fetchGmailXGMMessageID dials a lightweight read-only IMAP query to retrieve Gmail's X-GM-MSGID for uid.
-func fetchGmailXGMMessageID(ctx context.Context, addr string, tlsCfg *tls.Config, auth AuthCredentials, mailbox string, uid uint32) (string, error) {
+func fetchGmailXGMMessageID(ctx context.Context, addr string, tlsCfg *tls.Config, auth AuthCredentials, mailbox string, uid, validity uint32) (string, error) {
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 15 * time.Second},
 		Config:    tlsCfg,
@@ -144,15 +136,17 @@ func fetchGmailXGMMessageID(ctx context.Context, addr string, tlsCfg *tls.Config
 		return "", fmt.Errorf("dial gmail X-GM-MSGID query: %w", err)
 	}
 	defer conn.Close()
-	return queryXGMMessageIDOverConn(ctx, conn, auth, mailbox, uid)
+	return queryXGMMessageIDOverConn(ctx, conn, auth, mailbox, uid, validity)
 }
 
-func queryXGMMessageIDOverConn(ctx context.Context, conn net.Conn, auth AuthCredentials, mailbox string, uid uint32) (string, error) {
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+func queryXGMMessageIDOverConn(ctx context.Context, conn net.Conn, auth AuthCredentials, mailbox string, uid, validity uint32) (string, error) {
+	deadline := time.Now().Add(15 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
 	}
+	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	br := bufio.NewReader(conn)
 	bw := bufio.NewWriter(conn)
@@ -211,8 +205,19 @@ func queryXGMMessageIDOverConn(ctx context.Context, conn net.Conn, auth AuthCred
 	if mailbox == "" {
 		mailbox = "INBOX"
 	}
-	if _, err := sendCmd("G2", "EXAMINE "+quoteIMAPString(mailbox)); err != nil {
+	examined, err := sendCmd("G2", "EXAMINE "+quoteIMAPString(mailbox))
+	if err != nil {
 		return "", err
+	}
+	// This is a separate connection. The mailbox may have been recreated since Select.
+	var remoteValidity string
+	for _, line := range examined {
+		if m := uidValidityPattern.FindStringSubmatch(line); m != nil {
+			remoteValidity = m[1]
+		}
+	}
+	if validity == 0 || remoteValidity != strconv.FormatUint(uint64(validity), 10) {
+		return "", errGmailUIDValidity
 	}
 	lines, err := sendCmd("G3", fmt.Sprintf("UID FETCH %d (X-GM-MSGID)", uid))
 	_, _ = sendCmd("G4", "LOGOUT")
@@ -221,7 +226,16 @@ func queryXGMMessageIDOverConn(ctx context.Context, conn net.Conn, auth AuthCred
 	}
 
 	for _, l := range lines {
-		if id, ok := parseXGMMessageIDLine(l); ok {
+		// UID FETCH includes UID even when it wasn't explicitly requested.
+		m := xgmFetchPattern.FindStringSubmatch(l)
+		if m == nil {
+			continue
+		}
+		gotUID, id := m[1], m[2]
+		if gotUID == "" { // X-GM-MSGID preceded UID.
+			gotUID, id = m[4], m[3]
+		}
+		if gotUID == strconv.FormatUint(uint64(uid), 10) {
 			return id, nil
 		}
 	}

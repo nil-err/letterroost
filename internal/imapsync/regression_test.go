@@ -2,11 +2,13 @@ package imapsync
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -224,6 +226,104 @@ func TestFetchRawPeekBodyBeforeUIDAndFlags(t *testing.T) {
 	}
 }
 
+func TestFetchRawPeekGmailRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		succeedAt, attempts int
+		wantID              string
+	}{
+		{"transient", 2, 2, "123"},
+		{"exhausted", 0, 3, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, _, _, _, _, engine, _ := setupSyncTestEnv(t)
+			account := &db.Account{Name: "test", Email: "owner@example.test"}
+			if err := db.CreateAccount(ctx, store.DB(), account); err != nil {
+				t.Fatal(err)
+			}
+			body := syntheticRawEmail("<retry@example.test>", "sender@example.test", account.Email, "Retry", "Body")
+			sess, cleanup := runWireFetchServer(t, func(tag string, w io.Writer) {
+				fmt.Fprintf(w, "* 1 FETCH (UID 42 FLAGS () BODY[] {%d}\r\n%s)\r\n%s OK done\r\n", len(body), body, tag)
+			})
+			defer cleanup()
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(prev)
+			sess.selectedMailbox = "INBOX"
+			calls := 0
+			sess.xgmFetcher = func(_ context.Context, mailbox string, uid uint32) (string, error) {
+				calls++
+				if mailbox != "INBOX" || uid != 42 {
+					t.Fatal("unexpected lookup target")
+				}
+				if calls == tc.succeedAt {
+					return "123", nil
+				}
+				return "", errors.New("fixture-private-server-response")
+			}
+			var storedID string
+			err := sess.FetchRawPeek(ctx, 42, func(meta MessageMeta, raw io.Reader) error {
+				result, err := engine.IngestLocal(ctx, archive.IngestRequest{
+					AccountID: account.ID, Raw: raw, IMAPMailbox: "INBOX", IMAPUID: int64(meta.UID),
+					IMAPUIDValidity: 1001, RemoteMsgID: meta.RemoteMsgID,
+				})
+				if err == nil {
+					storedID = result.Message.ID
+				}
+				return err
+			})
+			if err != nil || calls != tc.attempts {
+				t.Fatalf("attempts=%d err=%v", calls, err)
+			}
+			msg, err := db.GetMessageByID(ctx, store.DB(), storedID)
+			if err != nil || msg.RemoteMsgID != tc.wantID || msg.RawSize != int64(len(body)) {
+				t.Fatalf("unexpected archived message or ID, err=%v", err)
+			}
+			if tc.wantID == "" {
+				for _, want := range []string{"level=WARN", "mailbox=INBOX", "uid=42", "error="} {
+					if !strings.Contains(logs.String(), want) {
+						t.Errorf("missing log field %s", want)
+					}
+				}
+				if strings.Contains(logs.String(), "fixture-private") {
+					t.Error("logged upstream error")
+				}
+			} else if strings.Contains(logs.String(), "level=WARN") {
+				t.Error("warned after successful retry")
+			}
+		})
+	}
+}
+
+func TestGmailRetryCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	s := &goIMAPSession{xgmFetcher: func(context.Context, string, uint32) (string, error) {
+		calls++
+		cancel()
+		return "", errors.New("interrupted")
+	}}
+	if _, err := s.fetchGmailIDWithRetry(ctx, 42); !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+func (fs *fakeIMAPSession) gmailMessageID(_ context.Context, uid uint32) (string, error) {
+	fs.srv.mu.Lock()
+	defer fs.srv.mu.Unlock()
+	if !fs.readOnly {
+		return "", errors.New("expected EXAMINE")
+	}
+	msg := fs.srv.mailboxes[fs.selected].Messages[uid]
+	if msg == nil || msg.RemoteMsgID == "" {
+		return "", ErrMissingGmailMsgID
+	}
+	return msg.RemoteMsgID, nil
+}
+
 // P0-2 Regression: Gmail remove_inbox_label removes ONLY INBOX via REST API, rejects missing X-GM-MSGID & missing OAuth without ever calling EXPUNGE/MOVE.
 func TestP02GmailRemoveInboxLabelOnlyAndRejectsMissingXGMOrOAuth(t *testing.T) {
 	fakeAccess := "fixture-access-" + t.Name()
@@ -279,7 +379,7 @@ func TestP02GmailRemoveInboxLabelOnlyAndRejectsMissingXGMOrOAuth(t *testing.T) {
 	}
 
 	resolver := NewCredentialResolver(cipher, oauthMgr)
-	cleaner := NewRemoteCleaner(dialer, resolver, WithGmailLabelModifier(NewHTTPGmailClient(gmailAPI.Client(), gmailAPI.URL)))
+	cleaner := NewRemoteCleaner(dialer, resolver, WithMessageDB(store.DB()), WithGmailLabelModifier(NewHTTPGmailClient(gmailAPI.Client(), gmailAPI.URL)))
 	engine := archive.NewEngine(store, storageMgr, archive.WithRemoteCleaner(cleaner))
 
 	// Case 1: Message WITH X-GM-MSGID -> removes ONLY INBOX via Gmail API, ZERO IMAP dial/EXPUNGE!
@@ -311,7 +411,8 @@ func TestP02GmailRemoveInboxLabelOnlyAndRejectsMissingXGMOrOAuth(t *testing.T) {
 		t.Fatalf("CRITICAL P0-2: Gmail remove_inbox_label must NEVER touch IMAP EXPUNGE/MOVE: dials=%d", gmailIMAP.dialCount)
 	}
 
-	// Case 2: Message MISSING X-GM-MSGID -> MUST error, leave remote intact, ZERO EXPUNGE/MOVE!
+	// Case 2: The UID still exists, but the server cannot supply X-GM-MSGID yet.
+	gmailIMAP.mailboxes["INBOX"].Messages[51] = &fakeMessage{UID: 51}
 	ingNoID, err := engine.IngestLocal(ctx, archive.IngestRequest{
 		AccountID:       acc.ID,
 		Raw:             strings.NewReader(syntheticRawEmail("<gm-noid@example.test>", "s@example.com", acc.Email, "No XGM", "Body")),
@@ -334,8 +435,29 @@ func TestP02GmailRemoveInboxLabelOnlyAndRejectsMissingXGMOrOAuth(t *testing.T) {
 	if reloaded.State != db.StateRemoteRemoveFailed || !strings.Contains(reloaded.RemoteRemoveError, "X-GM-MSGID") {
 		t.Fatalf("unexpected state/error for missing X-GM-MSGID: state=%s err=%q", reloaded.State, reloaded.RemoteRemoveError)
 	}
-	if gmailIMAP.dialCount != 0 || len(gmailIMAP.expungedUIDs) != 0 || len(gmailIMAP.movedRecords) != 0 {
-		t.Fatalf("CRITICAL P0-2: missing X-GM-MSGID MUST NOT degrade to IMAP EXPUNGE/MOVE")
+	if gmailIMAP.dialCount != 1 || apiHits.Load() != 1 {
+		t.Fatal("expected only a read-only lookup")
+	}
+
+	// Retry the same failed archive task after the metadata becomes available.
+	gmailIMAP.mailboxes["INBOX"].Messages[51].RemoteMsgID = "123"
+	if _, err := engine.RequestArchive(ctx, archive.ArchiveRequest{MessageID: reloaded.ID}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = engine.ProcessPendingRemoteRemovals(ctx, 10)
+	if err != nil || rep.Succeeded != 1 {
+		t.Fatalf("recovery failed: %+v %v", rep, err)
+	}
+	reloaded, err = db.GetMessageByID(ctx, store.DB(), reloaded.ID)
+	if err != nil || reloaded.RemoteMsgID != "123" || reloaded.State != db.StateRemoteRemoved {
+		t.Fatalf("recovery not persisted: %v", err)
+	}
+	if apiHits.Load() != 2 || gotPath != "/gmail/v1/users/me/messages/7b/modify" || gotAuth != "Bearer "+fakeAccess ||
+		len(gotBody["removeLabelIds"]) != 1 || gotBody["removeLabelIds"][0] != "INBOX" {
+		t.Fatal("expected only INBOX removal for the recovered ID")
+	}
+	if err := cleaner.RemoveFromInbox(ctx, acc, reloaded); err != nil || gmailIMAP.dialCount != 2 {
+		t.Fatalf("persisted ID should bypass IMAP: %v", err)
 	}
 
 	// Case 3: Non-OAuth Gmail account -> MUST reject without falling back to EXPUNGE/MOVE!
@@ -344,10 +466,106 @@ func TestP02GmailRemoveInboxLabelOnlyAndRejectsMissingXGMOrOAuth(t *testing.T) {
 	if err := cleaner.RemoveFromInbox(ctx, &accPass, ingOK.Message); !errors.Is(err, ErrGmailOAuthUnavailable) {
 		t.Fatalf("expected ErrGmailOAuthUnavailable for non-oauth Gmail account, got %v", err)
 	}
+	if len(gmailIMAP.deletedUIDs)+len(gmailIMAP.expungedUIDs)+len(gmailIMAP.movedRecords) != 0 {
+		t.Fatal("Gmail recovery must never delete, expunge or move messages")
+	}
+}
+
+func TestGmailRecoveryGuards(t *testing.T) {
+	ctx := context.Background()
+	store, _, cipher, dialer, oauthMgr, _, _ := setupSyncTestEnv(t)
+	enc, err := cipher.EncryptCredentials(&crypto.AccountCredentials{
+		Username: "owner@example.test", Provider: oauth.ProviderGoogle,
+		AccessToken: "fixture-access-" + t.Name(), Expiry: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := &db.Account{Name: "test", Email: "owner@example.test", IMAPHost: "imap.example.test",
+		AuthType: "oauth2", EncryptedCredentials: enc, RemoteRemoveMode: db.RemoteRemoveModeRemoveInboxLabel}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	gmailIMAP := newFakeIMAPServer(true, true, true, true)
+	dialer.register(acc.Name, gmailIMAP)
+	gmailIMAP.mailboxes["INBOX"].Messages[51] = &fakeMessage{UID: 51}
+	var apiHits atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api.Close()
+	cleaner := NewRemoteCleaner(dialer, NewCredentialResolver(cipher, oauthMgr), WithMessageDB(store.DB()),
+		WithGmailLabelModifier(NewHTTPGmailClient(api.Client(), api.URL)))
+	accPass := *acc
+	accPass.AuthType = "password"
+	missing := db.Message{AccountID: acc.ID, IMAPUID: 51, IMAPUIDValidity: 1001}
+	// Empty mailbox defaults to INBOX.
+	badEmail := *acc
+	badEmail.Email = "other@example.test"
+	noToken := *acc
+	noToken.EncryptedCredentials = ""
+	for _, tc := range []struct {
+		account *db.Account
+		want    error
+	}{{&accPass, ErrGmailOAuthUnavailable}, {&noToken, ErrGmailOAuthUnavailable}, {&badEmail, ErrBindingEmailMismatch}} {
+		if err := cleaner.RemoveFromInbox(ctx, tc.account, &missing); !errors.Is(err, tc.want) {
+			t.Fatalf("expected %v, got %v", tc.want, err)
+		}
+	}
+	if err := cleaner.RemoveFromInbox(ctx, &accPass, &db.Message{}); err != nil {
+		t.Fatal(err)
+	}
+	if gmailIMAP.dialCount != 0 {
+		t.Fatal("IMAP used before credential checks")
+	}
+
+	// A missing UID is only conclusive within the same UIDValidity.
+	missing.IMAPUID = 52
+	if err := cleaner.RemoveFromInbox(ctx, acc, &missing); err != nil {
+		t.Fatal(err)
+	}
+	for _, validity := range []int64{0, 1002} {
+		missing.IMAPUIDValidity = validity
+		if err := cleaner.RemoveFromInbox(ctx, acc, &missing); !errors.Is(err, errGmailUIDValidity) {
+			t.Fatalf("expected UIDValidity rejection, got %v", err)
+		}
+	}
+	missing.IMAPUID, missing.IMAPUIDValidity = 51, 1001
+	for _, id := range []string{"", "0", "bad", "18446744073709551616"} {
+		gmailIMAP.mailboxes["INBOX"].Messages[51].RemoteMsgID = id
+		if err := cleaner.RemoveFromInbox(ctx, acc, &missing); !errors.Is(err, ErrMissingGmailMsgID) {
+			t.Fatalf("expected missing ID error, got %v", err)
+		}
+	}
+	if apiHits.Load() != 0 {
+		t.Fatal("unexpected Gmail API call")
+	}
+
+	// Even if the conditional DB update finds no row, use the verified ID.
+	missing.ID = "missing-row"
+	gmailIMAP.mailboxes["INBOX"].Messages[51].RemoteMsgID = "123"
+	if err := cleaner.RemoveFromInbox(ctx, acc, &missing); err != nil || apiHits.Load() != 1 {
+		t.Fatalf("failed write should not block label removal: %v", err)
+	}
+	if len(gmailIMAP.deletedUIDs)+len(gmailIMAP.expungedUIDs)+len(gmailIMAP.movedRecords) != 0 {
+		t.Fatal("Gmail recovery must never delete, expunge or move messages")
+	}
 }
 
 // P0-2 Wire test: verify queryXGMMessageIDOverConn extracts X-GM-MSGID cleanly via read-only EXAMINE + UID FETCH.
 func TestP02QueryXGMMessageIDOverConn(t *testing.T) {
+	got, err := runXGMQuery(t, 1001)
+	if err != nil || got != "1278455344230334865" {
+		t.Fatalf("queryXGMMessageIDOverConn got=%q err=%v", got, err)
+	}
+	if got, err := runXGMQuery(t, 1002); !errors.Is(err, errGmailUIDValidity) || got != "" {
+		t.Fatalf("expected UIDValidity refusal on second connection, got=%q err=%v", got, err)
+	}
+}
+
+func runXGMQuery(t *testing.T, validity uint32) (string, error) {
+	t.Helper()
 	cConn, sConn := net.Pipe()
 	done := make(chan struct{})
 	go func() {
@@ -366,9 +584,12 @@ func TestP02QueryXGMMessageIDOverConn(t *testing.T) {
 			case strings.HasPrefix(cmd, "AUTHENTICATE XOAUTH2"):
 				_, _ = io.WriteString(sConn, tag+" OK authenticated\r\n")
 			case strings.HasPrefix(cmd, "EXAMINE"):
-				_, _ = io.WriteString(sConn, tag+" OK [READ-ONLY] INBOX selected\r\n")
+				_, _ = io.WriteString(sConn, "* OK [UIDVALIDITY 1001] valid\r\n"+tag+" OK [READ-ONLY] INBOX selected\r\n")
 			case strings.HasPrefix(cmd, "UID FETCH 42 (X-GM-MSGID)"):
-				_, _ = io.WriteString(sConn, "* 1 FETCH (X-GM-MSGID 1278455344230334865 UID 42)\r\n"+tag+" OK Success\r\n")
+				if validity != 1001 {
+					t.Error("queried UID after validity changed")
+				}
+				_, _ = io.WriteString(sConn, "* 2 FETCH (UID 99 X-GM-MSGID 456)\r\n* 1 FETCH (X-GM-MSGID 1278455344230334865 UID 42)\r\n"+tag+" OK Success\r\n")
 			case strings.HasPrefix(cmd, "LOGOUT"):
 				_, _ = io.WriteString(sConn, "* BYE\r\n"+tag+" OK\r\n")
 				return
@@ -383,12 +604,10 @@ func TestP02QueryXGMMessageIDOverConn(t *testing.T) {
 		AuthType:    "oauth2",
 		Username:    "g1@example.test",
 		AccessToken: "tok",
-	}, "INBOX", 42)
+	}, "INBOX", 42, validity)
 	_ = cConn.Close()
 	<-done
-	if err != nil || got != "1278455344230334865" {
-		t.Fatalf("queryXGMMessageIDOverConn got=%q err=%v", got, err)
-	}
+	return got, err
 }
 
 // P0-4 Regression: Stale removal task with old remote_binding_gen MUST NEVER touch new mailbox UID!

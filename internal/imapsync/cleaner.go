@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"strings"
 
 	"github.com/nil-err/letterroost/internal/crypto"
@@ -90,10 +92,16 @@ type RemoteCleaner struct {
 	dialer        Dialer
 	resolver      *CredentialResolver
 	gmailModifier GmailLabelModifier
+	messageDB     db.DBTX
 }
 
 // CleanerOption customizes a RemoteCleaner.
 type CleanerOption func(*RemoteCleaner)
+
+// WithMessageDB enables persistence of recovered Gmail message IDs.
+func WithMessageDB(q db.DBTX) CleanerOption {
+	return func(c *RemoteCleaner) { c.messageDB = q }
+}
 
 // WithGmailLabelModifier injects a custom Gmail REST API modifier (primarily for httptest.Server testing).
 func WithGmailLabelModifier(m GmailLabelModifier) CleanerOption {
@@ -143,10 +151,11 @@ func (c *RemoteCleaner) RemoveFromInbox(ctx context.Context, account *db.Account
 	// NEVER falling back to \Deleted + EXPUNGE or MOVE Trash.
 	if mode == db.RemoteRemoveModeRemoveInboxLabel {
 		// Historical local-only Thunderbird mbox import (never had IMAP UID or remote_msg_id).
-		if msg.IMAPUID <= 0 && strings.TrimSpace(msg.IMAPMailbox) == "" && strings.TrimSpace(msg.RemoteMsgID) == "" {
+		id := strings.TrimSpace(msg.RemoteMsgID)
+		if msg.IMAPUID <= 0 && strings.TrimSpace(msg.IMAPMailbox) == "" && id == "" {
 			return nil
 		}
-		if strings.TrimSpace(msg.RemoteMsgID) == "" {
+		if id == "" && (msg.IMAPUID <= 0 || msg.IMAPUID > math.MaxUint32) {
 			return ErrMissingGmailMsgID
 		}
 		if !strings.EqualFold(strings.TrimSpace(account.AuthType), "oauth2") {
@@ -165,7 +174,18 @@ func (c *RemoteCleaner) RemoveFromInbox(ctx context.Context, account *db.Account
 		if c.gmailModifier == nil {
 			return errors.New("gmail label modifier is not configured")
 		}
-		return c.gmailModifier.RemoveInboxLabel(ctx, authCreds.AccessToken, msg.RemoteMsgID)
+		if id == "" {
+			id, err = c.recoverGmailID(ctx, account, msg, authCreds)
+			if err != nil || id == "" {
+				return err // Empty ID without an error means the UID is already absent.
+			}
+			if c.messageDB != nil {
+				if err := db.BackfillRemoteMsgID(ctx, c.messageDB, msg, id); err != nil {
+					slog.Warn("could not persist recovered X-GM-MSGID", "mailbox", msg.IMAPMailbox, "uid", msg.IMAPUID)
+				}
+			}
+		}
+		return c.gmailModifier.RemoveInboxLabel(ctx, authCreds.AccessToken, id)
 	}
 
 	// Historical locally-imported messages (e.g. Thunderbird mbox) have no IMAP UID -> nothing to remove remotely.
@@ -229,6 +249,54 @@ func (c *RemoteCleaner) RemoveFromInbox(ctx context.Context, account *db.Account
 	default:
 		return fmt.Errorf("unsupported remote_remove_mode %q", account.RemoteRemoveMode)
 	}
+}
+
+// Only Gmail sessions need this extension. No body download or IMAP mutation is required.
+type gmailIDFetcher interface {
+	gmailMessageID(context.Context, uint32) (string, error)
+}
+
+func (c *RemoteCleaner) recoverGmailID(ctx context.Context, account *db.Account, msg *db.Message, auth AuthCredentials) (string, error) {
+	sess, err := c.dialer.Dial(ctx, account, auth)
+	if err != nil {
+		return "", fmt.Errorf("%w: dial: %s", ErrMissingGmailMsgID, gmailLookupError(err))
+	}
+	defer sess.Close()
+
+	mailbox := strings.TrimSpace(msg.IMAPMailbox)
+	if mailbox == "" {
+		mailbox = "INBOX"
+	}
+	status, err := sess.Select(ctx, mailbox, true)
+	if err != nil {
+		return "", fmt.Errorf("%w: examine: %s", ErrMissingGmailMsgID, gmailLookupError(err))
+	}
+	if msg.IMAPUIDValidity <= 0 || int64(status.UIDValidity) != msg.IMAPUIDValidity {
+		return "", fmt.Errorf("%w (expected %d, remote %d)", errGmailUIDValidity, msg.IMAPUIDValidity, status.UIDValidity)
+	}
+	uid := uint32(msg.IMAPUID)
+	exists, err := sess.UIDExists(ctx, uid)
+	if err != nil {
+		return "", fmt.Errorf("%w: UID search: %s", ErrMissingGmailMsgID, gmailLookupError(err))
+	}
+	if !exists {
+		return "", nil
+	}
+	fetcher, ok := sess.(gmailIDFetcher)
+	if !ok {
+		return "", ErrMissingGmailMsgID
+	}
+	id, err := fetcher.gmailMessageID(ctx, uid)
+	if errors.Is(err, errGmailUIDValidity) {
+		return "", errGmailUIDValidity
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", ErrMissingGmailMsgID, gmailLookupError(err))
+	}
+	if _, err := FormatGmailMessageIDHex(id); err != nil {
+		return "", ErrMissingGmailMsgID
+	}
+	return strings.TrimSpace(id), nil
 }
 
 func verifyBindingEmailMatch(account *db.Account, creds AuthCredentials) error {
