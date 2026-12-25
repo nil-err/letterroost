@@ -6,7 +6,7 @@ const (
 	HeaderProtocolVersion  = "MCP-Protocol-Version"
 	DefaultProtocolVersion = "2025-06-18"
 	ServerName             = "mailhub"
-	ServerVersion          = "0.3.0"
+	DefaultServerVersion   = "dev"
 
 	// Standard JSON-RPC 2.0 error codes.
 	ErrCodeParseError     = -32700

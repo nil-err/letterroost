@@ -105,11 +105,11 @@ export function stateBadgeInfo(
 export function remoteRemoveModeLabel(mode: string): string {
   switch ((mode || '').trim()) {
     case 'remove_inbox_label':
-      return 'Gmail 仅移出 INBOX（保留 All Mail）'
+      return '仅移出收件箱（保留在 Gmail 全部邮件）'
     case 'expunge':
-      return '精准 UID EXPUNGE'
+      return '归档后从线上收件箱删除'
     case 'move_trash':
-      return '移动至 Trash'
+      return '移动至废纸篓'
     default:
       return (mode || '').trim()
   }

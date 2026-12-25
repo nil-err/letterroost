@@ -716,8 +716,8 @@ export function ComposeModal({
           <div className="px-4 py-2 bg-violet-50 border-b border-violet-200 flex items-center gap-2 text-xs text-violet-900 shrink-0">
             <Bot className="w-4 h-4 shrink-0 text-violet-700" />
             <span>
-              此草稿由 Agent（<span className="font-mono font-medium">{createdBy}</span>
-              ）创建 — 请人工核对发件别名、收件人与正文后，直接在此点击发送{!isWorkAccount ? '（或签发一次性 MCP 审批令牌）' : ''}。
+              此草稿由 AI 助理（<span className="font-mono font-medium">{createdBy}</span>
+              ）创建 — 请核对发件地址、收件人与正文后手动发送{!isWorkAccount ? '，或点击「允许 AI 发送此草稿」' : ''}。
             </span>
           </div>
         )}
@@ -728,7 +728,7 @@ export function ComposeModal({
             <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
             <span>
               正在使用工作邮箱（{selectedAccount.name}）外发，请仔细核对收件人与内容，避免敏感信息泄露。
-              {isMCPCreated ? '（工作邮箱已永久硬锁禁止 MCP 直发，仅允许在此手动确认发送）' : ''}
+              {isMCPCreated ? '（工作邮箱已锁定禁止 AI 直发，仅允许在此手动发送）' : ''}
             </span>
           </div>
         )}
@@ -766,7 +766,7 @@ export function ComposeModal({
                       {matchLabel && (
                         <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-blue-50 text-[#1D4ED8] border border-blue-200 rounded">
                           <Sparkles className="w-2.5 h-2.5" />
-                          Smart Reply-From · {matchLabel}
+                          自动匹配 · {matchLabel}
                         </span>
                       )}
                     </label>
@@ -937,7 +937,7 @@ export function ComposeModal({
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium text-[#667085] mb-1">
-                      密送 (Bcc · 绝不写入可见邮件头)
+                      密送
                     </label>
                     <input
                       type="text"
@@ -1070,7 +1070,7 @@ export function ComposeModal({
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-emerald-900 inline-flex items-center gap-1.5">
                       <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
-                      已签发一次性 MCP 审批令牌（到期：{formatFullDateTime(mcpApproval.expires_at)}）
+                      已生成一次性 AI 发送授权码（到期：{formatFullDateTime(mcpApproval.expires_at)}）
                     </span>
                     <button
                       type="button"
@@ -1078,14 +1078,14 @@ export function ComposeModal({
                       className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-emerald-800 bg-white border border-emerald-300 hover:bg-emerald-100 rounded cursor-pointer"
                     >
                       {copiedApprovalToken ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                      {copiedApprovalToken ? '已复制' : '复制令牌'}
+                      {copiedApprovalToken ? '已复制' : '复制授权码'}
                     </button>
                   </div>
                   <code className="block px-2 py-1 bg-white border border-emerald-200 rounded text-[11px] font-mono text-[#101828] break-all">
                     {mcpApproval.approval_token}
                   </code>
                   <p className="text-[11px] text-emerald-800">
-                    令牌已绑定当前草稿内容摘要；任何正文、收件人或附件修改都会自动使其作废。
+                    授权码已绑定当前草稿内容；修改正文、收件人或附件将自动失效。
                   </p>
                 </div>
               )}
@@ -1140,16 +1140,16 @@ export function ComposeModal({
           </div>
 
           <div className="flex items-center gap-2">
-            {!isWorkAccount && (draftId || isMCPCreated) && (
+            {!isWorkAccount && (isMCPCreated || Boolean(initialDraft?.mcp_approval_active)) && (
               <button
                 type="button"
                 disabled={sending || approvingMCP || accounts.length === 0 || Boolean(customDomainError)}
                 onClick={() => void handleApproveMCPSend()}
-                title="审阅无误后签发一次性短时效 approval_token 供受控 Agent 通过 MCP send_draft 发送"
+                title="审阅无误后生成一次性短时效授权码，允许 AI 助理发送此草稿"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-lg disabled:opacity-50 cursor-pointer"
               >
                 {approvingMCP ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
-                批准 MCP 发送
+                允许 AI 发送此草稿
               </button>
             )}
             <button

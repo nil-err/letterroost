@@ -557,3 +557,68 @@ func TestParseBytesTextBodyDerivedFlag(t *testing.T) {
 		t.Fatalf("expected genuine text/plain preserved verbatim, got len=%d want len=%d", len(parsedAlt.TextBody), len(exact64KPrefix))
 	}
 }
+
+func TestAttachmentSHA256AndHTMLBodyCache(t *testing.T) {
+	raw := strings.Join([]string{
+		"From: alice@example.com",
+		"To: bob@example.com",
+		"Subject: Inline & Attachment",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/mixed; boundary="M1"`,
+		"",
+		"--M1",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		`<p>Hello <img src="cid:logo@example.com"></p>`,
+		"--M1",
+		"Content-Type: application/pdf; name=\"doc.pdf\"",
+		"Content-Disposition: attachment; filename=\"doc.pdf\"",
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString([]byte("PDF-BYTES-123")),
+		"--M1--",
+	}, "\r\n")
+
+	parsed := ParseBytes([]byte(raw))
+	if len(parsed.Attachments) != 1 {
+		t.Fatalf("expected 1 attachment, got %d", len(parsed.Attachments))
+	}
+	if len(parsed.Attachments[0].SHA256) != 64 {
+		t.Fatalf("expected 64-hex SHA256 on attachment, got %q", parsed.Attachments[0].SHA256)
+	}
+	htmlBody := ParseHTMLBody(strings.NewReader(raw))
+	if !strings.Contains(htmlBody, "cid:logo@example.com") {
+		t.Fatalf("ParseHTMLBody got %q", htmlBody)
+	}
+
+	cache := NewHTMLBodyCache(2)
+	loads := 0
+	loader := func(val string) func() (string, error) {
+		return func() (string, error) {
+			loads++
+			return val, nil
+		}
+	}
+	v1, err := cache.GetOrLoad("k1", loader("<p>one</p>"))
+	if err != nil || v1 != "<p>one</p>" || loads != 1 {
+		t.Fatalf("first load: v=%q loads=%d err=%v", v1, loads, err)
+	}
+	// Cache hit should not call loader.
+	v1Hit, err := cache.GetOrLoad("k1", loader("<p>should-not-run</p>"))
+	if err != nil || v1Hit != "<p>one</p>" || loads != 1 {
+		t.Fatalf("cache hit failed: v=%q loads=%d err=%v", v1Hit, loads, err)
+	}
+	// Load k2 and k3 to evict k1 (LRU capacity = 2).
+	if _, err := cache.GetOrLoad("k2", loader("<p>two</p>")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.GetOrLoad("k3", loader("<p>three</p>")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.GetOrLoad("k1", loader("<p>one-reloaded</p>")); err != nil {
+		t.Fatal(err)
+	}
+	if loads != 4 {
+		t.Fatalf("expected k1 evicted and reloaded (loads=4), got %d", loads)
+	}
+}

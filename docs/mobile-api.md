@@ -1,8 +1,6 @@
 # 主客户端接口（Web 与 iOS 共用）
 
-本文记录普通 `mailhub serve` 模式下，网页端与 [iOS 主客户端](../ios/README.md) 实际使用的接口。接口与网页端完全相同，iOS 客户端只是另一个调用方。
-
-[旧协议草案](../protocol/README.zh-CN.md)描述的是 `/api/v1/` 实验接口，仅在 `--client-lab` 与 `--client-personal` 两个实验模式下开放，主客户端不使用，仅作历史归档。
+本文记录普通 `mailhub serve` 模式下，网页端与 [iOS 主客户端](../ios/README.md) 实际使用的接口，以及供外部脚本使用的 Scoped PAT 只读集成接口。历史 `/api/v1/` 实验协议已归档于 Git tag `archive/client-v1-experiment`。
 
 ## 约定
 
@@ -88,7 +86,7 @@ iOS 客户端登录的第二步，用授权码换取会话。
 
 | 项目 | 内容 |
 | --- | --- |
-| 成功 | `200`，`{"accounts": [账号对象]}` |
+| 成功 | `200`，`{"accounts": [账号对象], "oauth_providers": {"google": {...}, "microsoft": {...}}}` |
 
 账号对象的主要字段：
 
@@ -371,3 +369,31 @@ iOS 客户端登录的第二步，用授权码换取会话。
 | 换绑验证器 | 全部 Web 与 iOS 会话 |
 | 恢复旧数据库快照后执行 `mailhub revoke-sessions` | 快照中的全部会话 |
 | 会话超过 7 天 | 该会话 |
+
+## 连接测试、分拣回放与只读集成接口
+
+### `POST /api/accounts/test`
+
+使用表单凭据或已保存的 `account_id` 在 15 秒超时内实测 IMAP 登录、`SELECT INBOX` 与可选 SMTP 登录（不落库，错误自动脱敏）。
+
+- 请求体：`{"account_id": "...", "email": "...", "provider_type": "163", "imap_host": "...", "imap_port": 993, "smtp_host": "...", "smtp_port": 465, "auth_type": "password", "password": "..."}`
+- 成功：`200`，`{"ok": true, "imap": {"ok": true, "latency_ms": 120, "messages": 42}, "smtp": {"tested": true, "ok": true, "latency_ms": 95}}`
+
+### `POST /api/rules/dry-run` 与 `POST /api/rules/{id}/dry-run`
+
+只读试跑分拣规则，返回近 `days`（默认 30，最大 365）天内扫描总数、命中数与样例邮件列表。
+
+### `POST /api/rules/{id}/replay`
+
+对近 `days` 天内命中该规则的历史邮件幂等补跑文件夹复制，可选触发带 `replay: true` 与确定性幂等 `event_id` 的 `mail.collected` 推送。
+
+### `POST /api/webhooks/{id}/replay-history`
+
+向已启用的 Webhook 订阅回放近 `days` 天匹配的 Envelope v2 历史事件（带 `replay: true` 与确定性幂等 `event_id`，遵守工作邮箱隔离与脱敏策略）。
+
+### 只读集成取证端点（仅限 Scoped PAT，拒绝 Cookie）
+
+认证头：`Authorization: Bearer mh_pat_...`（须含 `read` Scope，校验 `account_scopes`，每次调用均写入 `mcp_audit_logs`）。
+
+- `GET /api/integration/messages/{id}`：返回邮件元数据、完整清洗纯文本、消毒 HTML 与附件清单（含 `sha256`）。未显式授权的工作邮箱返回 `404`；显式授权的工作邮箱强制脱敏返回元数据（`body_redacted: true`，不含正文与附件文件名）。
+- `GET /api/integration/messages/{id}/attachments/{attId}`：流式返回个人邮箱附件原件，附 `X-LetterRoost-SHA256`、`Content-Type`、`Content-Disposition` 与强 `ETag` / `Cache-Control: private, max-age=31536000, immutable`。工作邮箱附件下载一律返回 `403`。

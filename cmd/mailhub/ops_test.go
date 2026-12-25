@@ -757,7 +757,7 @@ func TestCLIReparseDatesEndToEnd(t *testing.T) {
 	}
 
 	// Delete msg3 to also verify the pure 0-candidate idempotent case.
-	if err := db.DeleteMessage(ctx, store.DB(), ing3.Message.ID); err != nil {
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, ing3.Message.ID); err != nil {
 		t.Fatalf("delete msg3: %v", err)
 	}
 	out.Reset()

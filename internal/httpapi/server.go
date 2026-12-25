@@ -14,11 +14,11 @@ import (
 
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/auth"
-	"github.com/nil-err/letterroost/internal/clientapi"
 	"github.com/nil-err/letterroost/internal/crypto"
 	"github.com/nil-err/letterroost/internal/db"
 	"github.com/nil-err/letterroost/internal/imapsync"
 	"github.com/nil-err/letterroost/internal/mcp"
+	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/oauth"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
@@ -27,7 +27,6 @@ import (
 
 // Config configures the HTTP API & embedded SPA server.
 type Config struct {
-	ClientV1                *clientapi.Config // opt-in isolated listeners only
 	AdminUser               string
 	AdminPasswordHash       string
 	AdminTOTPSecret         string
@@ -37,6 +36,8 @@ type Config struct {
 	Logger                  *slog.Logger
 	Clock                   func() time.Time
 	Sender                  *smtpsend.Service
+	IMAPDialer              imapsync.Dialer
+	SMTPDialer              smtpsend.SMTPDialer
 	MaxDraftAttachmentBytes int64
 	WebhookWorker           *webhook.Worker
 	MCPServer               *mcp.Server
@@ -51,8 +52,11 @@ type Server struct {
 	oauth                   *oauth.Manager
 	syncMgr                 *imapsync.Manager
 	sender                  *smtpsend.Service
+	imapDialer              imapsync.Dialer
+	smtpDialer              smtpsend.SMTPDialer
 	webhookWorker           *webhook.Worker
 	mcpServer               *mcp.Server
+	htmlCache               *mimeparse.HTMLBodyCache
 	maxDraftAttachmentBytes int64
 	factor                  *authenticator
 	sessions                *auth.SessionManager
@@ -129,8 +133,11 @@ func NewServer(
 		oauth:                   oauthMgr,
 		syncMgr:                 syncMgr,
 		sender:                  cfg.Sender,
+		imapDialer:              cfg.IMAPDialer,
+		smtpDialer:              cfg.SMTPDialer,
 		webhookWorker:           webhookWorker,
 		mcpServer:               mcpServer,
+		htmlCache:               mimeparse.NewHTMLBodyCache(mimeparse.DefaultHTMLCacheCapacity),
 		maxDraftAttachmentBytes: maxAttBytes,
 		sessions:                sessions,
 		limiter:                 limiter,
@@ -139,48 +146,32 @@ func NewServer(
 		now:                     clock,
 		mux:                     http.NewServeMux(),
 	}
-	// The main Web service owns the sole managed factor, including when
-	// it also hosts client routes. Standalone fixtures have no mail cipher.
-	if cipher != nil || cfg.ClientV1 == nil {
-		if err := s.initAuthenticator(); err != nil {
-			return nil, err
-		}
-		s.mux.HandleFunc("GET /api/auth/security", s.securityPage)
-		s.mux.HandleFunc("POST /api/auth/security", s.securityPage)
+	if err := s.initAuthenticator(); err != nil {
+		return nil, err
 	}
+	s.mux.HandleFunc("GET /api/auth/security", s.securityPage)
+	s.mux.HandleFunc("POST /api/auth/security", s.securityPage)
 	s.registerRoutes()
 
-	var clients *clientapi.Server
-	if cfg.ClientV1 != nil {
-		var err error
-		clients, err = clientapi.New(store, storageMgr, s.sessions, clock, *cfg.ClientV1)
-		if err != nil {
-			return nil, err
-		}
-	}
 	csrf := auth.CSRFMiddlewareWithProxies(cfg.TrustedProxies, cfg.PublicBaseURL)
 	csrfProtected := csrf(s.mux)
-	// Mount /mcp outside browser CSRF middleware (authenticates strictly via Bearer Scoped PAT, zero cookies).
+
+	// Read-only Scoped PAT integration endpoints (/api/integration/*): mounted outside browser
+	// CSRF middleware alongside /mcp; strictly authenticate via Bearer mh_pat_* (zero cookies).
+	integrationMux := http.NewServeMux()
+	integrationMux.HandleFunc("GET /api/integration/messages/{id}", s.handleIntegrationGetMessage)
+	integrationMux.HandleFunc("GET /api/integration/messages/{id}/attachments/{attId}", s.handleIntegrationGetAttachment)
+	integrationMux.HandleFunc("/api/integration/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "integration endpoint not found")
+	})
+
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if clients != nil && clientapi.Matches(r.URL.Path) {
-			// Browser consent requires a full two-factor login even when the
-			// ordinary Web is still in its password-only bootstrap phase.
-			if s.factor != nil && (r.URL.Path == "/oauth/authorize" || strings.HasPrefix(r.URL.Path, "/client-web/")) {
-				f, err := s.currentFactor()
-				if err != nil || f.Secret == "" {
-					w.Header().Set("Cache-Control", "no-store")
-					writeError(w, 403, "请先在信巢 Web 安全设置中绑定验证器")
-					return
-				}
-			}
-			if cfg.ClientV1.Personal != nil && s.personalLogin(w, r) {
-				return
-			}
-			clients.ServeHTTP(w, r)
-			return
-		}
 		if r.URL.Path == "/mcp" || r.URL.Path == "/mcp/" {
 			s.mcpServer.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/integration/") {
+			integrationMux.ServeHTTP(w, r)
 			return
 		}
 		csrfProtected.ServeHTTP(w, r)
@@ -217,14 +208,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /api/auth/me", s.handleMe)
 
-	if s.cfg.ClientV1 == nil {
-		s.mux.HandleFunc("GET /api/mobile/authorize", s.mobileAuthorize)
-		s.mux.HandleFunc("POST /api/mobile/exchange", s.mobileExchange)
-	}
+	// Mobile auth handoff endpoints (Web + iOS).
+	s.mux.HandleFunc("GET /api/mobile/authorize", s.mobileAuthorize)
+	s.mux.HandleFunc("POST /api/mobile/exchange", s.mobileExchange)
 
 	// Accounts & OAuth endpoints.
 	s.mux.Handle("GET /api/accounts", s.requireAuth(http.HandlerFunc(s.handleListAccounts)))
 	s.mux.Handle("POST /api/accounts", s.requireAuth(http.HandlerFunc(s.handleCreateAccount)))
+	s.mux.Handle("POST /api/accounts/test", s.requireAuth(http.HandlerFunc(s.handleTestAccount)))
 	s.mux.Handle("PUT /api/accounts/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateAccount)))
 	s.mux.Handle("DELETE /api/accounts/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteAccount)))
 	s.mux.Handle("POST /api/accounts/{id}/disable", s.requireAuth(http.HandlerFunc(s.handleDisableAccount)))
@@ -275,6 +266,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PUT /api/webhooks/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateWebhook)))
 	s.mux.Handle("DELETE /api/webhooks/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteWebhook)))
 	s.mux.Handle("POST /api/webhooks/{id}/test", s.requireAuth(http.HandlerFunc(s.handleTestWebhook)))
+	s.mux.Handle("POST /api/webhooks/{id}/replay-history", s.requireAuth(http.HandlerFunc(s.handleReplayWebhookHistory)))
 	s.mux.Handle("GET /api/webhooks/deliveries", s.requireAuth(http.HandlerFunc(s.handleListWebhookDeliveries)))
 	s.mux.Handle("POST /api/webhooks/deliveries/{id}/replay", s.requireAuth(http.HandlerFunc(s.handleReplayWebhookDelivery)))
 
@@ -294,6 +286,9 @@ func (s *Server) registerRoutes() {
 	// Triage rules.
 	s.mux.Handle("GET /api/rules", s.requireAuth(http.HandlerFunc(s.handleListRules)))
 	s.mux.Handle("POST /api/rules", s.requireAuth(http.HandlerFunc(s.handleCreateRule)))
+	s.mux.Handle("POST /api/rules/dry-run", s.requireAuth(http.HandlerFunc(s.handleDryRunRule)))
+	s.mux.Handle("POST /api/rules/{id}/dry-run", s.requireAuth(http.HandlerFunc(s.handleDryRunRule)))
+	s.mux.Handle("POST /api/rules/{id}/replay", s.requireAuth(http.HandlerFunc(s.handleReplayRule)))
 	s.mux.Handle("PUT /api/rules/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateRule)))
 	s.mux.Handle("DELETE /api/rules/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteRule)))
 

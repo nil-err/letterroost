@@ -16,6 +16,7 @@ import (
 
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/db"
+	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
 )
@@ -37,6 +38,7 @@ type RemoteRemovalTrigger interface {
 // Config configures the Streamable HTTP MCP server.
 type Config struct {
 	PublicBaseURL string
+	ServerVersion string
 	Logger        *slog.Logger
 	Clock         func() time.Time
 }
@@ -57,7 +59,9 @@ type Server struct {
 	archive                  *archive.Engine
 	sender                   *smtpsend.Service
 	removalTrigger           RemoteRemovalTrigger
+	htmlCache                *mimeparse.HTMLBodyCache
 	publicBaseURL            string
+	serverVersion            string
 	workAccountsBlockMCPSend bool
 	logger                   *slog.Logger
 	now                      func() time.Time
@@ -80,13 +84,19 @@ func NewServer(
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
+	ver := strings.TrimSpace(cfg.ServerVersion)
+	if ver == "" {
+		ver = DefaultServerVersion
+	}
 	return &Server{
 		store:                    store,
 		storage:                  storageMgr,
 		archive:                  archiveEngine,
 		sender:                   sender,
 		removalTrigger:           removalTrigger,
+		htmlCache:                mimeparse.NewHTMLBodyCache(mimeparse.DefaultHTMLCacheCapacity),
 		publicBaseURL:            strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"),
+		serverVersion:            ver,
 		workAccountsBlockMCPSend: true, // Hard lock: enabled and never mutable via MCP.
 		logger:                   logger,
 		now:                      clock,
@@ -281,7 +291,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		res.ServerInfo.Name = ServerName
 		res.ServerInfo.Title = "LetterRoost（信巢）"
-		res.ServerInfo.Version = ServerVersion
+		res.ServerInfo.Version = s.serverVersion
 		writeRPCResult(w, req.ID, res)
 
 	case "ping":
@@ -308,6 +318,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeRPCError(w, http.StatusOK, req.ID, ErrCodeMethodNotFound, fmt.Sprintf("method %q not found", req.Method))
 	}
+}
+
+// AuthenticatePAT verifies a Bearer Scoped PAT ("mh_pat_...") in constant time,
+// checks active/revoked/expired status, and touches last_used_at on success.
+func (s *Server) AuthenticatePAT(r *http.Request) (*TokenContext, bool) {
+	tc, ok := s.authenticatePAT(r)
+	if !ok {
+		return nil, false
+	}
+	_ = db.TouchMCPTokenLastUsed(r.Context(), s.store.DB(), tc.Token.ID, s.now().UTC())
+	return tc, true
+}
+
+// RecordIntegrationAudit records an authenticated integration HTTP read event in mcp_audit_logs.
+func (s *Server) RecordIntegrationAudit(ctx context.Context, tc *TokenContext, action, accountID, messageID, argsSummaryJSON, outcome, errCode string) {
+	if strings.TrimSpace(argsSummaryJSON) == "" {
+		argsSummaryJSON = "{}"
+	}
+	s.recordAudit(ctx, tc, action, auditMeta{AccountID: accountID, MessageID: messageID}, argsSummaryJSON, outcome, errCode)
 }
 
 func (s *Server) authenticatePAT(r *http.Request) (*TokenContext, bool) {

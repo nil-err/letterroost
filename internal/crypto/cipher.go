@@ -22,7 +22,9 @@ const (
 	KeySize = 32
 	// NonceSize is the standard 96-bit GCM nonce length in bytes.
 	NonceSize = 12
-	// DefaultMasterKeyEnv is the default environment variable holding the master key.
+	// PrimaryMasterKeyEnv is the preferred environment variable holding the master key.
+	PrimaryMasterKeyEnv = "LETTERROOST_MASTER_KEY"
+	// DefaultMasterKeyEnv is the legacy environment variable holding the master key (fallback).
 	DefaultMasterKeyEnv = "MAILHUB_MASTER_KEY"
 )
 
@@ -109,18 +111,34 @@ func NewFromString(raw string) (*Cipher, error) {
 }
 
 // NewFromEnv loads and validates the master key from the specified environment variable
-// (or DefaultMasterKeyEnv when envVar is empty). Never echoes the key value in errors.
+// (or LETTERROOST_MASTER_KEY with fallback to MAILHUB_MASTER_KEY when envVar is empty).
+// Never echoes the key value in errors.
 func NewFromEnv(envVar string) (*Cipher, error) {
-	if strings.TrimSpace(envVar) == "" {
-		envVar = DefaultMasterKeyEnv
+	if strings.TrimSpace(envVar) != "" {
+		val, ok := os.LookupEnv(envVar)
+		if !ok || strings.TrimSpace(val) == "" {
+			return nil, fmt.Errorf("env %s: %w", envVar, ErrEmptyMasterKey)
+		}
+		c, err := NewFromString(val)
+		if err != nil {
+			return nil, fmt.Errorf("env %s: %w", envVar, err)
+		}
+		return c, nil
 	}
-	val, ok := os.LookupEnv(envVar)
+	if val, ok := os.LookupEnv(PrimaryMasterKeyEnv); ok && strings.TrimSpace(val) != "" {
+		c, err := NewFromString(val)
+		if err != nil {
+			return nil, fmt.Errorf("env %s: %w", PrimaryMasterKeyEnv, err)
+		}
+		return c, nil
+	}
+	val, ok := os.LookupEnv(DefaultMasterKeyEnv)
 	if !ok || strings.TrimSpace(val) == "" {
-		return nil, fmt.Errorf("env %s: %w", envVar, ErrEmptyMasterKey)
+		return nil, fmt.Errorf("env %s: %w", DefaultMasterKeyEnv, ErrEmptyMasterKey)
 	}
 	c, err := NewFromString(val)
 	if err != nil {
-		return nil, fmt.Errorf("env %s: %w", envVar, err)
+		return nil, fmt.Errorf("env %s: %w", DefaultMasterKeyEnv, err)
 	}
 	return c, nil
 }

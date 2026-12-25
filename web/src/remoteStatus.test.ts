@@ -89,7 +89,7 @@ describe('Option A single-message action state machine (getMessageRemoteActionSt
     assert.equal(st.showRemoveButton, true)
     assert.equal(st.removeButtonDisabled, false)
     assert.equal(st.removeButtonLabel, '移出线上')
-    assert.match(st.removeButtonTitle, /Gmail 仅移出 INBOX/)
+    assert.match(st.removeButtonTitle, /Gmail/)
     assert.equal(st.canCollectAndRemove, true)
     assert.equal(st.collectAndRemoveLabel, '收藏并移出线上')
     assert.equal(st.shortcutEEnabled, true)
@@ -144,7 +144,7 @@ describe('Option A single-message action state machine (getMessageRemoteActionSt
     assert.equal(st.removeButtonDisabled, false)
     assert.equal(st.removeButtonLabel, '重试移出线上')
     assert.match(st.removeButtonTitle, /imap timeout after 30s/)
-    assert.match(st.removeButtonTitle, /精准 UID EXPUNGE/)
+    assert.match(st.removeButtonTitle, /归档后从线上收件箱删除/)
     assert.equal(st.canCollectAndRemove, true)
     assert.equal(st.collectAndRemoveLabel, '收藏并移出线上')
     assert.equal(st.shortcutEEnabled, true)
@@ -304,8 +304,8 @@ describe('Remote status polling and search filter helpers', () => {
 
   it('formats remote_remove_mode labels cleanly', () => {
     assert.match(remoteRemoveModeLabel('remove_inbox_label'), /Gmail/)
-    assert.match(remoteRemoveModeLabel('expunge'), /UID EXPUNGE/)
-    assert.match(remoteRemoveModeLabel('move_trash'), /Trash/)
+    assert.match(remoteRemoveModeLabel('expunge'), /线上收件箱删除/)
+    assert.match(remoteRemoveModeLabel('move_trash'), /废纸篓/)
     assert.equal(remoteRemoveModeLabel('custom_mode'), 'custom_mode')
   })
 })

@@ -11,7 +11,9 @@ struct MailReader: View {
     @State private var loading = true
     @State private var working = false
     @State private var confirmArchive = false
-    @State private var showHTML = false
+    @State private var showPlainText = false
+    @State private var htmlHeight: CGFloat = 240
+    @State private var resolvedHTML: String?
     @State private var expanded = false
     @State private var draft: MailDraftSeed?
     @State private var export: MailDownload?
@@ -24,12 +26,12 @@ struct MailReader: View {
             if let item {
                 content(item)
                     .toolbar { actions(item) }
-                    .confirmationDialog("移出线上收件箱？", isPresented: $confirmArchive, titleVisibility: .visible) {
-                        Button("确认归档并移出", role: .destructive) { archive(item) }
+                    .confirmationDialog("归档并移出线上收件箱？", isPresented: $confirmArchive, titleVisibility: .visible) {
+                        Button("归档并移出线上收件箱", role: .destructive) { archive(item) }
                     } message: { Text(archiveWarning(item)) }
                     .confirmationDialog("转发仅包含文字，原附件不会自动附加。", isPresented: $showForwardWarning,
                                         titleVisibility: .visible) {
-                        Button("继续转发") { reply(item, forward: true) }
+                        Button("继续转发") { reply(item, mode: "forward") }
                     }
             } else if loading { ProgressView("正在读取邮件…") }
             else {
@@ -41,13 +43,6 @@ struct MailReader: View {
         .navigationTitle(item?.accountName ?? "邮件")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: id) { if item == nil { await load() } }
-        .sheet(isPresented: $showHTML) {
-            NavigationStack {
-                MailHTML(html: item?.sanitizedHtml ?? "")
-                    .navigationTitle("原始排版").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { Button("完成") { showHTML = false } }
-            }
-        }
         .sheet(item: $draft, onDismiss: { Task { await store.load() } }) { seed in
             NativeCompose(session: store.session, seed: seed)
         }
@@ -61,27 +56,37 @@ struct MailReader: View {
     }
 
     private func content(_ mail: MailItem) -> some View {
-        ScrollView {
+        let hasHTML = !(mail.sanitizedHtml ?? "").isEmpty
+        let hasText = !(mail.textBody ?? "").isEmpty
+        return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Text(mail.title).font(.title2.bold()).textSelection(.enabled)
                 header(mail)
                 if mail.state == "ARCHIVE_REQUESTED" || mail.state == "REMOTE_REMOVING" {
                     Label("正在移出线上收件箱", systemImage: "clock").font(.footnote).foregroundStyle(.secondary)
                 } else if mail.state == "REMOTE_REMOVE_FAILED" || !(mail.remoteRemoveError ?? "").isEmpty {
-                    Label("移出线上收件箱失败，请在网页版查看详情。", systemImage: "exclamationmark.triangle")
+                    Label(mail.remoteRemoveError?.isEmpty == false ? "移出线上失败：\(mail.remoteRemoveError ?? "")" : "移出线上收件箱失败，可重试或前往网页版查看。",
+                          systemImage: "exclamationmark.triangle")
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 Divider()
-                if let html = mail.sanitizedHtml, !html.isEmpty {
-                    Button("查看 HTML 排版", systemImage: "doc.richtext") { showHTML = true }
-                        .buttonStyle(.bordered)
+                if hasHTML && hasText {
+                    Picker("正文视图", selection: $showPlainText) {
+                        Text("排版视图").tag(false)
+                        Text("纯文本").tag(true)
+                    }
+                    .pickerStyle(.segmented)
                 }
-                if let text = mail.textBody, !text.isEmpty {
+                if hasHTML && !showPlainText {
+                    MailHTML(html: resolvedHTML ?? (mail.sanitizedHtml ?? ""), contentHeight: $htmlHeight)
+                        .frame(height: htmlHeight)
+                        .frame(maxWidth: .infinity)
+                } else if let text = mail.textBody, !text.isEmpty {
                     Text(verbatim: text).lineSpacing(5).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                } else if let html = mail.sanitizedHtml, !html.isEmpty {
-                    MailHTML(html: html).frame(height: 480).clipShape(RoundedRectangle(cornerRadius: 12))
-                } else { Text("（无正文）").foregroundStyle(.secondary) }
+                } else {
+                    Text("（无正文）").foregroundStyle(.secondary)
+                }
                 attachments(mail)
                 related(mail)
             }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -101,7 +106,7 @@ struct MailReader: View {
         } label: {
             HStack {
                 Text(String(mail.sender.prefix(1)).uppercased()).font(.headline).foregroundStyle(.white)
-                    .frame(width: 42, height: 42).background(Color.teal.gradient, in: Circle())
+                    .frame(width: 42, height: 42).background(Color.brandBlue, in: Circle())
                 VStack(alignment: .leading, spacing: 4) {
                     Text(mail.sender).font(.headline).lineLimit(1)
                     if let date = mail.date {
@@ -155,16 +160,20 @@ struct MailReader: View {
         ToolbarItem(placement: .topBarTrailing) {
             Button { update(mail, star: !mail.isStarred) } label: {
                 Label(mail.isStarred ? "取消星标" : "加星标", systemImage: mail.isStarred ? "star.fill" : "star")
-            }.tint(mail.isStarred ? .orange : .accentColor).disabled(working)
+            }.tint(mail.isStarred ? .orange : Color.brandBlue).disabled(working)
         }
         ToolbarItemGroup(placement: .bottomBar) {
-            Button { reply(mail, forward: false) } label: {
+            Button { reply(mail, mode: "reply") } label: {
                 Label("回复", systemImage: "arrowshape.turn.up.left")
+            }.disabled(working)
+            Spacer()
+            Button { reply(mail, mode: "reply_all") } label: {
+                Label("全部回复", systemImage: "arrowshape.turn.up.left.2")
             }.disabled(working)
             Spacer()
             Button {
                 if mail.attachments?.isEmpty == false { showForwardWarning = true }
-                else { reply(mail, forward: true) }
+                else { reply(mail, mode: "forward") }
             } label: { Label("转发", systemImage: "arrowshape.turn.up.right") }.disabled(working)
             Spacer()
             folderMenu(mail).disabled(working)
@@ -187,7 +196,7 @@ struct MailReader: View {
         let folders = (store.nav?.folders ?? []).filter { $0.kind == "collection" }
         return Menu {
             if !folders.contains(where: { $0.path == "Collect" }) {
-                Button("加入 Collect", systemImage: "bookmark") {
+                Button("复制到 Collect", systemImage: "bookmark") {
                     perform {
                         try await store.session.mailWrite(mail.path + "/folders", ["folder_path": "Collect"])
                         await store.load()
@@ -213,6 +222,35 @@ struct MailReader: View {
         } label: { Label("文件夹", systemImage: "folder") }
     }
 
+    private static let safeInlineImageTypes: Set<String> = [
+        "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"
+    ]
+
+    private func resolveInlineImages(for mail: MailItem) async {
+        guard var html = mail.sanitizedHtml, !html.isEmpty else {
+            resolvedHTML = nil
+            return
+        }
+        let files = mail.attachments ?? []
+        var changed = false
+        for att in files {
+            guard att.size > 0, att.size <= 5 * 1024 * 1024 else { continue }
+            let ct = (att.contentType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard Self.safeInlineImageTypes.contains(ct) else { continue }
+            let relSrc = "./api/messages/\(mailSegment(mail.id))/attachments/\(mailSegment(att.id))?inline=1"
+            guard html.contains(relSrc) else { continue }
+            let apiPath = "/api/messages/\(mailSegment(mail.id))/attachments/\(mailSegment(att.id))?inline=1"
+            if let bytes = try? await store.session.request(apiPath), !bytes.isEmpty {
+                let dataURI = "data:\(ct);base64,\(bytes.base64EncodedString())"
+                html = html.replacingOccurrences(of: relSrc, with: dataURI)
+                changed = true
+            }
+        }
+        if !Task.isCancelled && changed && item?.id == mail.id {
+            resolvedHTML = html
+        }
+    }
+
     private func load(markRead: Bool = true) async {
         loading = true
         defer { loading = false }
@@ -220,13 +258,16 @@ struct MailReader: View {
             let response = try await store.session.mailGet(MailDetailResponse.self, "/api/messages/" + mailSegment(id))
             guard !Task.isCancelled, response.message.id == id else { return }
             item = response.message
+            resolvedHTML = response.message.sanitizedHtml
+            showPlainText = (response.message.sanitizedHtml ?? "").isEmpty
+            Task { await resolveInlineImages(for: response.message) }
             if markRead && !response.message.isRead {
                 working = true
                 defer { working = false }
                 item = try await store.setFlag(response.message, read: true)
             }
         } catch {
-            if !Task.isCancelled { failure = item == nil ? "无法读取邮件。" : "未能更新邮件，请刷新后重试。" }
+            if !Task.isCancelled { failure = error.localizedDescription }
         }
     }
 
@@ -236,7 +277,7 @@ struct MailReader: View {
         Task {
             defer { working = false }
             do { try await operation() }
-            catch { failure = "无法确认操作结果，请刷新后核对。" }
+            catch { failure = error.localizedDescription }
         }
     }
 
@@ -246,9 +287,9 @@ struct MailReader: View {
 
     private func archiveWarning(_ mail: MailItem) -> String {
         switch mail.remoteRemoveMode {
-        case "remove_inbox_label": return "移除上游收件箱标签，邮件仍保留在全部邮件中。"
-        case "move_trash": return "上游邮件将移至废纸篓。信巢保留归档原件。"
-        default: return "上游邮件可能被永久删除。信巢保留归档原件。"
+        case "remove_inbox_label": return "仅移出上游收件箱（保留在 Gmail 全部邮件中）。信巢保留本地归档原件。"
+        case "move_trash": return "上游邮件将移至废纸篓。信巢保留本地归档原件。"
+        default: return "上游收件箱邮件将被删除。信巢保留本地归档原件。"
         }
     }
 
@@ -260,25 +301,26 @@ struct MailReader: View {
         }
     }
 
-    private func reply(_ mail: MailItem, forward: Bool) {
+    private func reply(_ mail: MailItem, mode: String) {
+        let isForward = mode == "forward"
         perform {
-            let path = mail.path + "/compose-context?mode=" + (forward ? "forward" : "reply")
+            let path = mail.path + "/compose-context?mode=" + mailSegment(mode)
             let context = try await store.session.mailGet(MailReply.self, path)
             guard context.accountId == mail.accountId else { throw URLError(.badServerResponse) }
             draft = MailDraftSeed(
                 account: context.accountId,
-                mode: context.mode ?? (forward ? "forward" : "reply"),
+                mode: context.mode ?? mode,
                 from: context.suggestedFrom?.address ?? "",
                 fromName: context.suggestedFrom?.displayName ?? "",
                 replyTo: context.suggestedFrom?.replyTo ?? "",
-                to: forward ? "" : (context.to ?? []).map(\.formatted).joined(separator: ", "),
-                cc: forward ? "" : (context.cc ?? []).map(\.formatted).joined(separator: ", "),
+                to: isForward ? "" : (context.to ?? []).map(\.formatted).joined(separator: ", "),
+                cc: isForward ? "" : (context.cc ?? []).map(\.formatted).joined(separator: ", "),
                 subject: context.subject,
                 body: context.textBody,
-                inReplyTo: forward ? "" : (context.inReplyTo ?? ""),
-                references: forward ? [] : (context.references ?? []),
-                replyToMessageId: forward ? "" : (context.replyToMessageId ?? ""),
-                forwardSourceMessageId: forward ? (context.forwardSourceMessageId ?? mail.id) : ""
+                inReplyTo: isForward ? "" : (context.inReplyTo ?? ""),
+                references: isForward ? [] : (context.references ?? []),
+                replyToMessageId: isForward ? "" : (context.replyToMessageId ?? ""),
+                forwardSourceMessageId: isForward ? (context.forwardSourceMessageId ?? mail.id) : ""
             )
         }
     }

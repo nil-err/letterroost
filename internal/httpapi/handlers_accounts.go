@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/nil-err/letterroost/internal/crypto"
 	"github.com/nil-err/letterroost/internal/db"
+	"github.com/nil-err/letterroost/internal/imapsync"
 	"github.com/nil-err/letterroost/internal/oauth"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 )
@@ -177,15 +179,83 @@ func applyProviderDefaults(acc *db.Account) {
 		if acc.IMAPHost == "" {
 			acc.IMAPHost = "imap.qq.com"
 		}
+		if acc.IMAPPort == 0 {
+			acc.IMAPPort = 993
+		}
 		if acc.SMTPHost == "" {
 			acc.SMTPHost = "smtp.qq.com"
+		}
+		if acc.SMTPPort == 0 {
+			acc.SMTPPort = 465
+		}
+	case "163", "netease163":
+		acc.ProviderType = "163"
+		if acc.IMAPHost == "" {
+			acc.IMAPHost = "imap.163.com"
+		}
+		if acc.IMAPPort == 0 {
+			acc.IMAPPort = 993
+		}
+		if acc.SMTPHost == "" {
+			acc.SMTPHost = "smtp.163.com"
+		}
+		if acc.SMTPPort == 0 {
+			acc.SMTPPort = 465
+		}
+	case "126", "netease126":
+		acc.ProviderType = "126"
+		if acc.IMAPHost == "" {
+			acc.IMAPHost = "imap.126.com"
+		}
+		if acc.IMAPPort == 0 {
+			acc.IMAPPort = 993
+		}
+		if acc.SMTPHost == "" {
+			acc.SMTPHost = "smtp.126.com"
+		}
+		if acc.SMTPPort == 0 {
+			acc.SMTPPort = 465
+		}
+	case "icloud":
+		acc.ProviderType = "icloud"
+		if acc.IMAPHost == "" {
+			acc.IMAPHost = "imap.mail.me.com"
+		}
+		if acc.IMAPPort == 0 {
+			acc.IMAPPort = 993
+		}
+		if acc.SMTPHost == "" {
+			acc.SMTPHost = "smtp.mail.me.com"
+		}
+		if acc.SMTPPort == 0 {
+			acc.SMTPPort = 587
+		}
+	case "fastmail":
+		acc.ProviderType = "fastmail"
+		if acc.IMAPHost == "" {
+			acc.IMAPHost = "imap.fastmail.com"
+		}
+		if acc.IMAPPort == 0 {
+			acc.IMAPPort = 993
+		}
+		if acc.SMTPHost == "" {
+			acc.SMTPHost = "smtp.fastmail.com"
+		}
+		if acc.SMTPPort == 0 {
+			acc.SMTPPort = 465
 		}
 	case "purelymail":
 		if acc.IMAPHost == "" {
 			acc.IMAPHost = "imap.purelymail.com"
 		}
+		if acc.IMAPPort == 0 {
+			acc.IMAPPort = 993
+		}
 		if acc.SMTPHost == "" {
 			acc.SMTPHost = "smtp.purelymail.com"
+		}
+		if acc.SMTPPort == 0 {
+			acc.SMTPPort = 465
 		}
 	default:
 		// Unknown and legacy providers must not silently default to personal.
@@ -225,6 +295,40 @@ func validateAccountEnums(acc *db.Account) error {
 	return nil
 }
 
+type oauthProviderReadinessDTO struct {
+	Configured  bool   `json:"configured"`
+	RedirectURI string `json:"redirect_uri"`
+}
+
+func (s *Server) oauthProvidersReadiness(r *http.Request) map[string]oauthProviderReadinessDTO {
+	base := ""
+	if s.oauth != nil {
+		base = s.oauth.PublicBaseURL()
+	}
+	if base == "" {
+		base = strings.TrimRight(s.effectiveRequestOrigin(r), "/")
+	}
+	build := func(provider string) oauthProviderReadinessDTO {
+		configured := s.oauth != nil && s.oauth.ProviderConfigured(provider)
+		redirectURI := ""
+		if s.oauth != nil {
+			if uri, err := s.oauth.DefaultRedirectURI(provider, base); err == nil {
+				redirectURI = uri
+			}
+		} else if base != "" {
+			redirectURI = fmt.Sprintf("%s/api/oauth/%s/callback", base, provider)
+		}
+		return oauthProviderReadinessDTO{
+			Configured:  configured,
+			RedirectURI: redirectURI,
+		}
+	}
+	return map[string]oauthProviderReadinessDTO{
+		oauth.ProviderGoogle:    build(oauth.ProviderGoogle),
+		oauth.ProviderMicrosoft: build(oauth.ProviderMicrosoft),
+	}
+}
+
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	accounts, err := db.ListAccounts(ctx, s.store.DB())
@@ -242,7 +346,251 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, s.toAccountDTO(a, cnt, idnsByAcc[a.ID]...))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accounts":        out,
+		"oauth_providers": s.oauthProvidersReadiness(r),
+	})
+}
+
+type accountTestRequest struct {
+	AccountID    string `json:"account_id"`
+	Email        string `json:"email"`
+	ProviderType string `json:"provider_type"`
+	IMAPHost     string `json:"imap_host"`
+	IMAPPort     int    `json:"imap_port"`
+	SMTPHost     string `json:"smtp_host"`
+	SMTPPort     int    `json:"smtp_port"`
+	AuthType     string `json:"auth_type"`
+	Username     string `json:"username"`
+	Password     string `json:"password"`
+	TestSMTP     *bool  `json:"test_smtp"`
+}
+
+type accountTestIMAPResult struct {
+	OK        bool   `json:"ok"`
+	LatencyMS int64  `json:"latency_ms"`
+	Messages  uint32 `json:"messages,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type accountTestSMTPResult struct {
+	Tested    bool   `json:"tested"`
+	OK        bool   `json:"ok"`
+	LatencyMS int64  `json:"latency_ms,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+func sanitizeConnTestError(err error, secrets ...string) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(err.Error())
+	for _, sec := range secrets {
+		if sec != "" && len(sec) >= 4 {
+			msg = strings.ReplaceAll(msg, sec, "[REDACTED]")
+		}
+	}
+	if len(msg) > 300 {
+		msg = msg[:300] + "..."
+	}
+	return msg
+}
+
+// handleTestAccount performs a bounded live IMAP login + SELECT INBOX check (and optional SMTP login check)
+// without persisting any changes. Supports either fresh form values or an existing saved account_id.
+func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
+	var req accountTestRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+
+	acc := &db.Account{
+		Name:         "test-connection",
+		Email:        strings.TrimSpace(req.Email),
+		ProviderType: strings.TrimSpace(req.ProviderType),
+		IMAPHost:     strings.TrimSpace(req.IMAPHost),
+		IMAPPort:     req.IMAPPort,
+		SMTPHost:     strings.TrimSpace(req.SMTPHost),
+		SMTPPort:     req.SMTPPort,
+		AuthType:     strings.TrimSpace(req.AuthType),
+	}
+
+	var savedAcc *db.Account
+	if id := strings.TrimSpace(req.AccountID); id != "" {
+		existing, err := db.GetAccountByID(r.Context(), s.store.DB(), id)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "account not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "failed to load account")
+			return
+		}
+		savedAcc = existing
+		acc.ID = existing.ID
+		acc.Name = existing.Name
+		if acc.Email == "" {
+			acc.Email = existing.Email
+		}
+		if acc.ProviderType == "" {
+			acc.ProviderType = existing.ProviderType
+		}
+		if acc.IMAPHost == "" {
+			acc.IMAPHost = existing.IMAPHost
+		}
+		if acc.IMAPPort == 0 {
+			acc.IMAPPort = existing.IMAPPort
+		}
+		if acc.SMTPHost == "" {
+			acc.SMTPHost = existing.SMTPHost
+		}
+		if acc.SMTPPort == 0 {
+			acc.SMTPPort = existing.SMTPPort
+		}
+		if acc.AuthType == "" {
+			acc.AuthType = existing.AuthType
+		}
+	}
+
+	applyProviderDefaults(acc)
+	if acc.IMAPPort <= 0 {
+		acc.IMAPPort = 993
+	}
+	if acc.AuthType == "" {
+		acc.AuthType = "password"
+	}
+	if strings.TrimSpace(acc.IMAPHost) == "" {
+		writeError(w, http.StatusBadRequest, "imap_host is required")
+		return
+	}
+
+	testCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	var (
+		imapCreds imapsync.AuthCredentials
+		smtpCreds smtpsend.SMTPAuth
+		secrets   []string
+	)
+
+	if strings.EqualFold(acc.AuthType, "oauth2") {
+		if savedAcc == nil {
+			writeError(w, http.StatusBadRequest, "OAuth2 accounts must be saved and authorized before testing connection")
+			return
+		}
+		if s.oauth == nil {
+			writeError(w, http.StatusServiceUnavailable, "oauth manager is not configured")
+			return
+		}
+		tok, user, err := s.oauth.EnsureAccessToken(testCtx, savedAcc.ID)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": false,
+				"imap": accountTestIMAPResult{
+					OK:    false,
+					Error: sanitizeConnTestError(err),
+				},
+				"smtp": accountTestSMTPResult{Tested: false},
+			})
+			return
+		}
+		if user == "" {
+			user = acc.Email
+		}
+		secrets = append(secrets, tok)
+		imapCreds = imapsync.AuthCredentials{AuthType: "oauth2", Username: user, AccessToken: tok}
+		smtpCreds = smtpsend.SMTPAuth{AuthType: "oauth2", Username: user, AccessToken: tok}
+	} else {
+		username := strings.TrimSpace(req.Username)
+		password := req.Password
+		if password == "" && savedAcc != nil && savedAcc.EncryptedCredentials != "" && s.cipher != nil {
+			if dec, err := s.cipher.DecryptCredentials(savedAcc.EncryptedCredentials); err == nil {
+				if username == "" {
+					username = strings.TrimSpace(dec.Username)
+				}
+				password = dec.Password
+			}
+		}
+		if username == "" {
+			username = acc.Email
+		}
+		if username == "" || password == "" {
+			writeError(w, http.StatusBadRequest, "username/email and password are required to test connection")
+			return
+		}
+		secrets = append(secrets, password)
+		imapCreds = imapsync.AuthCredentials{AuthType: "password", Username: username, Password: password}
+		smtpCreds = smtpsend.SMTPAuth{AuthType: "password", Username: username, Password: password}
+	}
+
+	imapDialer := s.imapDialer
+	if imapDialer == nil {
+		d := imapsync.NewGoIMAPDialer()
+		d.DialTimeout = 10 * time.Second
+		d.CommandTimeout = 10 * time.Second
+		imapDialer = d
+	}
+
+	imapStart := time.Now()
+	var imapRes accountTestIMAPResult
+	sess, err := imapDialer.Dial(testCtx, acc, imapCreds)
+	if err != nil {
+		imapRes = accountTestIMAPResult{
+			OK:        false,
+			LatencyMS: time.Since(imapStart).Milliseconds(),
+			Error:     sanitizeConnTestError(err, secrets...),
+		}
+	} else {
+		st, serr := sess.Select(testCtx, "INBOX", true)
+		_ = sess.Close()
+		if serr != nil {
+			imapRes = accountTestIMAPResult{
+				OK:        false,
+				LatencyMS: time.Since(imapStart).Milliseconds(),
+				Error:     sanitizeConnTestError(serr, secrets...),
+			}
+		} else {
+			var num uint32
+			if st != nil {
+				num = st.NumMessages
+			}
+			imapRes = accountTestIMAPResult{
+				OK:        true,
+				LatencyMS: time.Since(imapStart).Milliseconds(),
+				Messages:  num,
+			}
+		}
+	}
+
+	shouldTestSMTP := strings.TrimSpace(acc.SMTPHost) != "" && (req.TestSMTP == nil || *req.TestSMTP)
+	smtpRes := accountTestSMTPResult{Tested: shouldTestSMTP}
+	if shouldTestSMTP {
+		smtpDialer := s.smtpDialer
+		if smtpDialer == nil {
+			d := smtpsend.NewGoSMTPDialer()
+			d.DialTimeout = 10 * time.Second
+			d.CommandTimeout = 10 * time.Second
+			smtpDialer = d
+		}
+		smtpStart := time.Now()
+		cli, serr := smtpDialer.Dial(testCtx, acc, smtpCreds)
+		if serr != nil {
+			smtpRes.OK = false
+			smtpRes.LatencyMS = time.Since(smtpStart).Milliseconds()
+			smtpRes.Error = sanitizeConnTestError(serr, secrets...)
+		} else {
+			_ = cli.Close()
+			smtpRes.OK = true
+			smtpRes.LatencyMS = time.Since(smtpStart).Milliseconds()
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   imapRes.OK && (!smtpRes.Tested || smtpRes.OK),
+		"imap": imapRes,
+		"smtp": smtpRes,
+	})
 }
 
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {

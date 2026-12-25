@@ -116,11 +116,23 @@ export interface SanitizedEmailDoc {
   blockedRemoteImages: number
 }
 
+export function extractInlineAttachmentSrcs(rawHTML: string): string[] {
+  if (!rawHTML) return []
+  const matches = rawHTML.match(/\.\/api\/messages\/[^"'\s<>]+\/attachments\/[^"'\s<>]+\?inline=1/g)
+  if (!matches) return []
+  return [...new Set(matches)].slice(0, 24)
+}
+
 /**
  * Second-layer client-side DOMPurify sanitization + strict <iframe sandbox=""> srcdoc builder.
  * External images (http://, https://, //) are stripped by default to block tracking pixels.
+ * Authenticated inline cid: attachments are injected via data: URIs so sandbox="" never needs allow-same-origin.
  */
-export function buildSandboxedEmailDoc(rawSanitizedHTML: string, allowRemoteImages: boolean): SanitizedEmailDoc {
+export function buildSandboxedEmailDoc(
+  rawSanitizedHTML: string,
+  allowRemoteImages: boolean,
+  inlineImageMap?: Record<string, string>,
+): SanitizedEmailDoc {
   const cleanFragment = DOMPurify.sanitize(rawSanitizedHTML, {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'meta', 'link', 'base', 'svg'],
@@ -134,6 +146,10 @@ export function buildSandboxedEmailDoc(rawSanitizedHTML: string, allowRemoteImag
   const imgs = doc.querySelectorAll('img')
   imgs.forEach((img) => {
     const src = (img.getAttribute('src') || '').trim()
+    if (inlineImageMap && inlineImageMap[src]) {
+      img.setAttribute('src', inlineImageMap[src])
+      return
+    }
     const isRemote = /^(https?:)?\/\//i.test(src)
     if (isRemote && !allowRemoteImages) {
       blockedCount++

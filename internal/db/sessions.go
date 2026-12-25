@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,6 +27,26 @@ func RevokeSession(ctx context.Context, q DBTX, jti string, expiresAt time.Time)
 	_, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO web_session_revoked(jti, expires_at) VALUES(?, ?)`,
 		jti, expiresAt.UTC().Unix())
 	return err
+}
+
+// ListActiveRevokedSessions loads all non-expired revoked session JTIs mapped to their expiry unix timestamp.
+func ListActiveRevokedSessions(ctx context.Context, q DBTX, now time.Time) (map[string]int64, error) {
+	rows, err := q.QueryContext(ctx, `SELECT jti, expires_at FROM web_session_revoked WHERE expires_at >= ?`, now.UTC().Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]int64)
+	for rows.Next() {
+		var jti string
+		var exp int64
+		if err := rows.Scan(&jti, &exp); err != nil {
+			return nil, err
+		}
+		out[jti] = exp
+	}
+	return out, rows.Err()
 }
 
 // IsSessionRevoked reports whether a session nonce was logged out.
@@ -52,45 +75,40 @@ type authenticatorState struct {
 	PasswordFingerprint string `json:"PasswordFingerprint,omitempty"`
 }
 
-// RevokeSessions invalidates every Web and iOS session of an offline database
-// by rotating the session epoch inside the encrypted authenticator state.
-// Run it after restoring an old database snapshot, before starting the server.
-// It needs the master key and administrator user the instance uses.
-func RevokeSessions(ctx context.Context, store *Store, cipher *crypto.Cipher, adminUser string) error {
-	if store == nil || cipher == nil {
-		return errors.New("store and cipher are required")
+// RevokeOfflineSessions invalidates every Web and iOS session in a quiescent offline
+// SQLite snapshot file without switching journal mode or running migrations.
+// It checks sidecars and decrypts the authenticator read-only before opening for write.
+func RevokeOfflineSessions(ctx context.Context, sqlitePath string, cipher *crypto.Cipher, adminUser string) error {
+	if strings.TrimSpace(sqlitePath) == "" || cipher == nil {
+		return errors.New("sqlite path and cipher are required")
 	}
-	var sealed string
-	err := store.db.QueryRowContext(ctx, "SELECT sealed FROM web_authenticator WHERE id=1").Scan(&sealed)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && sealed == "fresh") {
-		return ErrAuthenticatorUninitialized
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(sqlitePath + suffix); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("standalone snapshot required")
+		}
 	}
+	sealed, err := readOfflineAuthenticator(ctx, sqlitePath, adminUser, cipher)
 	if err != nil {
 		return err
 	}
-	purpose := crypto.AuthenticatorPurpose(adminUser)
-	data, err := cipher.DecryptBound(sealed, purpose)
-	if err != nil {
-		return fmt.Errorf("decrypt authenticator state: %w", err)
-	}
-	var state authenticatorState
-	if err := json.Unmarshal(data, &state); err != nil || strings.TrimSpace(state.Epoch) == "" {
-		return errors.New("authenticator state is malformed")
-	}
-	var b [20]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return err
-	}
-	state.Epoch = base32.StdEncoding.EncodeToString(b[:])
-	plain, err := json.Marshal(state)
+	updated, err := rotateSealedEpoch(sealed, cipher, adminUser)
 	if err != nil {
 		return err
 	}
-	updated, err := cipher.EncryptBound(plain, purpose)
+	// Keep the snapshot's own journal mode and schema. Only the authenticator
+	// row is written, in one transaction, and no migration runs.
+	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(sqlitePath)}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(DELETE)")
+	u.RawQuery = q.Encode()
+	sqlDB, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return err
 	}
-	result, err := store.db.ExecContext(ctx, "UPDATE web_authenticator SET sealed=? WHERE id=1 AND sealed=?", updated, sealed)
+	defer sqlDB.Close()
+	sqlDB.SetMaxOpenConns(1)
+	result, err := sqlDB.ExecContext(ctx, "UPDATE web_authenticator SET sealed=? WHERE id=1 AND sealed=?", updated, sealed)
 	if err != nil {
 		return err
 	}
@@ -101,4 +119,55 @@ func RevokeSessions(ctx context.Context, store *Store, cipher *crypto.Cipher, ad
 	// per-token list so tokens that were logged out before the snapshot stay
 	// logged out even if a later restore brings back an older epoch.
 	return nil
+}
+
+func readOfflineAuthenticator(ctx context.Context, path, adminUser string, c *crypto.Cipher) (string, error) {
+	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&immutable=1&_pragma=query_only(ON)"}
+	sqlDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return "", err
+	}
+	defer sqlDB.Close()
+	var sealed string
+	err = sqlDB.QueryRowContext(ctx, "SELECT sealed FROM web_authenticator WHERE id=1").Scan(&sealed)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && sealed == "fresh") {
+		return "", ErrAuthenticatorUninitialized
+	}
+	if err != nil {
+		return "", err
+	}
+	purpose := crypto.AuthenticatorPurpose(adminUser)
+	data, err := c.DecryptBound(sealed, purpose)
+	if err != nil {
+		return "", fmt.Errorf("decrypt authenticator state: %w", err)
+	}
+	var state struct {
+		Epoch string `json:"Epoch"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil || strings.TrimSpace(state.Epoch) == "" {
+		return "", errors.New("authenticator state is malformed")
+	}
+	return sealed, nil
+}
+
+func rotateSealedEpoch(sealed string, c *crypto.Cipher, adminUser string) (string, error) {
+	purpose := crypto.AuthenticatorPurpose(adminUser)
+	data, err := c.DecryptBound(sealed, purpose)
+	if err != nil {
+		return "", fmt.Errorf("decrypt authenticator state: %w", err)
+	}
+	var state authenticatorState
+	if err := json.Unmarshal(data, &state); err != nil || strings.TrimSpace(state.Epoch) == "" {
+		return "", errors.New("authenticator state malformed")
+	}
+	var b [20]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	state.Epoch = base32.StdEncoding.EncodeToString(b[:])
+	plain, err := json.Marshal(state)
+	if err != nil {
+		return "", err
+	}
+	return c.EncryptBound(plain, purpose)
 }

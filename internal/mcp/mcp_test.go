@@ -393,8 +393,15 @@ func TestMCPProtocolAuthRevokedExpiredAndMethodChecks(t *testing.T) {
 	}
 
 	// last_used_at should be updated.
-	tokAfter, _ := db.GetMCPTokenByID(ctx, h.store.DB(), tok.ID)
-	if tokAfter.LastUsedAt == nil {
+	toksAfter, _ := db.ListMCPTokens(ctx, h.store.DB())
+	var tokAfter *db.MCPToken
+	for _, candidate := range toksAfter {
+		if candidate.ID == tok.ID {
+			tokAfter = candidate
+			break
+		}
+	}
+	if tokAfter == nil || tokAfter.LastUsedAt == nil {
 		t.Fatal("expected last_used_at to be updated on authenticated MCP call")
 	}
 

@@ -2,6 +2,8 @@ package mimeparse
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +48,7 @@ type AttachmentMeta struct {
 	Size        int64
 	ContentID   string
 	IsInline    bool
+	SHA256      string
 }
 
 // ParsedMessage holds extracted metadata, bodies, and non-fatal parse warnings for an RFC 5322 email.
@@ -337,8 +340,9 @@ func walkEntity(e *message.Entity, partID string, res *ParsedMessage, textParts,
 	isAttachment := disp == "attachment" || filename != "" || (mediaType != "text/plain" && mediaType != "text/html")
 
 	if isAttachment {
-		// Stream attachment bytes directly into io.Discard so large attachments never blow up RAM.
-		n, err := io.Copy(io.Discard, e.Body)
+		// Stream attachment bytes directly through SHA-256 without buffering in RAM.
+		h := sha256.New()
+		n, err := io.Copy(h, e.Body)
 		if err != nil {
 			addWarn(fmt.Sprintf("attachment %s read error: %v", partID, err))
 		}
@@ -349,6 +353,7 @@ func walkEntity(e *message.Entity, partID string, res *ParsedMessage, textParts,
 			Size:        n,
 			ContentID:   contentID,
 			IsInline:    isInline && disp != "attachment",
+			SHA256:      hex.EncodeToString(h.Sum(nil)),
 		})
 		return
 	}

@@ -66,13 +66,13 @@ export function Sidebar({
   }
 
   const handleRename = async (f: NavFolder) => {
-    const next = window.prompt('输入新的处理文件夹路径（可用 / 分层，例如：财务/发票）', f.path)
+    const next = window.prompt('输入新的文件夹路径（可用 / 分层，例如：财务/发票）', f.path)
     if (!next || next.trim() === f.path) return
     await onRenameFolder(f.id, next.trim())
   }
 
   const handleDelete = async (f: NavFolder) => {
-    if (!window.confirm(`确认删除处理文件夹「${f.path}」？仅移除处理夹链接，archive/ 本地归档原件绝不受影响。`)) {
+    if (!window.confirm(`确认删除文件夹「${f.path}」？仅移除文件夹副本，本地归档原件不受影响。`)) {
       return
     }
     await onDeleteFolder(f.id, f.path)
@@ -158,19 +158,72 @@ export function Sidebar({
           </span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => onSelect({ kind: 'view', view: 'sent', label: '已发送' })}
-          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-sm transition-colors cursor-pointer ${
-            isView('sent') ? 'bg-blue-50 text-[#1D4ED8] font-medium' : 'text-[#344054] hover:bg-slate-200/60'
-          }`}
-        >
-          <span className="flex items-center gap-2.5 truncate">
-            <Send className="w-4 h-4 shrink-0" />
-            <span className="truncate">已发送</span>
-          </span>
-          <span className="tabular-nums text-xs text-[#667085]">{unified?.sent ?? 0}</span>
-        </button>
+        <div>
+          <div
+            className={`group flex items-center justify-between px-1.5 py-1.5 rounded-lg text-sm transition-colors ${
+              isView('sent') || sentRootSelected
+                ? 'bg-blue-50 text-[#1D4ED8] font-medium'
+                : 'text-[#344054] hover:bg-slate-200/60'
+            }`}
+          >
+            {accounts.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setSentExpanded((v) => !v)}
+                className="p-0.5 text-[#667085] hover:text-[#101828] cursor-pointer"
+                title={sentExpanded ? '收起各邮箱已发送' : '按邮箱展开已发送'}
+                aria-expanded={sentExpanded}
+                aria-label={sentExpanded ? '收起已发送目录' : '展开已发送目录'}
+              >
+                {sentExpanded ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+              </button>
+            ) : (
+              <span className="w-1" />
+            )}
+
+            <button
+              type="button"
+              onClick={() => onSelect({ kind: 'view', view: 'sent', label: '已发送' })}
+              className="flex items-center gap-2 min-w-0 flex-1 text-left ml-0.5 cursor-pointer"
+            >
+              <Send className="w-4 h-4 shrink-0" />
+              <span className="truncate">已发送</span>
+            </button>
+            <span className="tabular-nums text-xs text-[#667085] pr-1 shrink-0">{unified?.sent ?? 0}</span>
+          </div>
+
+          {sentExpanded && accounts.length > 0 && (
+            <div className="ml-5 pl-2 border-l border-[#E4E7EC] my-1 space-y-0.5">
+              {accounts.map((acc) => {
+                const lamp = syncLampClass(acc.sync_status)
+                const sentAcctSelected = isArchiveSentAccountSelected(selection, acc.id)
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    onClick={() => onSelect(makeArchiveSentSelection(acc))}
+                    title={`${acc.name} (${acc.email || '未填邮箱'}) · ${lamp.label} · 已发送 ${acc.sent_count} 封${acc.last_error ? `: ${acc.last_error}` : ''}`}
+                    className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded text-xs transition-colors cursor-pointer ${
+                      sentAcctSelected
+                        ? 'bg-blue-50 text-[#1D4ED8] font-medium'
+                        : 'text-[#475467] hover:bg-slate-200/60'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0 truncate">
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${lamp.dot}`} />
+                      <span className="truncate">{acc.name}</span>
+                    </span>
+                    <span className="tabular-nums text-[#667085] shrink-0">{acc.sent_count}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
@@ -190,29 +243,29 @@ export function Sidebar({
         {unified && unified.legacy_temp > 0 && (
           <button
             type="button"
-            onClick={() => onSelect({ kind: 'view', view: 'legacy_temp', label: '历史临时本地归档' })}
-            title="历史迁移导入的临时本地归档原件"
+            onClick={() => onSelect({ kind: 'view', view: 'legacy_temp', label: '历史归档' })}
+            title="历史迁移导入的本地归档原件"
             className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-sm transition-colors cursor-pointer ${
               isView('legacy_temp') ? 'bg-blue-50 text-[#1D4ED8] font-medium' : 'text-[#475467] hover:bg-slate-200/60'
             }`}
           >
             <span className="flex items-center gap-2.5 truncate">
               <History className="w-4 h-4 shrink-0" />
-              <span className="truncate">历史临时归档</span>
+              <span className="truncate">历史归档</span>
             </span>
             <span className="tabular-nums text-xs text-[#667085]">{unified.legacy_temp}</span>
           </button>
         )}
       </div>
 
-      {/* Processing Folders */}
+      {/* Folders */}
       <div className="px-3 py-2 border-t border-[#E4E7EC]">
         <div className="flex items-center justify-between px-2 pb-1.5">
-          <span className="text-[11px] font-semibold text-[#667085]">处理文件夹</span>
+          <span className="text-[11px] font-semibold text-[#667085]">文件夹</span>
           <button
             type="button"
             onClick={() => setCreatingFolder((v) => !v)}
-            title="新建处理文件夹"
+            title="新建文件夹"
             className="p-1 text-[#667085] hover:text-[#1D4ED8] hover:bg-blue-50 rounded cursor-pointer"
           >
             <FolderPlus className="w-3.5 h-3.5" />
@@ -226,21 +279,21 @@ export function Sidebar({
               autoFocus
               value={newFolderPath}
               onChange={(e) => setNewFolderPath(e.target.value)}
-              placeholder="如 Collect 或 财务/发票"
+              placeholder="如 Collect 或 Finance/Invoices"
               className="flex-1 min-w-0 px-2 py-1 text-xs bg-white border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1D4ED8]"
             />
             <button
               type="submit"
               className="px-2 py-1 text-xs font-medium bg-[#1D4ED8] text-white rounded hover:bg-blue-800 cursor-pointer"
             >
-              建夹
+              新建
             </button>
           </form>
         )}
 
         <div className="space-y-0.5">
           {folders.length === 0 ? (
-            <div className="px-2.5 py-2 text-xs text-[#98A2B3]">暂无处理文件夹</div>
+            <div className="px-2.5 py-2 text-xs text-[#98A2B3]">暂无文件夹</div>
           ) : (
             folders.map((f) => {
               const depth = f.path.split('/').length - 1
@@ -269,7 +322,7 @@ export function Sidebar({
                         <button
                           type="button"
                           onClick={() => handleRename(f)}
-                          title="重命名处理夹"
+                          title="重命名文件夹"
                           className="p-0.5 text-[#667085] hover:text-[#101828] cursor-pointer"
                         >
                           <Pencil className="w-3 h-3" />
@@ -277,7 +330,7 @@ export function Sidebar({
                         <button
                           type="button"
                           onClick={() => handleDelete(f)}
-                          title="删除处理夹（不影响本地归档原件）"
+                          title="删除文件夹（不影响本地归档原件）"
                           className="p-0.5 text-[#667085] hover:text-[#B91C1C] cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" />
@@ -293,7 +346,7 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* 8 Accounts Monthly Archive Tree */}
+      {/* Accounts Monthly Archive Tree */}
       <div className="px-3 py-2 border-t border-[#E4E7EC] flex-1">
         <div className="px-2 pb-1.5 text-[11px] font-semibold text-[#667085]">
           本地按月归档 ({accounts.length})
@@ -394,80 +447,6 @@ export function Sidebar({
               )
             })
           )}
-
-          {/* Sibling Sent Directory (expandable by account) */}
-          <div>
-            <div
-              className={`group flex items-center justify-between px-1.5 py-1.5 rounded-lg text-sm transition-colors ${
-                sentRootSelected
-                  ? 'bg-blue-50 text-[#1D4ED8] font-medium'
-                  : 'text-[#344054] hover:bg-slate-200/60'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => setSentExpanded((v) => !v)}
-                className="p-0.5 text-[#667085] hover:text-[#101828] cursor-pointer"
-                title={sentExpanded ? '收起各邮箱已发送' : '展开按邮箱查看已发送'}
-                aria-expanded={sentExpanded}
-                aria-label={sentExpanded ? '收起已发送目录' : '展开已发送目录'}
-              >
-                {sentExpanded ? (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onSelect(makeArchiveSentSelection())}
-                className="flex items-center gap-2 min-w-0 flex-1 text-left ml-0.5 cursor-pointer"
-                title="查看全部已发送邮件（点击左侧箭头可按邮箱展开）"
-              >
-                <Send className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">已发送</span>
-              </button>
-
-              <span className="tabular-nums text-xs text-[#667085] shrink-0">
-                {unified?.sent ?? 0}
-              </span>
-            </div>
-
-            {sentExpanded && (
-              <div className="ml-5 pl-2 border-l border-[#E4E7EC] my-1 space-y-0.5">
-                {accounts.length === 0 ? (
-                  <div className="px-2 py-1 text-xs text-[#98A2B3]">暂无邮箱账号</div>
-                ) : (
-                  accounts.map((acc) => {
-                    const lamp = syncLampClass(acc.sync_status)
-                    const sentAcctSelected = isArchiveSentAccountSelected(selection, acc.id)
-                    return (
-                      <button
-                        key={acc.id}
-                        type="button"
-                        onClick={() => onSelect(makeArchiveSentSelection(acc))}
-                        title={`${acc.name} (${acc.email || '未填邮箱'}) · ${lamp.label} · 已发送 ${acc.sent_count} 封${acc.last_error ? `: ${acc.last_error}` : ''}`}
-                        className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded text-xs transition-colors cursor-pointer ${
-                          sentAcctSelected
-                            ? 'bg-blue-50 text-[#1D4ED8] font-medium'
-                            : 'text-[#475467] hover:bg-slate-200/60'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2 min-w-0 truncate">
-                          <span className={`w-2 h-2 rounded-full shrink-0 ${lamp.dot}`} />
-                          <span className="truncate">{acc.name}</span>
-                        </span>
-                        <span className="tabular-nums text-[#667085] shrink-0">
-                          {acc.sent_count}
-                        </span>
-                      </button>
-                    )
-                  })
-                )}
-              </div>
-            )}
-          </div>
         </div>
       </div>
     </aside>

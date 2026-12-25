@@ -465,7 +465,7 @@ func TestWebhookExponentialBackoffDeadLetterAndReplay(t *testing.T) {
 	}
 
 	worker := NewWorker(store, cipher, Config{Clock: clk.Now, AllowPrivateNetworks: boolPtr(true)})
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventMailReceived)
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventMailReceived, Limit: 200})
 	if err != nil || len(deliveries) != 1 {
 		t.Fatalf("expected 1 queued delivery, got %d err=%v", len(deliveries), err)
 	}

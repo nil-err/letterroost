@@ -1,6 +1,7 @@
 import type {
   AccountDTO,
   AccountIdentityDTO,
+  AccountTestResponse,
   AuthMe,
   ComposeContextResponse,
   DraftApprovalResult,
@@ -13,11 +14,15 @@ import type {
   MessageListResponse,
   NavFolder,
   NavTreeResponse,
+  OAuthProviderReadiness,
   OAuthStartResponse,
+  RuleDryRunResponse,
+  RuleReplayResponse,
   SendResultResponse,
   TriageRuleDTO,
   WebhookDeliveryDTO,
   WebhookDeliveryListResponse,
+  WebhookHistoryReplayResponse,
   WebhookSubscriptionDTO,
   WebhookTargetType,
 } from './types'
@@ -143,9 +148,15 @@ export const api = {
     }),
 
   // Accounts & OAuth
-  listAccounts: () => apiFetch<{ accounts: AccountDTO[] }>('accounts'),
+  listAccounts: () =>
+    apiFetch<{ accounts: AccountDTO[]; oauth_providers?: Record<string, OAuthProviderReadiness> }>('accounts'),
   createAccount: (payload: Record<string, unknown>) =>
     apiFetch<{ account: AccountDTO }>('accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testAccount: (payload: Record<string, unknown>) =>
+    apiFetch<AccountTestResponse>('accounts/test', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -198,6 +209,16 @@ export const api = {
   deleteRule: (id: string) =>
     apiFetch<{ deleted: boolean }>(`rules/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+  dryRunRule: (payload: Record<string, unknown>, id?: string) =>
+    apiFetch<RuleDryRunResponse>(id ? `rules/${encodeURIComponent(id)}/dry-run` : 'rules/dry-run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  replayRule: (id: string, payload: { days?: number; limit?: number; apply_auto_archive?: boolean; emit_webhooks?: boolean }) =>
+    apiFetch<RuleReplayResponse>(`rules/${encodeURIComponent(id)}/replay`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // Account Identities (M2)
@@ -306,6 +327,11 @@ export const api = {
     apiFetch<{ delivery: WebhookDeliveryDTO }>(`webhooks/${encodeURIComponent(id)}/test`, {
       method: 'POST',
       body: '{}',
+    }),
+  replayWebhookHistory: (id: string, payload: { days?: number; event_type?: string; limit?: number }) =>
+    apiFetch<WebhookHistoryReplayResponse>(`webhooks/${encodeURIComponent(id)}/replay-history`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   listWebhookDeliveries: (params: Record<string, string | number | undefined>) => {
     const q = new URLSearchParams()

@@ -66,7 +66,7 @@ export function selectionSubtitle(sel: ActiveSelection): string {
     }
   }
   if (sel.kind === 'folder') {
-    return '处理夹硬链接副本 · 移除副本不影响本地原件'
+    return '文件夹副本 · 移除副本不影响本地原件'
   }
   if (sel.kind === 'sent') {
     return sel.accountId

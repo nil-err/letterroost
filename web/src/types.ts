@@ -303,6 +303,65 @@ export interface OAuthStartResponse {
   redirect_uri: string
 }
 
+export interface OAuthProviderReadiness {
+  configured: boolean
+  redirect_uri: string
+}
+
+export interface AccountTestResponse {
+  ok: boolean
+  imap: {
+    ok: boolean
+    latency_ms: number
+    messages?: number
+    error?: string
+  }
+  smtp: {
+    tested: boolean
+    ok: boolean
+    latency_ms?: number
+    error?: string
+  }
+}
+
+export interface RuleDryRunSample {
+  id: string
+  account_id: string
+  account_name?: string
+  from_text: string
+  subject: string
+  date_utc: string
+}
+
+export interface RuleDryRunResponse {
+  days: number
+  total_scanned: number
+  matched_count: number
+  samples: RuleDryRunSample[]
+}
+
+export interface RuleReplayResponse {
+  rule_id: string
+  days: number
+  total_scanned: number
+  matched_count: number
+  copied_count: number
+  already_linked: number
+  archived_count: number
+  webhooks_enqueued: number
+  truncated_count: number
+}
+
+export interface WebhookHistoryReplayResponse {
+  subscription_id: string
+  event_type: string
+  days: number
+  total_scanned: number
+  matched_count: number
+  enqueued_count: number
+  dedup_skipped: number
+}
+
 export type WebhookTargetType = 'generic' | 'scmax'
 
 export interface WebhookSubscriptionDTO {

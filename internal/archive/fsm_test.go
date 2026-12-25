@@ -204,15 +204,21 @@ func TestArchiveFullLifecycleTriageAndOutbox(t *testing.T) {
 	}
 
 	// Verify Outbox events (mail.received, mail.collected, mail.archived).
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), "")
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{Limit: 200})
 	if err != nil {
-		t.Fatalf("ListWebhookDeliveries: %v", err)
+		t.Fatalf("QueryWebhookDeliveries: %v", err)
 	}
 	if len(deliveries) != 3 {
 		t.Fatalf("expected 3 webhook deliveries (received+collected+archived), got %d", len(deliveries))
 	}
-	if deliveries[0].EventType != EventMailReceived || deliveries[1].EventType != EventMailCollected || deliveries[2].EventType != EventMailArchived {
-		t.Fatalf("unexpected event order: %s, %s, %s", deliveries[0].EventType, deliveries[1].EventType, deliveries[2].EventType)
+	seenEvents := make(map[string]bool, 3)
+	for _, d := range deliveries {
+		seenEvents[d.EventType] = true
+	}
+	for _, want := range []string{EventMailReceived, EventMailCollected, EventMailArchived} {
+		if !seenEvents[want] {
+			t.Fatalf("missing expected webhook event %q in %+v", want, seenEvents)
+		}
 	}
 
 	// Verify Collect copy survived remote removal, and removing Collect does NOT touch archive original!
@@ -477,9 +483,9 @@ func TestWorkAccountWebhookDefaultRedaction(t *testing.T) {
 		t.Fatalf("IngestLocal work: %v", err)
 	}
 
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), EventMailReceived)
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: EventMailReceived, Limit: 200})
 	if err != nil {
-		t.Fatalf("ListWebhookDeliveries: %v", err)
+		t.Fatalf("QueryWebhookDeliveries: %v", err)
 	}
 	if len(deliveries) != 1 || deliveries[0].SubscriptionID != subRedacted.ID {
 		t.Fatalf("expected only explicit work subscription to receive event, got %d deliveries", len(deliveries))

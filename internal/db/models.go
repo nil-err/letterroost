@@ -211,14 +211,15 @@ type Message struct {
 
 // Attachment represents metadata of a MIME attachment (binary remains in .eml).
 type Attachment struct {
-	ID          string
-	MessageID   string
-	PartID      string
-	Filename    string
-	ContentType string
-	Size        int64
-	ContentID   string
-	IsInline    bool
+	ID            string
+	MessageID     string
+	PartID        string
+	Filename      string
+	ContentType   string
+	Size          int64
+	ContentID     string
+	IsInline      bool
+	ContentSHA256 string
 }
 
 // Folder represents a system, collection, or legacy folder in LetterRoost.
@@ -417,13 +418,6 @@ type OAuthState struct {
 	CreatedAt     time.Time
 }
 
-// AppSetting represents a key/value setting entry in app_settings.
-type AppSetting struct {
-	Key       string
-	Value     string
-	UpdatedAt time.Time
-}
-
 // UnifiedNavCounts aggregates counts for the global navigation views.
 type UnifiedNavCounts struct {
 	Inbox       int `json:"inbox"`
@@ -455,6 +449,13 @@ type AccountCounts struct {
 	SentCount   int
 	TotalCount  int
 	UnreadCount int
+}
+
+// NavMessageAggregates holds unified, per-account, and per-month counts computed in a single messages scan.
+type NavMessageAggregates struct {
+	Unified       *UnifiedNavCounts
+	AccountCounts map[string]*AccountCounts
+	MonthCounts   []AccountMonthCount
 }
 
 // SearchFilter controls message queries across FTS5 trigram / LIKE fallback and metadata filters.

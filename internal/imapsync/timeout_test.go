@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/crypto"
 	"github.com/nil-err/letterroost/internal/db"
@@ -747,11 +748,28 @@ func TestGoIMAPBestEffortRFC2971ID(t *testing.T) {
 			t.Fatalf("expected 1 RFC 2971 ID command, got %d (%v)", len(idLines), idLines)
 		}
 		if !strings.Contains(idLines[0], `"name" "MailHub"`) ||
-			!strings.Contains(idLines[0], `"version" "1.0"`) ||
+			!strings.Contains(idLines[0], `"version" "dev"`) ||
 			!strings.Contains(idLines[0], `"vendor" "LetterRoost"`) ||
 			!strings.Contains(idLines[0], `"support-url" "https://github.com/nil-err/letterroost"`) ||
 			!strings.Contains(idLines[0], `"address" "support@example.org"`) {
 			t.Fatalf("unexpected RFC 2971 ID payload: %q", idLines[0])
+		}
+	})
+
+	t.Run("uses_injected_version_in_id", func(t *testing.T) {
+		srv := newMockTLSIMAPServer(t, mockTLSIMAPConfig{
+			capabilities: "IMAP4rev1 UIDPLUS IDLE ID",
+		})
+		d := srv.dialer(500*time.Millisecond, time.Second, 200*time.Millisecond)
+		d.ClientID = &imap.IDData{Version: "v0.3.0-test"}
+		sess, err := d.Dial(context.Background(), srv.testAccount("QQMail"), creds)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer sess.Close()
+		idLines := srv.getIDLines()
+		if len(idLines) != 1 || !strings.Contains(idLines[0], `"version" "v0.3.0-test"`) {
+			t.Fatalf("expected injected version in ID payload, got %v", idLines)
 		}
 	})
 
@@ -897,7 +915,7 @@ func TestManagerHungServerMarksErrorWithStageAndReconnects(t *testing.T) {
 	}
 
 	// Verify timeout did NOT falsely raise an account.auth_error webhook event.
-	authDeliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	authDeliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200})
 	if err != nil || len(authDeliveries) != 0 {
 		t.Fatalf("timeout must not trigger account.auth_error alerts: len=%d err=%v", len(authDeliveries), err)
 	}

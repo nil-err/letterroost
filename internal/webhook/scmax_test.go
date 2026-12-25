@@ -211,7 +211,7 @@ func TestSCMaxOutboxRetryAndPolicyReplay(t *testing.T) {
 	ingest("Unrelated", "excluded by keyword")
 	const privateMarker = "synthetic confidential invoice body"
 	ingest("Invoice", privateMarker)
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventMailReceived)
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventMailReceived, Limit: 200})
 	if err != nil || len(deliveries) != 1 {
 		t.Fatalf("expected one matching Outbox delivery, got %d, err=%v", len(deliveries), err)
 	}

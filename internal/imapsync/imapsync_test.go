@@ -839,7 +839,7 @@ func TestSyncOAuthRefreshFailureTriggersAuthErrorAlert(t *testing.T) {
 	if reloaded.SyncStatus != "auth_error" {
 		t.Fatalf("expected sync_status=auth_error, got %q", reloaded.SyncStatus)
 	}
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200})
 	if err != nil || len(deliveries) != 1 || deliveries[0].AccountID != acc.ID {
 		t.Fatalf("expected 1 account.auth_error delivery for %s, got %+v err=%v", acc.ID, deliveries, err)
 	}
@@ -1254,7 +1254,7 @@ func TestRunAccountLoopPersistentUnsafeLoginEscalatesBackoffAndDedupesAuthAlerts
 		t.Fatalf("expected sync_status=auth_error for Unsafe Login, got %q", gotAcc.SyncStatus)
 	}
 
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1282,7 +1282,7 @@ func TestRunAccountLoopPersistentUnsafeLoginEscalatesBackoffAndDedupesAuthAlerts
 	if err := mgr.recordIMAPAuthError(ctx, acc.ID, "still unsafe"); err != nil {
 		t.Fatal(err)
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 1 {
 		t.Fatalf("expected alert suppressed at 23h (<24h cooldown), got %d", len(dels))
 	}
 
@@ -1292,7 +1292,7 @@ func TestRunAccountLoopPersistentUnsafeLoginEscalatesBackoffAndDedupesAuthAlerts
 	if err := mgr.recordIMAPAuthError(ctx, acc.ID, "still unsafe at 24h"); err != nil {
 		t.Fatal(err)
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 2 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 2 {
 		t.Fatalf("expected reminder alert at 24h cooldown, got %d", len(dels))
 	}
 
@@ -1306,7 +1306,7 @@ func TestRunAccountLoopPersistentUnsafeLoginEscalatesBackoffAndDedupesAuthAlerts
 	if err := mgr.recordIMAPAuthError(ctx, acc.ID, "new failure after recovery"); err != nil {
 		t.Fatal(err)
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 3 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 3 {
 		t.Fatalf("expected immediate alert on transition from ok -> auth_error, got %d", len(dels))
 	}
 }
@@ -1531,7 +1531,7 @@ func TestAuthErrorDedupPreservedAcrossInboxNewMailAndSentAuthFailure(t *testing.
 	if got1.SyncStatus != "auth_error" || got1.LastUID != 1 {
 		t.Fatalf("after pass 1: status=%q last_uid=%d, want auth_error / 1", got1.SyncStatus, got1.LastUID)
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 1 {
 		t.Fatalf("after pass 1: expected 1 auth_error alert, got %d", len(dels))
 	}
 
@@ -1547,7 +1547,7 @@ func TestAuthErrorDedupPreservedAcrossInboxNewMailAndSentAuthFailure(t *testing.
 	if got2.SyncStatus != "auth_error" || got2.LastUID != 2 {
 		t.Fatalf("after pass 2: status=%q last_uid=%d, want auth_error / 2", got2.SyncStatus, got2.LastUID)
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 1 {
 		t.Fatalf("after pass 2 with new INBOX mail: duplicate auth_error alert bypassed 24h dedup (got %d)", len(dels))
 	}
 
@@ -1621,7 +1621,7 @@ func TestSafeIMAPErrorNeverLeaksCredentialsToLastErrorOrOutbox(t *testing.T) {
 	if !strings.Contains(gotAcc.LastError, "dial/auth") || !strings.Contains(gotAcc.LastError, "auth_failed") {
 		t.Fatalf("expected controlled safe stage/class in last_error, got %q", gotAcc.LastError)
 	}
-	dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200})
 	if len(dels) != 1 {
 		t.Fatalf("expected 1 outbox alert, got %d", len(dels))
 	}
@@ -1734,7 +1734,7 @@ func TestOAuthAutoRefreshPreservesPersistentIMAPAuthErrorDedup(t *testing.T) {
 	if got1.SyncStatus != "auth_error" || !strings.Contains(got1.LastError, "imap_unsafe_login") {
 		t.Fatalf("after 1st IMAP failure: status=%q last_error=%q", got1.SyncStatus, got1.LastError)
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 1 {
 		t.Fatalf("expected 1 alert after 1st IMAP failure, got %d", len(dels))
 	}
 
@@ -1755,7 +1755,7 @@ func TestOAuthAutoRefreshPreservesPersistentIMAPAuthErrorDedup(t *testing.T) {
 	if err := mgr.SyncAccountOnce(ctx, acc.ID); err == nil {
 		t.Fatal("expected 2nd IMAP sync to fail with Unsafe Login")
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 1 {
 		t.Fatalf("OAuth auto-refresh bypassed 24h auth_error dedup: expected 1 alert, got %d", len(dels))
 	}
 

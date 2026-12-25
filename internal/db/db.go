@@ -130,13 +130,8 @@ func Open(ctx context.Context, path string) (*Store, error) {
 // It validates schema compatibility and returns ErrIncompatibleSchema if the existing database
 // does not contain the expected LetterRoost tables and migration level.
 func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
-	// Migration 8 adds an index only. Existing v7 snapshots remain readable.
+	// Migration 8+ adds indexes/columns or cleans up legacy tables. Existing v7+ snapshots remain readable.
 	return openReadOnly(ctx, path, 7)
-}
-
-// OpenClientSource reads v5 mail without installing the v6 grant tables.
-func OpenClientSource(ctx context.Context, path string) (*Store, error) {
-	return openReadOnly(ctx, path, 5)
 }
 
 func openReadOnly(ctx context.Context, path string, minVersion int) (*Store, error) {
@@ -329,6 +324,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	}
 	_ = rows.Close()
 
+	appliedV11 := false
 	for _, m := range migrations {
 		if applied[m.Version] {
 			continue
@@ -349,6 +345,14 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		if err != nil {
 			return err
 		}
+		if m.Version == 11 {
+			appliedV11 = true
+		}
+	}
+	if appliedV11 && !s.memory {
+		// Best-effort bounded incremental vacuum + WAL truncate after v11 slimming so startup stays fast and safe.
+		_, _ = s.db.ExecContext(ctx, `PRAGMA incremental_vacuum(2048)`)
+		_, _ = s.CheckpointTruncate(ctx)
 	}
 	return nil
 }

@@ -993,9 +993,6 @@ export default function App() {
                     <FileEdit className="w-6 h-6" />
                   </div>
                   <p className="text-sm font-medium text-[#101828]">点击左侧草稿继续编辑或发送</p>
-                  <p className="text-xs text-[#667085] mt-1.5 max-w-xs leading-relaxed">
-                    支持 Purelymail 动态自定义发信别名、多附件上传与发送幂等保护。
-                  </p>
                   <button
                     type="button"
                     onClick={handleOpenComposeNew}

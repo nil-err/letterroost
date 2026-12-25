@@ -16,8 +16,9 @@ import (
 	"time"
 
 	"github.com/nil-err/letterroost/internal/auth"
-	"github.com/nil-err/letterroost/internal/clientapi"
 )
+
+const iosMobileCallback = "letterroost-ios://oauth/callback"
 
 // Only the ordinary Web server issues these transient grants. A restart
 // invalidates outstanding codes. Never store browser cookies or verifiers.
@@ -128,7 +129,7 @@ func (s *Server) mobileAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "too many pending authorizations")
 		return
 	}
-	w.Header().Set("Location", clientapi.IOSCallback+"?"+url.Values{"code": {code}, "state": {q.Get("state")}}.Encode())
+	w.Header().Set("Location", iosMobileCallback+"?"+url.Values{"code": {code}, "state": {q.Get("state")}}.Encode())
 	w.WriteHeader(http.StatusFound)
 }
 

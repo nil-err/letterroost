@@ -1,0 +1,33 @@
+# LetterRoost（信巢）Docker Compose 示例配置
+# 使用前请复制 .env.example 为 .env 并填入你自己的主密钥与管理员密码哈希。
+
+services:
+  letterroost:
+    image: ghcr.io/nil-err/letterroost:latest
+    container_name: letterroost
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      # 建议仅监听本机回环地址，由 Caddy / Nginx 等反向代理提供 HTTPS
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - .env
+    environment:
+      LETTERROOST_DATA_DIR: /data
+      LETTERROOST_LISTEN: 0.0.0.0:8080
+    volumes:
+      - ./data:/data
+      # 可选：将 SQLite 轮转快照存放在独立备份卷（避免与热库争抢磁盘空间）
+      # - ./backups:/backups
+    command:
+      - serve
+      - --listen
+      - 0.0.0.0:8080
+      - --data-dir
+      - /data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/mailhub", "healthcheck", "--url", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

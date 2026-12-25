@@ -463,4 +463,55 @@ CREATE INDEX web_session_revoked_expiry ON web_session_revoked(expires_at);
 ALTER TABLE messages ADD COLUMN text_body_derived INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		Version: 11,
+		Name:    "slim_external_fts_drop_legacy_clear_html_and_att_sha256",
+		SQL: `
+DROP INDEX IF EXISTS client_cursor_expiry;
+DROP INDEX IF EXISTS client_cursor_device;
+DROP TABLE IF EXISTS client_cursors;
+DROP INDEX IF EXISTS client_used_device;
+DROP TABLE IF EXISTS client_used_refresh;
+DROP TABLE IF EXISTS client_grants;
+DROP TABLE IF EXISTS app_settings;
+
+ALTER TABLE attachments ADD COLUMN content_sha256 TEXT NOT NULL DEFAULT '';
+
+UPDATE messages SET html_body = '' WHERE html_body != '';
+
+DROP TRIGGER IF EXISTS messages_ai;
+DROP TRIGGER IF EXISTS messages_ad;
+DROP TRIGGER IF EXISTS messages_au;
+DROP TABLE IF EXISTS messages_fts;
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+	subject,
+	from_text,
+	to_text,
+	text_body,
+	content='messages',
+	content_rowid='rowid',
+	tokenize='trigram'
+);
+
+CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+	INSERT INTO messages_fts(rowid, subject, from_text, to_text, text_body)
+	VALUES (new.rowid, new.subject, new.from_text, new.to_text, new.text_body);
+END;
+
+CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+	INSERT INTO messages_fts(messages_fts, rowid, subject, from_text, to_text, text_body)
+	VALUES ('delete', old.rowid, old.subject, old.from_text, old.to_text, old.text_body);
+END;
+
+CREATE TRIGGER messages_au AFTER UPDATE OF subject, from_text, to_text, text_body ON messages BEGIN
+	INSERT INTO messages_fts(messages_fts, rowid, subject, from_text, to_text, text_body)
+	VALUES ('delete', old.rowid, old.subject, old.from_text, old.to_text, old.text_body);
+	INSERT INTO messages_fts(rowid, subject, from_text, to_text, text_body)
+	VALUES (new.rowid, new.subject, new.from_text, new.to_text, new.text_body);
+END;
+
+INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+`,
+	},
 }

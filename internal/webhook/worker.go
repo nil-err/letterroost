@@ -634,11 +634,13 @@ func (w *Worker) prepareDeliveryPayload(ctx context.Context, sub *db.WebhookSubs
 	case db.WebhookBodyModeMetadataOnly:
 		delete(msgObj, "snippet")
 		delete(msgObj, "text_body")
+		delete(msgObj, "attachments")
 		msgObj["body_mode"] = db.WebhookBodyModeMetadataOnly
 	default:
 		// Fail closed to metadata_only for any unrecognized body mode.
 		delete(msgObj, "snippet")
 		delete(msgObj, "text_body")
+		delete(msgObj, "attachments")
 		msgObj["body_mode"] = db.WebhookBodyModeMetadataOnly
 	}
 

@@ -209,26 +209,6 @@ func DeleteExpiredOAuthStates(ctx context.Context, q DBTX, now time.Time) error 
 	return err
 }
 
-// ---------- App Settings (Schema v2) ----------
-
-func SetAppSetting(ctx context.Context, q DBTX, key, value string) error {
-	_, err := q.ExecContext(ctx, `
-INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-		key, value, FormatTime(time.Now()),
-	)
-	return err
-}
-
-func GetAppSetting(ctx context.Context, q DBTX, key string) (string, error) {
-	var val string
-	err := q.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, key).Scan(&val)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrNotFound
-	}
-	return val, err
-}
-
 // ---------- Message / Thread / Attachment Extensions ----------
 
 func ListMessagesByThread(ctx context.Context, q DBTX, threadID string) ([]*Message, error) {
@@ -258,12 +238,12 @@ ORDER BY m.date_utc ASC, m.id ASC`, threadID)
 
 func GetAttachmentByID(ctx context.Context, q DBTX, messageID, attID string) (*Attachment, error) {
 	row := q.QueryRowContext(ctx, `
-SELECT id, message_id, part_id, filename, content_type, size, content_id, is_inline
+SELECT id, message_id, part_id, filename, content_type, size, content_id, is_inline, content_sha256
 FROM attachments
 WHERE message_id = ? AND id = ?`, messageID, attID)
 	var a Attachment
 	var isInline int
-	if err := row.Scan(&a.ID, &a.MessageID, &a.PartID, &a.Filename, &a.ContentType, &a.Size, &a.ContentID, &isInline); err != nil {
+	if err := row.Scan(&a.ID, &a.MessageID, &a.PartID, &a.Filename, &a.ContentType, &a.Size, &a.ContentID, &isInline, &a.ContentSHA256); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -271,6 +251,15 @@ WHERE message_id = ? AND id = ?`, messageID, attID)
 	}
 	a.IsInline = isInline != 0
 	return &a, nil
+}
+
+// UpdateAttachmentSHA256 caches a lazily computed attachment SHA-256 digest for legacy pre-v11 rows.
+func UpdateAttachmentSHA256(ctx context.Context, q DBTX, attID, sha256Hex string) error {
+	if strings.TrimSpace(attID) == "" || strings.TrimSpace(sha256Hex) == "" {
+		return nil
+	}
+	_, err := q.ExecContext(ctx, `UPDATE attachments SET content_sha256 = ? WHERE id = ? AND content_sha256 = ''`, sha256Hex, attID)
+	return err
 }
 
 // CountAttachmentsByMessageIDs returns attachment counts keyed by message_id for batch list rendering.
@@ -596,6 +585,85 @@ func DeleteTriageRule(ctx context.Context, q DBTX, id string) error {
 }
 
 // ---------- Navigation Tree Aggregations ----------
+
+// GetNavMessageAggregates computes unified nav counts, per-account counts, and monthly archive
+// counts in a single scan over the messages table (+ drafts count).
+func GetNavMessageAggregates(ctx context.Context, q DBTX) (*NavMessageAggregates, error) {
+	rows, err := q.QueryContext(ctx, `
+SELECT
+	account_id,
+	substr(date_utc, 1, 7) AS ym,
+	CASE WHEN archive_rel_path LIKE 'archive/_legacy_temp/%' THEN 1 ELSE 0 END AS is_legacy,
+	COUNT(*) AS total_cnt,
+	COALESCE(SUM(CASE WHEN inbox_active = 1 THEN 1 ELSE 0 END), 0) AS inbox_cnt,
+	COALESCE(SUM(CASE WHEN inbox_active = 1 AND is_read = 0 THEN 1 ELSE 0 END), 0) AS inbox_unread_cnt,
+	COALESCE(SUM(CASE WHEN is_starred = 1 THEN 1 ELSE 0 END), 0) AS starred_cnt,
+	COALESCE(SUM(CASE WHEN is_sent = 1 THEN 1 ELSE 0 END), 0) AS sent_cnt
+FROM messages
+GROUP BY account_id, ym, is_legacy
+ORDER BY account_id ASC, ym DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("query nav message aggregates: %w", err)
+	}
+	defer rows.Close()
+
+	unified := &UnifiedNavCounts{}
+	acctCounts := make(map[string]*AccountCounts)
+	var monthCounts []AccountMonthCount
+
+	for rows.Next() {
+		var (
+			accountID      string
+			ym             string
+			isLegacy       int
+			totalCnt       int
+			inboxCnt       int
+			inboxUnreadCnt int
+			starredCnt     int
+			sentCnt        int
+		)
+		if err := rows.Scan(&accountID, &ym, &isLegacy, &totalCnt, &inboxCnt, &inboxUnreadCnt, &starredCnt, &sentCnt); err != nil {
+			return nil, err
+		}
+		unified.All += totalCnt
+		unified.Inbox += inboxCnt
+		unified.InboxUnread += inboxUnreadCnt
+		unified.Starred += starredCnt
+		unified.Sent += sentCnt
+		if isLegacy != 0 {
+			unified.LegacyTemp += totalCnt
+		} else {
+			monthCounts = append(monthCounts, AccountMonthCount{
+				AccountID: accountID,
+				YearMonth: ym,
+				Count:     totalCnt,
+			})
+		}
+
+		ac, ok := acctCounts[accountID]
+		if !ok {
+			ac = &AccountCounts{AccountID: accountID}
+			acctCounts[accountID] = ac
+		}
+		ac.TotalCount += totalCnt
+		ac.InboxCount += inboxCnt
+		ac.UnreadCount += inboxUnreadCnt
+		ac.SentCount += sentCnt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM drafts`).Scan(&unified.Drafts); err != nil {
+		return nil, fmt.Errorf("query drafts count: %w", err)
+	}
+
+	return &NavMessageAggregates{
+		Unified:       unified,
+		AccountCounts: acctCounts,
+		MonthCounts:   monthCounts,
+	}, nil
+}
 
 func GetUnifiedNavCounts(ctx context.Context, q DBTX) (*UnifiedNavCounts, error) {
 	var c UnifiedNavCounts

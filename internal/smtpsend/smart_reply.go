@@ -460,7 +460,16 @@ func BuildComposeContext(
 		references = []string{}
 	}
 
-	textBody := buildQuotedComposeBody(mode, msg, suggested.Signature)
+	resolvedHTML := msg.HTMLBody
+	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(resolvedHTML) == "" &&
+		storageMgr != nil && strings.TrimSpace(msg.ArchiveRelPath) != "" {
+		if hf, herr := storageMgr.OpenArchive(msg.ArchiveRelPath); herr == nil {
+			resolvedHTML = mimeparse.ParseHTMLBody(hf)
+			_ = hf.Close()
+		}
+	}
+
+	textBody := buildQuotedComposeBody(mode, msg, resolvedHTML, suggested.Signature)
 	allowedDomains := ParseAllowedDomainsJSON(account.AllowedFromDomainsJSON)
 	if allowedDomains == nil {
 		allowedDomains = []string{}
@@ -621,7 +630,7 @@ func dedupAddresses(addrs []mimeparse.Address, exclude map[string]struct{}) []mi
 	return out
 }
 
-func buildQuotedComposeBody(mode string, msg *db.Message, signature string) string {
+func buildQuotedComposeBody(mode string, msg *db.Message, htmlBody string, signature string) string {
 	var b strings.Builder
 	if sig := strings.TrimSpace(signature); sig != "" {
 		b.WriteString("\n\n-- \n")
@@ -629,9 +638,10 @@ func buildQuotedComposeBody(mode string, msg *db.Message, signature string) stri
 	}
 
 	var origBody string
-	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(msg.HTMLBody) != "" {
-		origBody = mimeparse.HTMLToPlainText(msg.HTMLBody)
-	} else {
+	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(htmlBody) != "" {
+		origBody = mimeparse.HTMLToPlainText(htmlBody)
+	}
+	if origBody == "" {
 		origBody = strings.TrimSpace(msg.TextBody)
 	}
 	if origBody == "" && strings.TrimSpace(msg.Snippet) != "" {

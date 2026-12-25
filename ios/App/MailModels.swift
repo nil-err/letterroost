@@ -64,6 +64,9 @@ struct MailItem: Decodable, Identifiable {
     struct Attachment: Decodable, Identifiable {
         let id, filename: String
         let size: Int64
+        let contentType: String?
+        let contentId: String?
+        let isInline: Bool?
     }
     struct Reference: Decodable, Identifiable {
         let id, path: String
@@ -128,9 +131,38 @@ struct MailReply: Decodable {
     let forwardSourceMessageId: String?
 }
 
+struct MailDraftSummary: Decodable, Identifiable {
+    struct Attachment: Decodable, Identifiable {
+        let id, filename: String
+        let size: Int64
+    }
+    let id, accountId, accountName, accountEmail: String
+    let accountSensitivity: String?
+    let subject, textBody, htmlBody, updatedAt: String
+    let createdBy: String?
+    let to: [MailAddress]?
+    let attachments: [Attachment]?
+
+    var title: String { subject.isEmpty ? "（无主题草稿）" : subject }
+    var isWork: Bool { accountSensitivity == "work" }
+    var isAICreated: Bool {
+        guard let actor = createdBy?.trimmingCharacters(in: .whitespacesAndNewlines), !actor.isEmpty else { return false }
+        return actor != "web"
+    }
+    var recipientSummary: String {
+        let list = (to ?? []).map { $0.name?.isEmpty == false ? ($0.name ?? $0.address) : $0.address }
+        return list.isEmpty ? "（未填收件人）" : list.joined(separator: ", ")
+    }
+}
+
+struct MailDraftListResponse: Decodable {
+    let drafts: [MailDraftSummary]
+}
+
 struct MailDraftSeed: Identifiable {
     let id = UUID()
     let account: String
+    var initialDraftId = ""
     var mode = "compose"
     var from = ""
     var fromName = ""
@@ -146,13 +178,14 @@ struct MailDraftSeed: Identifiable {
 }
 
 enum MailBox: Hashable {
-    case inbox, starred, sent, all, legacy
+    case inbox, starred, drafts, sent, all, legacy
     case folder(String)
 
     var attributes: (title: String, icon: String, key: String) {
         switch self {
         case .inbox: return ("收件箱", "tray", "inbox")
-        case .starred: return ("星标邮件", "star", "starred")
+        case .starred: return ("星标", "star", "starred")
+        case .drafts: return ("草稿箱", "doc.text", "drafts")
         case .sent: return ("已发送", "paperplane", "sent")
         case .all: return ("全部邮件", "tray.full", "all")
         case .legacy: return ("历史归档", "archivebox", "legacy_temp")

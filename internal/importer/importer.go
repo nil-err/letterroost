@@ -757,7 +757,7 @@ func persistHistoricalMessage(
 		Snippet:         parsed.Snippet,
 		TextBody:        parsed.TextBody,
 		TextBodyDerived: parsed.TextBodyDerivedFromHTML,
-		HTMLBody:        parsed.HTMLBody,
+		HTMLBody:        "", // Migration v11: HTML is rendered on demand from immutable .eml.
 		DateUTC:         dateUTC,
 		ReceivedAt:      dateUTC,
 		IsSent:          isSent,
@@ -776,12 +776,13 @@ func persistHistoricalMessage(
 	atts := make([]*db.Attachment, 0, len(parsed.Attachments))
 	for _, a := range parsed.Attachments {
 		atts = append(atts, &db.Attachment{
-			PartID:      a.PartID,
-			Filename:    a.Filename,
-			ContentType: a.ContentType,
-			Size:        a.Size,
-			ContentID:   a.ContentID,
-			IsInline:    a.IsInline,
+			PartID:        a.PartID,
+			Filename:      a.Filename,
+			ContentType:   a.ContentType,
+			Size:          a.Size,
+			ContentID:     a.ContentID,
+			IsInline:      a.IsInline,
+			ContentSHA256: a.SHA256,
 		})
 	}
 

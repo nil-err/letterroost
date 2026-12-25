@@ -718,7 +718,7 @@ func TestFakeSMTPEndToEndImplicitTLSStartTLSLoginAndXOAUTH2(t *testing.T) {
 		if !strings.Contains(res.Message.BCCJSON, "hidden-bcc@example.net") {
 			t.Fatalf("expected local DB BCC metadata preserved, got %q", res.Message.BCCJSON)
 		}
-		deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventMailSent)
+		deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventMailSent, Limit: 200})
 		if err != nil || len(deliveries) != 1 || deliveries[0].MessageID != res.Message.ID {
 			t.Fatalf("expected 1 mail.sent Outbox event, got %+v err=%v", deliveries, err)
 		}

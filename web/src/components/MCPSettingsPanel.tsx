@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Ban,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   KeyRound,
   Lock,
@@ -22,13 +24,13 @@ interface MCPSettingsPanelProps {
 }
 
 const SCOPE_OPTIONS: { value: string; label: string; desc: string; danger?: boolean }[] = [
-  { value: 'read', label: 'read', desc: '列出账号/文件夹、检索与阅读邮件/文本附件' },
-  { value: 'organize', label: 'organize', desc: '加入/移除处理夹、移出线上入队、已读/星标' },
-  { value: 'draft', label: 'draft', desc: '创建/更新草稿（默认 Draft-First，不直接外发）' },
+  { value: 'read', label: '只读查询 (read)', desc: '列出邮箱与文件夹、检索和阅读邮件及附件' },
+  { value: 'organize', label: '整理归档 (organize)', desc: '复制到文件夹、标记已读/星标、移出线上收件箱' },
+  { value: 'draft', label: '创建草稿 (draft)', desc: 'AI 仅建草稿，需人工确认后发出' },
   {
     value: 'send',
-    label: 'send',
-    desc: '受控外发（仅限个人邮箱，仍须 Web UI 人工审批令牌 + 频控，工作邮箱永久硬锁）',
+    label: '受控发信 (send)',
+    desc: '仅限个人邮箱，且必须经人工在草稿箱逐封批准；工作邮箱永久锁定不可直发',
     danger: true,
   },
 ]
@@ -36,9 +38,10 @@ const SCOPE_OPTIONS: { value: string; label: string; desc: string; danger?: bool
 function outcomeBadge(outcome: string): { label: string; cls: string } {
   switch (outcome) {
     case 'succeeded':
+    case 'allowed':
       return { label: '成功', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
     case 'deduplicated':
-      return { label: '幂等复用', cls: 'bg-blue-50 text-[#1D4ED8] border-blue-200' }
+      return { label: '已去重', cls: 'bg-blue-50 text-[#1D4ED8] border-blue-200' }
     case 'denied':
       return { label: '已拦截', cls: 'bg-red-50 text-[#B91C1C] border-red-200' }
     default:
@@ -68,18 +71,20 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
   const [logsTotal, setLogsTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [loadingLogs, setLoadingLogs] = useState(false)
+  const [showClientJson, setShowClientJson] = useState(false)
 
   // Audit log filters
   const [filterTokenId, setFilterTokenId] = useState('')
   const [filterOutcome, setFilterOutcome] = useState('')
   const [filterTool, setFilterTool] = useState('')
 
-  // One-time revealed PAT modal/banner
+  // One-time revealed PAT banner
   const [createdPAT, setCreatedPAT] = useState<{ name: string; token: string } | null>(null)
   const [copiedKey, setCopiedKey] = useState<string>('')
 
   // New PAT form
   const [formOpen, setFormOpen] = useState(false)
+  const [limitsOpen, setLimitsOpen] = useState(false)
   const [patName, setPatName] = useState('')
   const [scopes, setScopes] = useState<string[]>(['read', 'organize', 'draft'])
   const [accountScopes, setAccountScopes] = useState<string[]>([])
@@ -101,7 +106,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
       JSON.stringify(
         {
           mcpServers: {
-            mailhub: {
+            letterroost: {
               type: 'streamable-http',
               url: mcpEndpointUrl,
               headers: {
@@ -138,7 +143,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
         setLogs(res.logs)
         setLogsTotal(res.total)
       } catch (err) {
-        onNotify(err instanceof ApiError ? err.message : '加载 MCP 审计日志失败', true)
+        onNotify(err instanceof ApiError ? err.message : '加载审计日志失败', true)
       } finally {
         setLoadingLogs(false)
       }
@@ -166,7 +171,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
       setLogs(logRes.logs)
       setLogsTotal(logRes.total)
     } catch (err) {
-      onNotify(err instanceof ApiError ? err.message : '加载 MCP 配置失败', true)
+      onNotify(err instanceof ApiError ? err.message : '加载 AI 接入配置失败', true)
     } finally {
       setLoading(false)
     }
@@ -183,7 +188,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
       onNotify(`已复制${label}`)
       setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 2000)
     } catch {
-      onNotify('复制失败，请手动选中复制', true)
+      onNotify('复制失败，请手动复制', true)
     }
   }
 
@@ -198,13 +203,14 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
     setRateHour(20)
     setRateDay(50)
     setMaxRcpt(20)
+    setLimitsOpen(false)
     setFormOpen(true)
   }
 
   const submitCreatePAT = async (e: FormEvent) => {
     e.preventDefault()
     if (scopes.length === 0) {
-      onNotify('请至少勾选一个能力 Scope', true)
+      onNotify('请至少勾选一项权限', true)
       return
     }
     const payload: Record<string, unknown> = {
@@ -224,98 +230,88 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
       const res = await api.createMCPToken(payload)
       setCreatedPAT({ name: res.token.name, token: res.plaintext_token })
       setFormOpen(false)
-      onNotify(`已签发 Scoped PAT「${res.token.name}」（明文仅展示一次）`)
+      onNotify(`已创建令牌「${res.token.name}」（明文仅展示一次）`)
       await refreshAll()
     } catch (err) {
-      onNotify(err instanceof ApiError ? err.message : '签发 PAT 失败', true)
+      onNotify(err instanceof ApiError ? err.message : '创建令牌失败', true)
     }
   }
 
   const handleRevoke = async (tok: MCPTokenDTO) => {
-    if (!window.confirm(`确认撤销 PAT「${tok.name}」？撤销后所有使用该令牌的 Agent 将立即收到 401 拒绝。`)) {
+    if (!window.confirm(`确认撤销令牌「${tok.name}」？撤销后相关 AI 客户端将立即失效。`)) {
       return
     }
     try {
       await api.revokeMCPToken(tok.id)
-      onNotify(`已撤销 PAT「${tok.name}」`)
+      onNotify(`已撤销令牌「${tok.name}」`)
       await refreshAll()
     } catch (err) {
-      onNotify(err instanceof ApiError ? err.message : '撤销 PAT 失败', true)
+      onNotify(err instanceof ApiError ? err.message : '撤销令牌失败', true)
     }
   }
 
   if (loading && tokens.length === 0) {
-    return <div className="text-sm text-[#667085] py-12 text-center">加载 MCP 门禁配置中...</div>
+    return <div className="text-sm text-[#667085] py-12 text-center">加载 AI 接入配置中...</div>
   }
 
   return (
     <div className="space-y-6">
-      {/* Hard-Lock Security Guardrails + Plug-and-Play Endpoint Config */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="bg-white border border-[#E4E7EC] rounded-xl p-4 space-y-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-[#101828]">
-            <ShieldCheck className="w-4 h-4 text-emerald-600" />
-            安全门禁状态（系统硬锁）
+      {/* Compact Security Guardrails + MCP Endpoint Surface */}
+      <div className="bg-white border border-[#E4E7EC] rounded-xl divide-y divide-[#F2F4F7]">
+        <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#991B1B]">
+              <Lock className="w-3.5 h-3.5 text-[#B91C1C] shrink-0" />
+              <span>
+                {policy.work_accounts_block_mcp_send
+                  ? '已锁定：禁止 AI 直接发送工作邮箱'
+                  : '工作邮箱直发保护未开启'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-xs text-[#475467]">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />
+              <span>AI 仅建草稿，需人工确认后发出；外部脚本也可复用同一只读令牌安全取证。</span>
+            </div>
           </div>
-          <div className="space-y-2 text-xs">
-            <div className="flex items-start gap-2 p-2.5 bg-red-50/70 border border-red-200 rounded-lg">
-              <Lock className="w-3.5 h-3.5 text-[#B91C1C] shrink-0 mt-0.5" />
-              <div>
-                <div className="font-semibold text-[#991B1B]">
-                  工作邮箱硬锁禁直发：
-                  {policy.work_accounts_block_mcp_send ? '已强制锁定 (true)' : '关闭'}
-                </div>
-                <p className="text-[11px] text-[#7F1D1D] mt-0.5">
-                  任何 MCP Token 均无法通过 <code className="font-mono">send_draft</code> 发送{' '}
-                  <code className="font-mono">sensitivity=work</code> 账号邮件，仅允许创建草稿供人工在 Web UI 发送。
-                </p>
-              </div>
-            </div>
-            <div className="flex items-start gap-2 p-2.5 bg-blue-50/60 border border-blue-200 rounded-lg">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0 mt-0.5" />
-              <div>
-                <div className="font-semibold text-[#1E3A8A]">Draft-First + 人工一次性审批令牌</div>
-                <p className="text-[11px] text-[#1E40AF] mt-0.5">
-                  新建 PAT 默认不含 <code className="font-mono">send</code>；即使授予{' '}
-                  <code className="font-mono">send</code>，外发个人邮件也必须先在草稿箱审阅并签发与内容摘要绑定的一次性{' '}
-                  <code className="font-mono">approval_token</code>，修改草稿即自动作废。
-                </p>
-              </div>
-            </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={() => void copyText('url', mcpEndpointUrl, 'MCP 接入地址')}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer"
+            >
+              {copiedKey === 'url' ? <Check className="w-3.5 h-3.5" /> : <Terminal className="w-3.5 h-3.5 text-[#1D4ED8]" />}
+              {copiedKey === 'url' ? '已复制地址' : '复制 MCP 地址'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowClientJson((v) => !v)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+            >
+              {showClientJson ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+              客户端配置示例
+            </button>
           </div>
         </div>
 
-        <div className="bg-white border border-[#E4E7EC] rounded-xl p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#101828]">
-              <Terminal className="w-4 h-4 text-[#1D4ED8]" />
-              Streamable HTTP MCP 接入配置
+        {showClientJson && (
+          <div className="p-4 space-y-2 bg-[#F7F8FA]/50">
+            <div className="flex items-center justify-between gap-2 text-xs text-[#475467]">
+              <code className="font-mono truncate">{mcpEndpointUrl}</code>
+              <button
+                type="button"
+                onClick={() => void copyText('cfg', clientConfigSnippet, '客户端配置 JSON')}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#1D4ED8] hover:bg-blue-50 rounded cursor-pointer shrink-0"
+              >
+                {copiedKey === 'cfg' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedKey === 'cfg' ? '已复制' : '复制 JSON'}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => void copyText('cfg', clientConfigSnippet, 'MCP 客户端配置 JSON')}
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded cursor-pointer"
-            >
-              {copiedKey === 'cfg' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-              {copiedKey === 'cfg' ? '已复制' : '复制配置'}
-            </button>
+            <pre className="p-3 bg-slate-900 text-slate-100 text-[11px] font-mono rounded-lg overflow-x-auto leading-relaxed">
+              {clientConfigSnippet}
+            </pre>
           </div>
-          <div className="flex items-center gap-2">
-            <code className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-[#F7F8FA] border border-[#E4E7EC] rounded-lg truncate">
-              {mcpEndpointUrl}
-            </code>
-            <button
-              type="button"
-              onClick={() => void copyText('url', mcpEndpointUrl, 'MCP Endpoint URL')}
-              className="px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer shrink-0"
-            >
-              {copiedKey === 'url' ? '已复制' : '复制 URL'}
-            </button>
-          </div>
-          <pre className="p-2.5 bg-slate-900 text-slate-100 text-[11px] font-mono rounded-lg overflow-x-auto leading-relaxed">
-            {clientConfigSnippet}
-          </pre>
-        </div>
+        )}
       </div>
 
       {/* One-time PAT Plaintext Display */}
@@ -324,9 +320,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>
-                Scoped PAT「{createdPAT.name}」已签发 — 明文令牌仅展示这一次，数据库仅存 SHA-256 哈希
-              </span>
+              <span>令牌「{createdPAT.name}」已生成 — 明文仅显示这一次，请立即复制保存</span>
             </div>
             <button
               type="button"
@@ -342,23 +336,23 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
             </code>
             <button
               type="button"
-              onClick={() => void copyText('pat', createdPAT.token, '明文 PAT')}
+              onClick={() => void copyText('pat', createdPAT.token, '接入令牌')}
               className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer shrink-0"
             >
               {copiedKey === 'pat' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedKey === 'pat' ? '已复制' : '复制 PAT'}
+              {copiedKey === 'pat' ? '已复制' : '复制令牌'}
             </button>
           </div>
         </div>
       )}
 
-      {/* PAT Management */}
+      {/* Token Management */}
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div>
-            <h2 className="text-sm font-semibold text-[#101828]">Scoped PAT 令牌管理 ({tokens.length})</h2>
+            <h2 className="text-sm font-semibold text-[#101828]">AI 接入令牌 ({tokens.length})</h2>
             <p className="text-xs text-[#667085] mt-0.5">
-              按「能力 Scope × 授权账号范围」二维隔离，所有调用记录均写入全量审计日志。
+              按权限与邮箱范围独立隔离，所有调用都会记录到下方审计日志。
             </p>
           </div>
           <button
@@ -367,16 +361,16 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            签发 Scoped PAT
+            新建令牌
           </button>
         </div>
 
         {formOpen && (
           <form
             onSubmit={submitCreatePAT}
-            className="bg-white border border-[#D0D5DD] rounded-xl p-5 space-y-4"
+            className="bg-white border border-[#E4E7EC] rounded-xl p-5 space-y-4"
           >
-            <h3 className="text-sm font-semibold text-[#101828]">签发新的 MCP Scoped PAT</h3>
+            <h3 className="text-sm font-semibold text-[#101828]">新建 AI 接入令牌</h3>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -385,7 +379,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
                   required
                   value={patName}
                   onChange={(e) => setPatName(e.target.value)}
-                  placeholder="如：OpenClaw 每日整理 / Orca 助理"
+                  placeholder="如：日常整理助理 / 账单同步脚本"
                   className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
                 />
               </div>
@@ -405,9 +399,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-[#344054] mb-1.5">
-                能力 Scope（默认不含 send）
-              </label>
+              <label className="block text-xs font-medium text-[#344054] mb-1.5">允许权限（默认不含发信）</label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {SCOPE_OPTIONS.map((opt) => (
                   <label
@@ -417,7 +409,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
                         ? opt.danger
                           ? 'bg-red-50/70 border-red-300 text-[#991B1B]'
                           : 'bg-blue-50/70 border-blue-300 text-[#101828]'
-                        : 'bg-[#F7F8FA] border-[#E4E7EC] text-[#475467]'
+                        : 'bg-white border-[#E4E7EC] text-[#475467]'
                     }`}
                   >
                     <input
@@ -427,7 +419,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
                       className="mt-0.5 rounded border-[#D0D5DD]"
                     />
                     <span>
-                      <span className="font-mono font-semibold block">{opt.label}</span>
+                      <span className="font-medium block">{opt.label}</span>
                       <span className="text-[11px] opacity-85">{opt.desc}</span>
                     </span>
                   </label>
@@ -437,16 +429,16 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
 
             <div>
               <label className="block text-xs font-medium text-[#344054] mb-1">
-                授权账号范围（留空 = 全部账号；勾选后严格隔离，范围外账号不可见也不可操作）
+                可访问的邮箱（不选则默认全部个人邮箱）
               </label>
-              <div className="flex flex-wrap gap-1.5 p-2.5 bg-[#F7F8FA] border border-[#E4E7EC] rounded-lg">
+              <div className="flex flex-wrap gap-1.5">
                 {accounts.length === 0 ? (
-                  <span className="text-[11px] text-[#667085]">暂无已配置账号</span>
+                  <span className="text-[11px] text-[#667085]">暂无已配置邮箱</span>
                 ) : (
                   accounts.map((a) => (
                     <label
                       key={a.id}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs bg-white border border-[#D0D5DD] rounded-md cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs bg-[#F7F8FA] border border-[#E4E7EC] rounded-md cursor-pointer"
                     >
                       <input
                         type="checkbox"
@@ -455,7 +447,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
                       />
                       <span>{a.name}</span>
                       {a.sensitivity === 'work' && (
-                        <span className="px-1 py-0.5 text-[10px] bg-sky-50 text-sky-800 rounded">work</span>
+                        <span className="px-1 py-0.5 text-[10px] bg-sky-50 text-sky-800 rounded">工作</span>
                       )}
                     </label>
                   ))
@@ -463,40 +455,52 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-[#344054] mb-1">每小时发信上限</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={rateHour}
-                  onChange={(e) => setRateHour(Number(e.target.value))}
-                  className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#344054] mb-1">每日发信上限</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={rateDay}
-                  onChange={(e) => setRateDay(Number(e.target.value))}
-                  className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#344054] mb-1">单封收件人上限</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={maxRcpt}
-                  onChange={(e) => setMaxRcpt(Number(e.target.value))}
-                  className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
-                />
-              </div>
+            <div className="pt-2 border-t border-[#F2F4F7]">
+              <button
+                type="button"
+                onClick={() => setLimitsOpen((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#475467] hover:text-[#101828] cursor-pointer"
+              >
+                {limitsOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                发信频控上限（默认 20/时 · 50/日 · ≤20 人/封）
+              </button>
+              {limitsOpen && (
+                <div className="mt-3 grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[#344054] mb-1">每小时上限</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={rateHour}
+                      onChange={(e) => setRateHour(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#344054] mb-1">每日上限</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={rateDay}
+                      onChange={(e) => setRateDay(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#344054] mb-1">单封收件人上限</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={maxRcpt}
+                      onChange={(e) => setMaxRcpt(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#F2F4F7]">
               <button
                 type="button"
                 onClick={() => setFormOpen(false)}
@@ -508,19 +512,19 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
                 type="submit"
                 className="px-4 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
               >
-                确认签发 PAT
+                生成令牌
               </button>
             </div>
           </form>
         )}
 
-        <div className="space-y-2.5">
+        <div className="bg-white border border-[#E4E7EC] rounded-xl divide-y divide-[#F2F4F7]">
           {tokens.length === 0 ? (
-            <div className="bg-white border border-[#E4E7EC] rounded-xl p-8 text-center">
+            <div className="p-8 text-center">
               <KeyRound className="w-7 h-7 mx-auto mb-2 text-[#98A2B3]" />
-              <p className="text-sm font-medium text-[#344054]">尚未签发任何 MCP Scoped PAT</p>
+              <p className="text-sm font-medium text-[#344054]">尚未创建 AI 接入令牌</p>
               <p className="text-xs text-[#667085] mt-1">
-                签发独立 PAT 并按最小权限原则分配能力 Scope 与账号范围后即可接入外部 Agent。
+                按最小权限原则创建令牌后，即可安全接入 AI 客户端或自动化同步脚本。
               </p>
             </div>
           ) : (
@@ -529,7 +533,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
               return (
                 <div
                   key={tok.id}
-                  className="bg-white border border-[#E4E7EC] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 >
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -555,19 +559,16 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
                         </span>
                       ))}
                       <span className="text-[11px] text-[#667085] ml-1">
-                        账号范围：
+                        邮箱范围：
                         {tok.account_scopes.length === 0
-                          ? '全部账号'
+                          ? '全部邮箱'
                           : tok.account_scopes.map((id) => accountNameById[id] || id).join(', ')}
                       </span>
                     </div>
                     <div className="text-[11px] text-[#667085] flex items-center flex-wrap gap-x-3 gap-y-0.5">
-                      <span className="tabular-nums">
-                        频控：{tok.rate_limit_per_hour}/时 · {tok.rate_limit_per_day}/日 · ≤{tok.max_recipients_per_message}人/封
-                      </span>
                       <span>创建：{formatFullDateTime(tok.created_at)}</span>
                       {tok.last_used_at && <span>最近使用：{formatFullDateTime(tok.last_used_at)}</span>}
-                      {tok.expires_at && <span>过期：{formatFullDateTime(tok.expires_at)}</span>}
+                      {tok.expires_at && <span>到期：{formatFullDateTime(tok.expires_at)}</span>}
                     </div>
                   </div>
 
@@ -579,7 +580,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#B91C1C] bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg cursor-pointer"
                       >
                         <Ban className="w-3.5 h-3.5" />
-                        撤销令牌
+                        撤销
                       </button>
                     )}
                   </div>
@@ -594,10 +595,8 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
       <div className="space-y-3 pt-2 border-t border-[#E4E7EC]">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div>
-            <h2 className="text-sm font-semibold text-[#101828]">MCP 调用审计日志 ({logsTotal})</h2>
-            <p className="text-xs text-[#667085]">
-              记录每一次 MCP Tool 调用与安全门禁拦截（审批令牌与邮件正文已自动脱敏）。
-            </p>
+            <h2 className="text-sm font-semibold text-[#101828]">调用审计日志 ({logsTotal})</h2>
+            <p className="text-xs text-[#667085]">记录每一次 AI 工具与集成接口调用（自动隐藏敏感正文与令牌）。</p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <select
@@ -608,7 +607,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
               }}
               className="px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg bg-white"
             >
-              <option value="">全部 PAT</option>
+              <option value="">全部令牌</option>
               {tokens.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.name}
@@ -624,10 +623,10 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
               className="px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg bg-white"
             >
               <option value="">全部结果</option>
-              <option value="succeeded">成功 (succeeded)</option>
-              <option value="denied">已拦截 (denied)</option>
-              <option value="error">异常 (error)</option>
-              <option value="deduplicated">幂等复用 (deduplicated)</option>
+              <option value="succeeded">成功</option>
+              <option value="denied">已拦截</option>
+              <option value="error">异常</option>
+              <option value="deduplicated">已去重</option>
             </select>
             <input
               value={filterTool}
@@ -637,7 +636,7 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
                   void loadLogs(filterTokenId, filterOutcome, filterTool)
                 }
               }}
-              placeholder="筛选 tool 名称..."
+              placeholder="筛选工具名..."
               className="w-36 px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg bg-white"
             />
             <button
@@ -654,41 +653,38 @@ export function MCPSettingsPanel({ accounts, onNotify }: MCPSettingsPanelProps) 
 
         <div className="bg-white border border-[#E4E7EC] rounded-xl overflow-hidden">
           {logs.length === 0 ? (
-            <div className="p-8 text-center text-xs text-[#667085]">暂无 MCP 调用审计记录。</div>
+            <div className="p-8 text-center text-xs text-[#667085]">暂无审计记录。</div>
           ) : (
             <div className="divide-y divide-[#F2F4F7]">
-              {logs.map((l) => {
-                const badge = outcomeBadge(l.outcome)
+              {logs.map((log) => {
+                const badge = outcomeBadge(log.outcome)
                 return (
-                  <div key={l.id} className="px-4 py-2.5 text-xs space-y-1">
+                  <div key={log.id} className="px-4 py-3 text-xs space-y-1">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className={`px-1.5 py-0.5 text-[10px] font-medium border rounded ${badge.cls}`}>
                           {badge.label}
                         </span>
-                        <span className="font-mono font-semibold text-[#101828]">{l.tool_name}</span>
-                        <span className="text-[#475467]">{l.token_name || l.token_id}</span>
-                        {l.account_name && (
+                        <span className="font-mono font-semibold text-[#101828]">{log.tool_name}</span>
+                        <span className="text-[#475467]">{log.token_name || log.token_id}</span>
+                        {log.account_name && (
                           <span className="px-1.5 py-0.5 text-[10px] bg-slate-100 text-[#475467] rounded">
-                            {l.account_name}
+                            {log.account_name}
                           </span>
-                        )}
-                        {l.message_id && (
-                          <span className="font-mono text-[10px] text-[#667085]">{l.message_id}</span>
                         )}
                       </div>
                       <span className="text-[11px] text-[#667085] tabular-nums">
-                        {formatFullDateTime(l.created_at)}
+                        {formatFullDateTime(log.created_at)}
                       </span>
                     </div>
-                    {l.args_summary_json && l.args_summary_json !== '{}' && (
-                      <div className="font-mono text-[11px] text-[#667085] truncate" title={l.args_summary_json}>
-                        参数：{l.args_summary_json}
+                    {log.args_summary_json && log.args_summary_json !== '{}' && (
+                      <div className="text-[11px] font-mono text-[#667085] break-all">
+                        {log.args_summary_json}
                       </div>
                     )}
-                    {l.error_message && (
+                    {log.error_message && (
                       <div className="text-[11px] text-[#B91C1C] bg-red-50/60 px-2 py-1 rounded break-all">
-                        {l.error_message}
+                        {log.error_message}
                       </div>
                     )}
                   </div>
