@@ -428,8 +428,10 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 	rawHTML := s.loadMessageHTML(msg)
 	sanitizedHTML := RewriteInlineCIDImages(SanitizeEmailHTML(rawHTML), msg.ID, atts)
 	textBody := msg.TextBody
-	if strings.TrimSpace(textBody) == "" && strings.TrimSpace(rawHTML) != "" {
-		textBody = mimeparse.HTMLToPlainText(rawHTML)
+	if (msg.TextBodyDerived || strings.TrimSpace(textBody) == "") && strings.TrimSpace(rawHTML) != "" {
+		if fullText := mimeparse.HTMLToPlainText(rawHTML); strings.TrimSpace(fullText) != "" {
+			textBody = fullText
+		}
 	}
 
 	detail := messageDetailDTO{
@@ -532,7 +534,7 @@ func (s *Server) handleGetMessageRaw(w http.ResponseWriter, r *http.Request) {
 		etag = `"` + strings.TrimSpace(msg.ContentSHA256) + `"`
 		if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
 			w.Header().Set("ETag", etag)
-			w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+			w.Header().Set("Cache-Control", "private, no-cache")
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -551,8 +553,8 @@ func (s *Server) handleGetMessageRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	if etag != "" {
 		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	}
+	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("Content-Type", "message/rfc822")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": sanitizeHeaderFilename(filename)}))
 	w.Header().Set("Content-Security-Policy", "sandbox")
@@ -588,7 +590,7 @@ func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
 	etag := attachmentETag(msg.ContentSHA256, att.ID, att.PartID)
 	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
 		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		w.Header().Set("Cache-Control", "private, no-cache")
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -614,8 +616,9 @@ func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Stream on-demand directly from .eml MIME part into HTTP response.
+	// private, no-cache ensures every request revalidates auth while honoring ETag -> 304.
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": filename}))
 	w.Header().Set("Content-Security-Policy", "sandbox")

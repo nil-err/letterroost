@@ -159,6 +159,8 @@ web/src/components/WebhookSettingsPanel.tsx
 web/src/draftSaveState.ts
 web/src/icons.tsx
 web/src/index.css
+web/src/inlineImages.test.ts
+web/src/inlineImages.ts
 web/src/main.tsx
 web/src/navigation.test.ts
 web/src/navigation.ts

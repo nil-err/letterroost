@@ -3,7 +3,10 @@ package mimeparse
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -620,5 +623,114 @@ func TestAttachmentSHA256AndHTMLBodyCache(t *testing.T) {
 	}
 	if loads != 4 {
 		t.Fatalf("expected k1 evicted and reloaded (loads=4), got %d", loads)
+	}
+}
+
+func TestParseTotalBodyByteBudget(t *testing.T) {
+	// 6 x 1 MiB text/html parts + 6 x 1 MiB text/plain parts MUST be bounded by the
+	// message-wide 4 MiB total output budget per body type without exceeding memory limits.
+	oneMiBHTML := "<p>" + strings.Repeat("A", 1024*1024-7) + "</p>"
+	oneMiBText := strings.Repeat("B", 1024*1024)
+
+	var buf bytes.Buffer
+	buf.WriteString("Message-ID: <multipart-budget@example.com>\r\n")
+	buf.WriteString("From: sender@example.com\r\n")
+	buf.WriteString("To: receiver@example.com\r\n")
+	buf.WriteString("Subject: Multi-Part Body Budget\r\n")
+	buf.WriteString("MIME-Version: 1.0\r\n")
+	buf.WriteString("Content-Type: multipart/mixed; boundary=\"BUDGETB\"\r\n\r\n")
+	for i := 0; i < 6; i++ {
+		buf.WriteString("--BUDGETB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
+		buf.WriteString(oneMiBHTML)
+		buf.WriteString("\r\n")
+		buf.WriteString("--BUDGETB\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+		buf.WriteString(oneMiBText)
+		buf.WriteString("\r\n")
+	}
+	buf.WriteString("--BUDGETB--\r\n")
+
+	parsed := ParseBytes(buf.Bytes())
+	if len(parsed.HTMLBody) == 0 || len(parsed.HTMLBody) > maxTotalHTMLBodyBytes {
+		t.Fatalf("HTMLBody len=%d exceeded total budget %d", len(parsed.HTMLBody), maxTotalHTMLBodyBytes)
+	}
+	if len(parsed.TextBody) == 0 || len(parsed.TextBody) > maxTotalTextBodyBytes {
+		t.Fatalf("TextBody len=%d exceeded total budget %d", len(parsed.TextBody), maxTotalTextBodyBytes)
+	}
+	if !utf8.ValidString(parsed.HTMLBody) || !utf8.ValidString(parsed.TextBody) {
+		t.Fatal("budget-truncated bodies must remain valid UTF-8")
+	}
+	if !strings.Contains(parsed.ParseWarning, "budget") {
+		t.Fatalf("expected budget truncation warning, got %q", parsed.ParseWarning)
+	}
+}
+
+func TestHTMLBodyCacheSingleflightAndBoundedConcurrency(t *testing.T) {
+	// 1. Same-key concurrent misses coalesce via singleflight so loader runs strictly once.
+	sfCache := NewHTMLBodyCacheWithConcurrency(16, 4)
+	var sameKeyLoads atomic.Int32
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	const callers = 16
+	results := make([]string, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-gate
+			v, err := sfCache.GetOrLoad("shared-big-eml", func() (string, error) {
+				sameKeyLoads.Add(1)
+				time.Sleep(25 * time.Millisecond)
+				return "<p>parsed-once</p>", nil
+			})
+			if err != nil {
+				t.Errorf("caller %d err: %v", idx, err)
+				return
+			}
+			results[idx] = v
+		}(i)
+	}
+	close(gate)
+	wg.Wait()
+
+	if got := sameKeyLoads.Load(); got != 1 {
+		t.Fatalf("expected singleflight loader count=1 for %d concurrent callers, got %d", callers, got)
+	}
+	for i, r := range results {
+		if r != "<p>parsed-once</p>" {
+			t.Fatalf("caller %d got unexpected result %q", i, r)
+		}
+	}
+
+	// 2. Distinct-key concurrent parses are bounded by the cache concurrency semaphore (limit=2).
+	semCache := NewHTMLBodyCacheWithConcurrency(32, 2)
+	var active atomic.Int32
+	var maxObserved atomic.Int32
+	var wg2 sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg2.Add(1)
+		go func(idx int) {
+			defer wg2.Done()
+			key := fmt.Sprintf("distinct-key-%d", idx)
+			val, err := semCache.GetOrLoad(key, func() (string, error) {
+				cur := active.Add(1)
+				for {
+					prev := maxObserved.Load()
+					if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+				active.Add(-1)
+				return "<p>" + key + "</p>", nil
+			})
+			if err != nil || val != "<p>"+key+"</p>" {
+				t.Errorf("distinct key %s failed: val=%q err=%v", key, val, err)
+			}
+		}(i)
+	}
+	wg2.Wait()
+
+	if peak := maxObserved.Load(); peak > 2 {
+		t.Fatalf("concurrency limit exceeded: max concurrent parses = %d, want <= 2", peak)
 	}
 }

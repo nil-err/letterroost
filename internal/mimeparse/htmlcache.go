@@ -11,6 +11,8 @@ const (
 	DefaultHTMLCacheCapacity = 32
 	// DefaultHTMLCacheMaxEntryBytes caps any single cached HTML entry to prevent memory spikes.
 	DefaultHTMLCacheMaxEntryBytes = 4 * 1024 * 1024
+	// DefaultHTMLParseConcurrency limits concurrent on-demand .eml HTML parses across distinct keys.
+	DefaultHTMLParseConcurrency = 4
 )
 
 type htmlCacheItem struct {
@@ -18,26 +20,46 @@ type htmlCacheItem struct {
 	html string
 }
 
+type htmlInflightCall struct {
+	done chan struct{}
+	val  string
+	err  error
+}
+
 // HTMLBodyCache is a concurrency-safe bounded LRU cache for HTML email bodies parsed
-// on demand from immutable .eml archive files.
+// on demand from immutable .eml archive files. Concurrent misses for the same key are
+// coalesced via singleflight, and distinct-key parses are bounded by a concurrency semaphore.
 type HTMLBodyCache struct {
 	mu            sync.Mutex
 	capacity      int
 	maxEntryBytes int
 	order         *list.List
 	entries       map[string]*list.Element
+	inflight      map[string]*htmlInflightCall
+	parseSem      chan struct{}
 }
 
-// NewHTMLBodyCache creates a bounded LRU cache holding at most capacity parsed HTML bodies.
+// NewHTMLBodyCache creates a bounded LRU cache holding at most capacity parsed HTML bodies
+// with default parse concurrency limits.
 func NewHTMLBodyCache(capacity int) *HTMLBodyCache {
+	return NewHTMLBodyCacheWithConcurrency(capacity, DefaultHTMLParseConcurrency)
+}
+
+// NewHTMLBodyCacheWithConcurrency creates a bounded LRU cache with explicit maxConcurrent parses.
+func NewHTMLBodyCacheWithConcurrency(capacity, maxConcurrent int) *HTMLBodyCache {
 	if capacity <= 0 {
 		capacity = DefaultHTMLCacheCapacity
+	}
+	if maxConcurrent <= 0 {
+		maxConcurrent = DefaultHTMLParseConcurrency
 	}
 	return &HTMLBodyCache{
 		capacity:      capacity,
 		maxEntryBytes: DefaultHTMLCacheMaxEntryBytes,
 		order:         list.New(),
 		entries:       make(map[string]*list.Element, capacity),
+		inflight:      make(map[string]*htmlInflightCall),
+		parseSem:      make(chan struct{}, maxConcurrent),
 	}
 }
 
@@ -62,6 +84,13 @@ func (c *HTMLBodyCache) Put(key, html string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(key, html)
+}
+
+func (c *HTMLBodyCache) putLocked(key, html string) {
+	if len(html) > c.maxEntryBytes {
+		return
+	}
 	if elem, ok := c.entries[key]; ok {
 		elem.Value.(*htmlCacheItem).html = html
 		c.order.MoveToFront(elem)
@@ -79,17 +108,45 @@ func (c *HTMLBodyCache) Put(key, html string) {
 	}
 }
 
-// GetOrLoad returns the cached HTML body for key or calls loader outside the mutex and caches the result.
+// GetOrLoad returns the cached HTML body for key, coalescing concurrent misses on the same key
+// (singleflight) and bounding concurrent distinct-key parses via the cache semaphore.
 func (c *HTMLBodyCache) GetOrLoad(key string, loader func() (string, error)) (string, error) {
-	if val, ok := c.Get(key); ok {
+	if c == nil || key == "" {
+		return loader()
+	}
+
+	c.mu.Lock()
+	if elem, ok := c.entries[key]; ok {
+		c.order.MoveToFront(elem)
+		val := elem.Value.(*htmlCacheItem).html
+		c.mu.Unlock()
 		return val, nil
 	}
-	val, err := loader()
-	if err != nil {
-		return "", err
+	if call, waiting := c.inflight[key]; waiting {
+		c.mu.Unlock()
+		<-call.done
+		return call.val, call.err
 	}
-	c.Put(key, val)
-	return val, nil
+	call := &htmlInflightCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if call.err == nil {
+			c.putLocked(key, call.val)
+		}
+		c.mu.Unlock()
+		close(call.done)
+	}()
+
+	// Acquire bounded parse concurrency slot outside cache mutex.
+	c.parseSem <- struct{}{}
+	defer func() { <-c.parseSem }()
+
+	call.val, call.err = loader()
+	return call.val, call.err
 }
 
 // Len returns the current number of cached entries.
@@ -102,7 +159,8 @@ func (c *HTMLBodyCache) Len() int {
 	return c.order.Len()
 }
 
-// ParseHTMLBody extracts the HTML body parts from an RFC 5322 stream on demand.
+// ParseHTMLBody extracts the HTML body parts from an RFC 5322 stream on demand,
+// bounded by the message-wide HTML output byte budget.
 func ParseHTMLBody(r io.Reader) string {
 	if r == nil {
 		return ""

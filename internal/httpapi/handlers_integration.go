@@ -212,7 +212,7 @@ func (s *Server) handleIntegrationGetMessage(w http.ResponseWriter, r *http.Requ
 
 // handleIntegrationGetAttachment serves GET /api/integration/messages/{id}/attachments/{attId}
 // strictly over Scoped PAT (read scope), streaming raw attachment bytes with X-LetterRoost-SHA256,
-// Content-Type, Content-Disposition, and immutable caching headers.
+// Content-Type, Content-Disposition, and authenticated ETag revalidation headers.
 // Work-account attachments are strictly blocked.
 func (s *Server) handleIntegrationGetAttachment(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -302,7 +302,7 @@ func (s *Server) handleIntegrationGetAttachment(w http.ResponseWriter, r *http.R
 	etag := attachmentETag(msg.ContentSHA256, att.ID, att.PartID)
 	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
 		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		w.Header().Set("Cache-Control", "private, no-cache")
 		if shaHex != "" {
 			w.Header().Set("X-LetterRoost-SHA256", shaHex)
 		}
@@ -333,7 +333,7 @@ func (s *Server) handleIntegrationGetAttachment(w http.ResponseWriter, r *http.R
 	}
 
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", "private, no-cache")
 	if shaHex != "" {
 		w.Header().Set("X-LetterRoost-SHA256", shaHex)
 	}

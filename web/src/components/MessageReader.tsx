@@ -26,14 +26,16 @@ import {
 import { api } from '../api'
 import type { AttachmentMeta, MessageDetail, NavFolder } from '../types'
 import {
+  buildAllowedInlineImageSrcs,
   buildSandboxedEmailDoc,
-  extractInlineAttachmentSrcs,
+  extractAllowedInlineAttachmentSrcs,
   formatBytes,
   formatFullDateTime,
   formatRelativeDate,
   getAccountBadgeStyle,
   getMessageRemoteActionState,
   isPreviewableImage,
+  MAX_INLINE_IMAGE_BYTES,
   remoteRemoveModeLabel,
   stateBadgeInfo,
 } from '../utils'
@@ -82,6 +84,12 @@ export function MessageReader({
   const messageId = message?.id ?? null
   const sanitizedHtml = message?.sanitized_html ?? ''
   const hasHtml = Boolean(sanitizedHtml)
+  const messageAttachments = message?.attachments
+
+  const allowedInlineSrcs = useMemo(
+    () => buildAllowedInlineImageSrcs(messageId ?? '', messageAttachments),
+    [messageId, messageAttachments],
+  )
 
   // Reset per-message privacy & view toggles whenever switching message.
   useEffect(() => {
@@ -95,17 +103,16 @@ export function MessageReader({
     }
   }, [messageId, hasHtml])
 
-  // Load authenticated inline cid: attachment URLs as data: URIs so <iframe sandbox=""> can display them
-  // safely without ever needing allow-same-origin.
+  // Load ONLY allowlisted inline cid: attachment URLs belonging to the current message as data: URIs
+  // so <iframe sandbox=""> can display them safely without ever needing allow-same-origin.
   useEffect(() => {
-    const srcs = extractInlineAttachmentSrcs(sanitizedHtml)
+    const srcs = extractAllowedInlineAttachmentSrcs(sanitizedHtml, allowedInlineSrcs)
     if (srcs.length === 0) {
       setInlineImageMap({})
       return
     }
     let cancelled = false
     const controller = new AbortController()
-    const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
 
     void (async () => {
       const nextMap: Record<string, string> = {}
@@ -140,7 +147,7 @@ export function MessageReader({
       cancelled = true
       controller.abort()
     }
-  }, [messageId, sanitizedHtml])
+  }, [messageId, sanitizedHtml, allowedInlineSrcs])
 
   const collectRemoveFolders = useMemo(() => {
     const collectExisting = folders.find((fl) => fl.path === 'Collect')
@@ -160,8 +167,8 @@ export function MessageReader({
     if (!sanitizedHtml) {
       return { srcDoc: '', blockedRemoteImages: 0 }
     }
-    return buildSandboxedEmailDoc(sanitizedHtml, allowRemoteImages, inlineImageMap)
-  }, [sanitizedHtml, allowRemoteImages, inlineImageMap])
+    return buildSandboxedEmailDoc(sanitizedHtml, allowRemoteImages, inlineImageMap, allowedInlineSrcs)
+  }, [sanitizedHtml, allowRemoteImages, inlineImageMap, allowedInlineSrcs])
 
   const submitCustomFolder = async (e: FormEvent) => {
     e.preventDefault()

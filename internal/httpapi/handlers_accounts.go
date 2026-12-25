@@ -380,24 +380,45 @@ type accountTestSMTPResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
-func sanitizeConnTestError(err error, secrets ...string) string {
+func classifyConnTestError(stage string, err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := strings.TrimSpace(err.Error())
-	for _, sec := range secrets {
-		if sec != "" && len(sec) >= 4 {
-			msg = strings.ReplaceAll(msg, sec, "[REDACTED]")
-		}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "连接超时，请检查服务器地址、端口与网络连通性"
 	}
-	if len(msg) > 300 {
-		msg = msg[:300] + "..."
+	if errors.Is(err, context.Canceled) {
+		return "连接测试已取消"
 	}
-	return msg
+	low := strings.ToLower(err.Error())
+	switch {
+	case stage == "oauth":
+		return "OAuth 授权令牌无效或已过期，请重新授权"
+	case strings.Contains(low, "unsafe login"):
+		return "邮箱服务商拒绝登录（Unsafe Login），请确认已开启客户端 IMAP/SMTP 授权"
+	case strings.Contains(low, "auth") || strings.Contains(low, "login") || strings.Contains(low, "credential") ||
+		strings.Contains(low, "password") || strings.Contains(low, "535") || strings.Contains(low, "534"):
+		return "账号认证失败，请检查用户名、密码或应用授权码"
+	case strings.Contains(low, "tls") || strings.Contains(low, "x509") || strings.Contains(low, "certificate"):
+		return "TLS 安全握手失败，请核对服务器域名与端口"
+	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline"):
+		return "连接超时，请检查服务器地址、端口与网络连通性"
+	case strings.Contains(low, "no such host") || strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "network is unreachable") || strings.Contains(low, "dial"):
+		return "无法连接到邮件服务器，请检查主机名与端口"
+	case strings.Contains(low, "eof") || strings.Contains(low, "closed") || strings.Contains(low, "reset by peer"):
+		return "服务器主动中断了连接，请核对端口与加密方式"
+	case stage == "select_inbox":
+		return "登录成功，但打开 INBOX 失败，请检查邮箱 IMAP 权限设置"
+	default:
+		return "连接测试失败，请核对邮箱服务器与凭据配置"
+	}
 }
 
 // handleTestAccount performs a bounded live IMAP login + SELECT INBOX check (and optional SMTP login check)
 // without persisting any changes. Supports either fresh form values or an existing saved account_id.
+// Saved credentials/OAuth tokens are strictly bound to the saved account's persisted endpoints: overriding
+// host, port, provider, email, or auth_type while attempting to reuse saved credentials is rejected (400).
 func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 	var req accountTestRequest
 	if err := decodeJSONBody(r, &req); err != nil {
@@ -405,18 +426,26 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqEmail := strings.TrimSpace(req.Email)
+	reqProvider := strings.TrimSpace(req.ProviderType)
+	reqIMAPHost := strings.TrimSpace(req.IMAPHost)
+	reqSMTPHost := strings.TrimSpace(req.SMTPHost)
+	reqAuthType := strings.TrimSpace(req.AuthType)
+	reqUsername := strings.TrimSpace(req.Username)
+
 	acc := &db.Account{
 		Name:         "test-connection",
-		Email:        strings.TrimSpace(req.Email),
-		ProviderType: strings.TrimSpace(req.ProviderType),
-		IMAPHost:     strings.TrimSpace(req.IMAPHost),
+		Email:        reqEmail,
+		ProviderType: reqProvider,
+		IMAPHost:     reqIMAPHost,
 		IMAPPort:     req.IMAPPort,
-		SMTPHost:     strings.TrimSpace(req.SMTPHost),
+		SMTPHost:     reqSMTPHost,
 		SMTPPort:     req.SMTPPort,
-		AuthType:     strings.TrimSpace(req.AuthType),
+		AuthType:     reqAuthType,
 	}
 
 	var savedAcc *db.Account
+	reusingSavedCreds := false
 	if id := strings.TrimSpace(req.AccountID); id != "" {
 		existing, err := db.GetAccountByID(r.Context(), s.store.DB(), id)
 		if err != nil {
@@ -428,28 +457,75 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		savedAcc = existing
+
+		effectiveAuth := reqAuthType
+		if effectiveAuth == "" {
+			effectiveAuth = existing.AuthType
+		}
+		if effectiveAuth == "" {
+			effectiveAuth = "password"
+		}
+		reusingSavedCreds = strings.EqualFold(effectiveAuth, "oauth2") || (req.Password == "" && existing.EncryptedCredentials != "")
+
+		savedIMAPPort := existing.IMAPPort
+		if savedIMAPPort <= 0 {
+			savedIMAPPort = 993
+		}
+		savedSMTPPort := existing.SMTPPort
+		if savedSMTPPort <= 0 && strings.TrimSpace(existing.SMTPHost) != "" {
+			savedSMTPPort = 465
+		}
+		savedAuthType := strings.TrimSpace(existing.AuthType)
+		if savedAuthType == "" {
+			savedAuthType = "password"
+		}
+		endpointOrIdentityOverridden :=
+			(reqIMAPHost != "" && !strings.EqualFold(reqIMAPHost, existing.IMAPHost)) ||
+				(req.IMAPPort > 0 && req.IMAPPort != savedIMAPPort) ||
+				(reqSMTPHost != "" && !strings.EqualFold(reqSMTPHost, existing.SMTPHost)) ||
+				(strings.TrimSpace(existing.SMTPHost) != "" && req.SMTPPort > 0 && req.SMTPPort != savedSMTPPort) ||
+				(reqProvider != "" && !strings.EqualFold(reqProvider, existing.ProviderType)) ||
+				(reqAuthType != "" && !strings.EqualFold(reqAuthType, savedAuthType)) ||
+				(reqEmail != "" && !strings.EqualFold(reqEmail, existing.Email))
+
+		if reusingSavedCreds && endpointOrIdentityOverridden {
+			writeError(w, http.StatusBadRequest, "cannot reuse saved credentials when overriding host, port, provider, email, or auth_type; provide explicit new credentials")
+			return
+		}
+
 		acc.ID = existing.ID
 		acc.Name = existing.Name
-		if acc.Email == "" {
+		if reusingSavedCreds {
+			// Strictly bind to the persisted account endpoint configuration.
 			acc.Email = existing.Email
-		}
-		if acc.ProviderType == "" {
 			acc.ProviderType = existing.ProviderType
-		}
-		if acc.IMAPHost == "" {
 			acc.IMAPHost = existing.IMAPHost
-		}
-		if acc.IMAPPort == 0 {
 			acc.IMAPPort = existing.IMAPPort
-		}
-		if acc.SMTPHost == "" {
 			acc.SMTPHost = existing.SMTPHost
-		}
-		if acc.SMTPPort == 0 {
 			acc.SMTPPort = existing.SMTPPort
-		}
-		if acc.AuthType == "" {
 			acc.AuthType = existing.AuthType
+		} else {
+			if acc.Email == "" {
+				acc.Email = existing.Email
+			}
+			if acc.ProviderType == "" {
+				acc.ProviderType = existing.ProviderType
+			}
+			if acc.IMAPHost == "" {
+				acc.IMAPHost = existing.IMAPHost
+			}
+			if acc.IMAPPort == 0 {
+				acc.IMAPPort = existing.IMAPPort
+			}
+			if acc.SMTPHost == "" {
+				acc.SMTPHost = existing.SMTPHost
+			}
+			if acc.SMTPPort == 0 {
+				acc.SMTPPort = existing.SMTPPort
+			}
+			if acc.AuthType == "" {
+				acc.AuthType = existing.AuthType
+			}
 		}
 	}
 
@@ -471,7 +547,6 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 	var (
 		imapCreds imapsync.AuthCredentials
 		smtpCreds smtpsend.SMTPAuth
-		secrets   []string
 	)
 
 	if strings.EqualFold(acc.AuthType, "oauth2") {
@@ -489,7 +564,7 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 				"ok": false,
 				"imap": accountTestIMAPResult{
 					OK:    false,
-					Error: sanitizeConnTestError(err),
+					Error: classifyConnTestError("oauth", err),
 				},
 				"smtp": accountTestSMTPResult{Tested: false},
 			})
@@ -498,19 +573,27 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 		if user == "" {
 			user = acc.Email
 		}
-		secrets = append(secrets, tok)
 		imapCreds = imapsync.AuthCredentials{AuthType: "oauth2", Username: user, AccessToken: tok}
 		smtpCreds = smtpsend.SMTPAuth{AuthType: "oauth2", Username: user, AccessToken: tok}
 	} else {
-		username := strings.TrimSpace(req.Username)
+		username := reqUsername
 		password := req.Password
 		if password == "" && savedAcc != nil && savedAcc.EncryptedCredentials != "" && s.cipher != nil {
-			if dec, err := s.cipher.DecryptCredentials(savedAcc.EncryptedCredentials); err == nil {
-				if username == "" {
-					username = strings.TrimSpace(dec.Username)
-				}
-				password = dec.Password
+			dec, err := s.cipher.DecryptCredentials(savedAcc.EncryptedCredentials)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to read saved credentials")
+				return
 			}
+			storedUser := strings.TrimSpace(dec.Username)
+			if storedUser == "" {
+				storedUser = strings.TrimSpace(savedAcc.Email)
+			}
+			if username != "" && !strings.EqualFold(username, storedUser) {
+				writeError(w, http.StatusBadRequest, "cannot reuse saved credentials with a different username")
+				return
+			}
+			username = storedUser
+			password = dec.Password
 		}
 		if username == "" {
 			username = acc.Email
@@ -519,7 +602,6 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "username/email and password are required to test connection")
 			return
 		}
-		secrets = append(secrets, password)
 		imapCreds = imapsync.AuthCredentials{AuthType: "password", Username: username, Password: password}
 		smtpCreds = smtpsend.SMTPAuth{AuthType: "password", Username: username, Password: password}
 	}
@@ -539,7 +621,7 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 		imapRes = accountTestIMAPResult{
 			OK:        false,
 			LatencyMS: time.Since(imapStart).Milliseconds(),
-			Error:     sanitizeConnTestError(err, secrets...),
+			Error:     classifyConnTestError("imap_dial", err),
 		}
 	} else {
 		st, serr := sess.Select(testCtx, "INBOX", true)
@@ -548,7 +630,7 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 			imapRes = accountTestIMAPResult{
 				OK:        false,
 				LatencyMS: time.Since(imapStart).Milliseconds(),
-				Error:     sanitizeConnTestError(serr, secrets...),
+				Error:     classifyConnTestError("select_inbox", serr),
 			}
 		} else {
 			var num uint32
@@ -578,7 +660,7 @@ func (s *Server) handleTestAccount(w http.ResponseWriter, r *http.Request) {
 		if serr != nil {
 			smtpRes.OK = false
 			smtpRes.LatencyMS = time.Since(smtpStart).Milliseconds()
-			smtpRes.Error = sanitizeConnTestError(serr, secrets...)
+			smtpRes.Error = classifyConnTestError("smtp_dial", serr)
 		} else {
 			_ = cli.Close()
 			smtpRes.OK = true

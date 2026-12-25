@@ -1,4 +1,18 @@
 import DOMPurify from 'dompurify'
+import {
+  buildAllowedInlineImageSrcs,
+  createInlineExpansionBudget,
+  evaluateEmailImageSrc,
+  extractAllowedInlineAttachmentSrcs,
+  isSafeInlineImageType,
+  MAX_INLINE_IMAGE_BYTES,
+} from './inlineImages'
+
+export {
+  buildAllowedInlineImageSrcs,
+  extractAllowedInlineAttachmentSrcs,
+  MAX_INLINE_IMAGE_BYTES,
+}
 
 export interface AccountBadgeStyle {
   bg: string
@@ -107,8 +121,7 @@ export function syncLampClass(status: string): { dot: string; label: string } {
 }
 
 export function isPreviewableImage(contentType: string): boolean {
-  const ct = contentType.toLowerCase()
-  return ct === 'image/png' || ct === 'image/jpeg' || ct === 'image/jpg' || ct === 'image/gif' || ct === 'image/webp'
+  return isSafeInlineImageType(contentType)
 }
 
 export interface SanitizedEmailDoc {
@@ -116,22 +129,18 @@ export interface SanitizedEmailDoc {
   blockedRemoteImages: number
 }
 
-export function extractInlineAttachmentSrcs(rawHTML: string): string[] {
-  if (!rawHTML) return []
-  const matches = rawHTML.match(/\.\/api\/messages\/[^"'\s<>]+\/attachments\/[^"'\s<>]+\?inline=1/g)
-  if (!matches) return []
-  return [...new Set(matches)].slice(0, 24)
-}
-
 /**
  * Second-layer client-side DOMPurify sanitization + strict <iframe sandbox=""> srcdoc builder.
  * External images (http://, https://, //) are stripped by default to block tracking pixels.
- * Authenticated inline cid: attachments are injected via data: URIs so sandbox="" never needs allow-same-origin.
+ * Authenticated inline cid: attachments are strictly allowlisted by the current message's
+ * attachment list and bounded by a cumulative data-URI byte budget so repeated cid references
+ * cannot bloat DOM memory and arbitrary ./api/... URLs can never trigger same-origin fetches.
  */
 export function buildSandboxedEmailDoc(
   rawSanitizedHTML: string,
   allowRemoteImages: boolean,
   inlineImageMap?: Record<string, string>,
+  allowedInlineSrcs?: ReadonlySet<string>,
 ): SanitizedEmailDoc {
   const cleanFragment = DOMPurify.sanitize(rawSanitizedHTML, {
     USE_PROFILES: { html: true },
@@ -143,25 +152,46 @@ export function buildSandboxedEmailDoc(
   const doc = parser.parseFromString(cleanFragment, 'text/html')
 
   let blockedCount = 0
+  const budget = createInlineExpansionBudget()
   const imgs = doc.querySelectorAll('img')
   imgs.forEach((img) => {
     const src = (img.getAttribute('src') || '').trim()
-    if (inlineImageMap && inlineImageMap[src]) {
-      img.setAttribute('src', inlineImageMap[src])
-      return
-    }
-    const isRemote = /^(https?:)?\/\//i.test(src)
-    if (isRemote && !allowRemoteImages) {
-      blockedCount++
-      img.removeAttribute('src')
-      img.setAttribute('data-blocked-img', '1')
-      if (!img.getAttribute('alt')) {
-        img.setAttribute('alt', '[已拦截远程图片]')
-      }
-      img.setAttribute(
-        'style',
-        'display:inline-block;padding:2px 6px;border:1px dashed #cbd5e1;border-radius:4px;color:#64748b;font-size:12px;background:#f8fafc;',
-      )
+    const decision = evaluateEmailImageSrc(src, {
+      allowRemoteImages,
+      allowedInlineSrcs,
+      inlineImageMap,
+      budget,
+    })
+    switch (decision.action) {
+      case 'keep':
+        return
+      case 'replace':
+        img.setAttribute('src', decision.src)
+        return
+      case 'block_remote':
+        blockedCount++
+        img.removeAttribute('src')
+        img.setAttribute('data-blocked-img', '1')
+        if (!img.getAttribute('alt')) {
+          img.setAttribute('alt', '[已拦截远程图片]')
+        }
+        img.setAttribute(
+          'style',
+          'display:inline-block;padding:2px 6px;border:1px dashed #cbd5e1;border-radius:4px;color:#64748b;font-size:12px;background:#f8fafc;',
+        )
+        return
+      case 'strip':
+        img.removeAttribute('src')
+        if (decision.reason === 'budget_exceeded') {
+          if (!img.getAttribute('alt')) {
+            img.setAttribute('alt', '[内联图片超出大小限制]')
+          }
+          img.setAttribute(
+            'style',
+            'display:inline-block;padding:2px 6px;border:1px dashed #cbd5e1;border-radius:4px;color:#64748b;font-size:12px;background:#f8fafc;',
+          )
+        }
+        return
     }
   })
 

@@ -225,6 +225,9 @@ struct MailReader: View {
     private static let safeInlineImageTypes: Set<String> = [
         "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"
     ]
+    private static let maxSingleInlineImageBytes: Int64 = 5 * 1024 * 1024
+    private static let maxTotalInlineExpandedBytes = 8 * 1024 * 1024
+    private static let maxInlineReplacements = 24
 
     private func resolveInlineImages(for mail: MailItem) async {
         guard var html = mail.sanitizedHtml, !html.isEmpty else {
@@ -233,16 +236,44 @@ struct MailReader: View {
         }
         let files = mail.attachments ?? []
         var changed = false
+        var totalExpandedBytes = 0
+        var replacements = 0
+
         for att in files {
-            guard att.size > 0, att.size <= 5 * 1024 * 1024 else { continue }
-            let ct = (att.contentType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard Self.safeInlineImageTypes.contains(ct) else { continue }
             let relSrc = "./api/messages/\(mailSegment(mail.id))/attachments/\(mailSegment(att.id))?inline=1"
             guard html.contains(relSrc) else { continue }
-            let apiPath = "/api/messages/\(mailSegment(mail.id))/attachments/\(mailSegment(att.id))?inline=1"
-            if let bytes = try? await store.session.request(apiPath), !bytes.isEmpty {
-                let dataURI = "data:\(ct);base64,\(bytes.base64EncodedString())"
-                html = html.replacingOccurrences(of: relSrc, with: dataURI)
+
+            let ct = (att.contentType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let canFetch = att.size > 0 &&
+                att.size <= Self.maxSingleInlineImageBytes &&
+                Self.safeInlineImageTypes.contains(ct) &&
+                replacements < Self.maxInlineReplacements &&
+                totalExpandedBytes < Self.maxTotalInlineExpandedBytes
+
+            var dataURI: String?
+            if canFetch {
+                let apiPath = "/api/messages/\(mailSegment(mail.id))/attachments/\(mailSegment(att.id))?inline=1"
+                if let bytes = try? await store.session.request(apiPath),
+                   !bytes.isEmpty, Int64(bytes.count) <= Self.maxSingleInlineImageBytes {
+                    dataURI = "data:\(ct);base64,\(bytes.base64EncodedString())"
+                }
+            }
+
+            // Expand occurrence by occurrence under strict cumulative byte and replacement budgets
+            // so repeated references to the same large cid: image cannot multiply memory usage.
+            var searchStart = html.startIndex
+            while let range = html.range(of: relSrc, range: searchStart..<html.endIndex) {
+                if let uri = dataURI,
+                   replacements < Self.maxInlineReplacements,
+                   totalExpandedBytes + uri.utf8.count <= Self.maxTotalInlineExpandedBytes {
+                    html.replaceSubrange(range, with: uri)
+                    replacements += 1
+                    totalExpandedBytes += uri.utf8.count
+                    searchStart = html.index(range.lowerBound, offsetBy: uri.count)
+                } else {
+                    html.replaceSubrange(range, with: "")
+                    searchStart = range.lowerBound
+                }
                 changed = true
             }
         }

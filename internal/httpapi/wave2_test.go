@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -160,7 +161,7 @@ func TestWave2OnDemandHTMLCIDRewriteETagAndFallback(t *testing.T) {
 		t.Fatalf("no unresolved or unsafe cid: should remain in sanitized_html:\n%s", detailResp.Message.SanitizedHTML)
 	}
 
-	// Verify immutable ETag & 304 Not Modified on /raw and /attachments/{attId}.
+	// Verify private no-cache + ETag & 304 Not Modified on /raw and /attachments/{attId} (no immutable caching).
 	rawResp, err := cli.Get(h.server.URL + "/api/messages/" + ing.Message.ID + "/raw")
 	if err != nil {
 		t.Fatal(err)
@@ -168,8 +169,9 @@ func TestWave2OnDemandHTMLCIDRewriteETagAndFallback(t *testing.T) {
 	rawBody, _ := io.ReadAll(rawResp.Body)
 	rawResp.Body.Close()
 	rawETag := rawResp.Header.Get("ETag")
-	if rawResp.StatusCode != 200 || rawETag == "" || !strings.Contains(rawResp.Header.Get("Cache-Control"), "immutable") || !bytes.Equal(rawBody, raw) {
-		t.Fatalf("/raw unexpected status=%d etag=%q cc=%q", rawResp.StatusCode, rawETag, rawResp.Header.Get("Cache-Control"))
+	rawCC := rawResp.Header.Get("Cache-Control")
+	if rawResp.StatusCode != 200 || rawETag == "" || rawCC != "private, no-cache" || strings.Contains(rawCC, "immutable") || !bytes.Equal(rawBody, raw) {
+		t.Fatalf("/raw unexpected status=%d etag=%q cc=%q", rawResp.StatusCode, rawETag, rawCC)
 	}
 	req304, _ := http.NewRequest(http.MethodGet, h.server.URL+"/api/messages/"+ing.Message.ID+"/raw", nil)
 	req304.Header.Set("If-None-Match", rawETag)
@@ -190,8 +192,9 @@ func TestWave2OnDemandHTMLCIDRewriteETagAndFallback(t *testing.T) {
 	attBytes, _ := io.ReadAll(attResp.Body)
 	attResp.Body.Close()
 	attETag := attResp.Header.Get("ETag")
-	if attResp.StatusCode != 200 || attETag == "" || !strings.Contains(attResp.Header.Get("Cache-Control"), "immutable") || !bytes.Equal(attBytes, pngBytes) {
-		t.Fatalf("attachment unexpected status=%d etag=%q cc=%q len=%d", attResp.StatusCode, attETag, attResp.Header.Get("Cache-Control"), len(attBytes))
+	attCC := attResp.Header.Get("Cache-Control")
+	if attResp.StatusCode != 200 || attETag == "" || attCC != "private, no-cache" || strings.Contains(attCC, "immutable") || !bytes.Equal(attBytes, pngBytes) {
+		t.Fatalf("attachment unexpected status=%d etag=%q cc=%q len=%d", attResp.StatusCode, attETag, attCC, len(attBytes))
 	}
 	att304Req, _ := http.NewRequest(http.MethodGet, attURL, nil)
 	att304Req.Header.Set("If-None-Match", attETag)
@@ -475,12 +478,20 @@ func TestWave2ScopedPATIntegrationEndpointsAndWorkIsolation(t *testing.T) {
 	attResp := doPAT(readPersonalPAT, "/api/integration/messages/"+pIng.Message.ID+"/attachments/"+pdfAttID, nil)
 	gotPDF, _ := io.ReadAll(attResp.Body)
 	attResp.Body.Close()
+	attCC := attResp.Header.Get("Cache-Control")
+	attETag := attResp.Header.Get("ETag")
 	if attResp.StatusCode != http.StatusOK ||
 		attResp.Header.Get("X-LetterRoost-SHA256") != wantPDFSHA ||
+		attCC != "private, no-cache" || strings.Contains(attCC, "immutable") || attETag == "" ||
 		!strings.Contains(attResp.Header.Get("Content-Disposition"), "invoice-dec.pdf") ||
 		!bytes.Equal(gotPDF, pdfBytes) {
-		t.Fatalf("integration attachment failed: status=%d sha=%q disp=%q len=%d",
-			attResp.StatusCode, attResp.Header.Get("X-LetterRoost-SHA256"), attResp.Header.Get("Content-Disposition"), len(gotPDF))
+		t.Fatalf("integration attachment failed: status=%d sha=%q cc=%q etag=%q disp=%q len=%d",
+			attResp.StatusCode, attResp.Header.Get("X-LetterRoost-SHA256"), attCC, attETag, attResp.Header.Get("Content-Disposition"), len(gotPDF))
+	}
+	att304 := doPAT(readPersonalPAT, "/api/integration/messages/"+pIng.Message.ID+"/attachments/"+pdfAttID, map[string]string{"If-None-Match": attETag})
+	att304.Body.Close()
+	if att304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 on integration attachment with matching ETag, got %d", att304.StatusCode)
 	}
 
 	// 5. Work-account isolation:
@@ -717,15 +728,38 @@ func (f *fakeConnTestIMAPSession) Noop(context.Context) error  { return nil }
 func (f *fakeConnTestIMAPSession) Close() error                { return nil }
 
 type fakeConnTestIMAPDialer struct {
-	failWith string
-	messages uint32
+	mu           sync.Mutex
+	failWith     string
+	messages     uint32
+	dialCount    int
+	lastHost     string
+	lastPort     int
+	lastPassword string
+	lastToken    string
 }
 
-func (d *fakeConnTestIMAPDialer) Dial(_ context.Context, _ *db.Account, auth imapsync.AuthCredentials) (imapsync.IMAPSession, error) {
-	if d.failWith != "" {
-		return nil, errors.New(d.failWith + " secret=" + auth.Password)
+func (d *fakeConnTestIMAPDialer) Dial(_ context.Context, acc *db.Account, auth imapsync.AuthCredentials) (imapsync.IMAPSession, error) {
+	d.mu.Lock()
+	d.dialCount++
+	if acc != nil {
+		d.lastHost = acc.IMAPHost
+		d.lastPort = acc.IMAPPort
 	}
-	return &fakeConnTestIMAPSession{messages: d.messages}, nil
+	d.lastPassword = auth.Password
+	d.lastToken = auth.AccessToken
+	failWith := d.failWith
+	msgs := d.messages
+	d.mu.Unlock()
+	if failWith != "" {
+		return nil, errors.New(failWith + " secret=" + auth.Password)
+	}
+	return &fakeConnTestIMAPSession{messages: msgs}, nil
+}
+
+func (d *fakeConnTestIMAPDialer) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dialCount
 }
 
 type fakeConnTestSMTPClient struct{}
@@ -734,14 +768,34 @@ func (fakeConnTestSMTPClient) Send(context.Context, string, []string, io.Reader)
 func (fakeConnTestSMTPClient) Close() error                                            { return nil }
 
 type fakeConnTestSMTPDialer struct {
-	failErr error
+	mu           sync.Mutex
+	failErr      error
+	dialCount    int
+	lastHost     string
+	lastPort     int
+	lastPassword string
 }
 
-func (d *fakeConnTestSMTPDialer) Dial(context.Context, *db.Account, smtpsend.SMTPAuth) (smtpsend.SMTPClient, error) {
-	if d.failErr != nil {
-		return nil, d.failErr
+func (d *fakeConnTestSMTPDialer) Dial(_ context.Context, acc *db.Account, auth smtpsend.SMTPAuth) (smtpsend.SMTPClient, error) {
+	d.mu.Lock()
+	d.dialCount++
+	if acc != nil {
+		d.lastHost = acc.SMTPHost
+		d.lastPort = acc.SMTPPort
+	}
+	d.lastPassword = auth.Password
+	failErr := d.failErr
+	d.mu.Unlock()
+	if failErr != nil {
+		return nil, failErr
 	}
 	return fakeConnTestSMTPClient{}, nil
+}
+
+func (d *fakeConnTestSMTPDialer) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dialCount
 }
 
 func TestWave2AccountTestConnectionAndOAuthReadiness(t *testing.T) {
@@ -855,8 +909,8 @@ func TestWave2AccountTestConnectionAndOAuthReadiness(t *testing.T) {
 		t.Fatalf("unexpected account test response: status=%d data=%+v", tResp.StatusCode, tData)
 	}
 
-	// 3. Failed connection test MUST redact submitted password from error message.
-	imapDialer.failWith = "auth rejected"
+	// 3. Failed connection test MUST return controlled fixed error category without leaking password or raw upstream text.
+	imapDialer.failWith = "auth rejected upstream-banner-xyz"
 	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/accounts/test", bytes.NewReader(reqBody))
 	req2.Header.Set("Content-Type", "application/json")
 	req2.Header.Set("Origin", ts.URL)
@@ -866,10 +920,473 @@ func TestWave2AccountTestConnectionAndOAuthReadiness(t *testing.T) {
 	}
 	rawFail, _ := io.ReadAll(fResp.Body)
 	fResp.Body.Close()
-	if strings.Contains(string(rawFail), "super-secret-auth-code") {
-		t.Fatalf("password leaked in test-connection error response: %s", string(rawFail))
+	if strings.Contains(string(rawFail), "super-secret-auth-code") || strings.Contains(string(rawFail), "upstream-banner-xyz") {
+		t.Fatalf("secret or raw upstream error leaked in test-connection response: %s", string(rawFail))
 	}
-	if !strings.Contains(string(rawFail), "[REDACTED]") {
-		t.Fatalf("expected password redacted in error response: %s", string(rawFail))
+	if !strings.Contains(string(rawFail), "账号认证失败") {
+		t.Fatalf("expected controlled fixed error category in response: %s", string(rawFail))
+	}
+
+	// 4. P0 Regression: saved credentials/OAuth tokens MUST be strictly bound to saved endpoints.
+	imapDialer.failWith = ""
+	encCreds, err := cipher.EncryptCredentials(&crypto.AccountCredentials{
+		Username: "saved@purelymail.com",
+		Password: "saved-secret-password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedPassAcc := &db.Account{
+		Name:                 "Saved Pass",
+		Email:                "saved@purelymail.com",
+		ProviderType:         "purelymail",
+		IMAPHost:             "imap.purelymail.com",
+		IMAPPort:             993,
+		SMTPHost:             "smtp.purelymail.com",
+		SMTPPort:             465,
+		AuthType:             "password",
+		EncryptedCredentials: encCreds,
+		Sensitivity:          db.SensitivityPersonal,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), savedPassAcc); err != nil {
+		t.Fatal(err)
+	}
+	savedOAuthAcc := &db.Account{
+		Name:         "Saved OAuth",
+		Email:        "oauth@gmail.com",
+		ProviderType: "gmail",
+		IMAPHost:     "imap.gmail.com",
+		IMAPPort:     993,
+		SMTPHost:     "smtp.gmail.com",
+		SMTPPort:     465,
+		AuthType:     "oauth2",
+		Sensitivity:  db.SensitivityPersonal,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), savedOAuthAcc); err != nil {
+		t.Fatal(err)
+	}
+
+	postTestConn := func(payload map[string]any) (*http.Response, []byte) {
+		b, _ := json.Marshal(payload)
+		r, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/accounts/test", bytes.NewReader(b))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", ts.URL)
+		resp, err := cli.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, data
+	}
+
+	// 4a. Reusing saved password with unchanged endpoints succeeds against saved host.
+	respSame, _ := postTestConn(map[string]any{
+		"account_id": savedPassAcc.ID,
+		"imap_host":  "imap.purelymail.com",
+		"imap_port":  993,
+		"smtp_host":  "smtp.purelymail.com",
+		"smtp_port":  465,
+	})
+	if respSame.StatusCode != http.StatusOK || imapDialer.lastHost != "imap.purelymail.com" || imapDialer.lastPassword != "saved-secret-password" {
+		t.Fatalf("unchanged saved account test failed: status=%d host=%q", respSame.StatusCode, imapDialer.lastHost)
+	}
+
+	// 4b. Overriding host/port/provider/email/username while reusing saved password or OAuth2 MUST return 400 with ZERO dials.
+	blockedCases := []struct {
+		name    string
+		payload map[string]any
+	}{
+		{"password_override_imap_host", map[string]any{"account_id": savedPassAcc.ID, "imap_host": "evil.attacker.test"}},
+		{"password_override_smtp_host", map[string]any{"account_id": savedPassAcc.ID, "smtp_host": "evil.attacker.test"}},
+		{"password_override_imap_port", map[string]any{"account_id": savedPassAcc.ID, "imap_port": 143}},
+		{"password_override_smtp_port", map[string]any{"account_id": savedPassAcc.ID, "smtp_port": 25}},
+		{"password_override_provider", map[string]any{"account_id": savedPassAcc.ID, "provider_type": "163"}},
+		{"password_override_email", map[string]any{"account_id": savedPassAcc.ID, "email": "attacker@evil.test"}},
+		{"password_override_username", map[string]any{"account_id": savedPassAcc.ID, "username": "attacker@evil.test"}},
+		{"oauth_override_imap_host", map[string]any{"account_id": savedOAuthAcc.ID, "imap_host": "evil.attacker.test"}},
+		{"oauth_override_imap_host_with_dummy_pw", map[string]any{"account_id": savedOAuthAcc.ID, "imap_host": "evil.attacker.test", "password": "dummy"}},
+	}
+	for _, tc := range blockedCases {
+		beforeIMAP := imapDialer.count()
+		beforeSMTP := smtpDialer.count()
+		resp, body := postTestConn(tc.payload)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400 Bad Request, got %d body=%s", tc.name, resp.StatusCode, string(body))
+		}
+		if imapDialer.count() != beforeIMAP || smtpDialer.count() != beforeSMTP {
+			t.Fatalf("%s: CRITICAL VIOLATION: dialer invoked despite blocked override (imap %d->%d, smtp %d->%d)",
+				tc.name, beforeIMAP, imapDialer.count(), beforeSMTP, smtpDialer.count())
+		}
+	}
+
+	// 4c. Overriding host WITH explicit new password succeeds and uses ONLY the new password (never saved secret).
+	respExplicit, _ := postTestConn(map[string]any{
+		"account_id": savedPassAcc.ID,
+		"imap_host":  "new-mail.example.test",
+		"smtp_host":  "new-smtp.example.test",
+		"password":   "brand-new-explicit-password",
+	})
+	if respExplicit.StatusCode != http.StatusOK ||
+		imapDialer.lastHost != "new-mail.example.test" ||
+		imapDialer.lastPassword != "brand-new-explicit-password" ||
+		smtpDialer.lastHost != "new-smtp.example.test" ||
+		smtpDialer.lastPassword != "brand-new-explicit-password" {
+		t.Fatalf("explicit new credentials override failed: status=%d imapHost=%q smtpHost=%q", respExplicit.StatusCode, imapDialer.lastHost, smtpDialer.lastHost)
+	}
+}
+
+func TestWave2AuthenticatorCacheGenerationGuard(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "mailhub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	storageMgr, err := storage.NewManager(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storageMgr.Close()
+	keyB64, _ := crypto.GenerateKeyBase64()
+	cipher, _ := crypto.NewFromString(keyB64)
+	engine := archive.NewEngine(store, storageMgr)
+	passHash, _ := auth.HashPasswordWithParams("pass123456", auth.Argon2Params{Memory: 8 * 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32})
+	sessions, _ := auth.NewSessionManager([]byte("test-session-secret-key-32-bytes!"))
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	apiSrv, err := NewServer(store, storageMgr, cipher, engine, nil, nil, sessions, nil, Config{
+		AdminUser:         "admin",
+		AdminPasswordHash: passHash,
+		Clock:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := apiSrv.factor
+	if a == nil {
+		t.Fatal("expected authenticator initialized")
+	}
+
+	// 1. Concurrent epoch rotations while 16 goroutines continuously hit uncached currentEpochCached().
+	var wg sync.WaitGroup
+	const rotations = 8
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if _, err := a.currentEpochCached(); err != nil {
+					t.Errorf("currentEpochCached error: %v", err)
+				}
+			}
+		}()
+	}
+	var latestEpoch string
+	for r := 0; r < rotations; r++ {
+		cur, err := a.read()
+		if err != nil {
+			t.Fatalf("read before rotation %d: %v", r, err)
+		}
+		cur.Epoch = randomBase32()
+		if err := a.save(cur); err != nil {
+			t.Fatalf("save rotation %d: %v", r, err)
+		}
+		latestEpoch = cur.Epoch
+		// Force subsequent readers to take the uncached DB path to race against rotations.
+		a.cacheMu.Lock()
+		a.cachedEpochAt = time.Time{}
+		a.cacheMu.Unlock()
+	}
+	wg.Wait()
+
+	gotEpoch, err := a.currentEpochCached()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotEpoch != latestEpoch {
+		t.Fatalf("stale snapshot clobbered latest epoch: got %q want %q", gotEpoch, latestEpoch)
+	}
+
+	// 2. Concurrent stale revoked-session refreshes cannot drop any newly revoked JTI.
+	exp := now.Add(24 * time.Hour)
+	a.cacheMu.Lock()
+	a.revokedLoadedAt = time.Time{}
+	a.cacheMu.Unlock()
+
+	revokedJTIs := make([]string, 0, 12)
+	var wg2 sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			for j := 0; j < 25; j++ {
+				_, _ = a.isRevokedCached("jti-probe")
+			}
+		}()
+	}
+	for i := 0; i < 12; i++ {
+		jti := "jti-revoked-" + randomBase32()[:8]
+		revokedJTIs = append(revokedJTIs, jti)
+		if err := db.RevokeSession(ctx, store.DB(), jti, exp); err != nil {
+			t.Fatal(err)
+		}
+		a.recordRevoked(jti, exp)
+		// Expire cache timestamp to intentionally race stale refreshes against recordRevoked.
+		a.cacheMu.Lock()
+		a.revokedLoadedAt = time.Time{}
+		a.cacheMu.Unlock()
+	}
+	wg2.Wait()
+
+	for _, jti := range revokedJTIs {
+		revoked, err := a.isRevokedCached(jti)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !revoked {
+			t.Fatalf("CRITICAL: revoked JTI %q was lost due to stale snapshot overwrite", jti)
+		}
+	}
+}
+
+func TestWave2WebhookHistoryReplayFactsAndWindow(t *testing.T) {
+	h := newTestAPIHarness(t, nil)
+	ctx := context.Background()
+
+	acc := &db.Account{Name: "Personal", Email: "owner@example.com", ProviderType: "purelymail", Sensitivity: db.SensitivityPersonal}
+	if err := db.CreateAccount(ctx, h.store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+
+	ingest := func(subject string) *db.Message {
+		raw := "Message-ID: <" + strings.ReplaceAll(strings.ToLower(subject), " ", "-") + "@example.com>\r\n" +
+			"From: sender@example.com\r\nTo: owner@example.com\r\nSubject: " + subject + "\r\n\r\nBody.\r\n"
+		res, err := h.engine.IngestLocal(ctx, archive.IngestRequest{
+			AccountID:   acc.ID,
+			Raw:         strings.NewReader(raw),
+			SkipTriage:  true,
+			SkipWebhook: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Message
+	}
+
+	mArchivedRecent := ingest("Archived Recent")
+	mArchivedOld := ingest("Archived Old")
+	mUnarchived := ingest("Still Local Only")
+	mCollectedMatch := ingest("Collected Finance Recent")
+	mCollectedWrongFolder := ingest("Collected Newsletter Recent")
+	mCollectedOld := ingest("Collected Finance Old")
+
+	recentTS := db.FormatTime(h.now.AddDate(0, 0, -2))
+	oldTS := db.FormatTime(h.now.AddDate(0, 0, -60))
+
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE messages SET state = ?, remote_removed_at = ? WHERE id = ?`,
+		db.StateRemoteRemoved, recentTS, mArchivedRecent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE messages SET state = ?, remote_removed_at = ? WHERE id = ?`,
+		db.StateRemoteRemoved, oldTS, mArchivedOld.ID); err != nil {
+		t.Fatal(err)
+	}
+	// mUnarchived stays ARCHIVED_LOCAL (never remotely removed).
+	_ = mUnarchived
+
+	if _, err := h.engine.CopyToFolder(ctx, mCollectedMatch.ID, "Finance/Invoices", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.engine.CopyToFolder(ctx, mCollectedWrongFolder.ID, "Newsletters", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.engine.CopyToFolder(ctx, mCollectedOld.ID, "Finance/Invoices", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE folder_items SET copied_at = ? WHERE message_id = ?`, recentTS, mCollectedMatch.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE folder_items SET copied_at = ? WHERE message_id = ?`, recentTS, mCollectedWrongFolder.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE folder_items SET copied_at = ? WHERE message_id = ?`, oldTS, mCollectedOld.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	encSec, _ := h.cipher.EncryptString("facts-secret-123456")
+	subArchived := &db.WebhookSubscription{
+		Name:            "Archived Hook",
+		URL:             "https://hook.example.test/archived",
+		EncryptedSecret: encSec,
+		Enabled:         true,
+		EventsJSON:      `["mail.archived"]`,
+		BodyMode:        db.WebhookBodyModeSnippet200,
+	}
+	if err := db.CreateWebhookSubscription(ctx, h.store.DB(), subArchived); err != nil {
+		t.Fatal(err)
+	}
+	subCollected := &db.WebhookSubscription{
+		Name:             "Collected Finance Hook",
+		URL:              "https://hook.example.test/collected",
+		EncryptedSecret:  encSec,
+		Enabled:          true,
+		EventsJSON:       `["mail.collected"]`,
+		FolderFilterJSON: `["Finance/Invoices"]`,
+		BodyMode:         db.WebhookBodyModeSnippet200,
+	}
+	if err := db.CreateWebhookSubscription(ctx, h.store.DB(), subCollected); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := newAuthedClient(t, h)
+	postReplay := func(subID, eventType string) (int, int, int) {
+		b, _ := json.Marshal(map[string]any{"days": 30, "event_type": eventType})
+		req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/api/webhooks/"+subID+"/replay-history", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", h.server.URL)
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			EnqueuedCount int `json:"enqueued_count"`
+			DedupSkipped  int `json:"dedup_skipped"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, out.EnqueuedCount, out.DedupSkipped
+	}
+
+	// mail.archived replay MUST include ONLY mArchivedRecent (skipping unarchived & out-of-window archived).
+	st1, enq1, dedup1 := postReplay(subArchived.ID, "mail.archived")
+	if st1 != 200 || enq1 != 1 || dedup1 != 0 {
+		t.Fatalf("mail.archived replay unexpected: status=%d enq=%d dedup=%d", st1, enq1, dedup1)
+	}
+	delsA, err := db.QueryWebhookDeliveries(ctx, h.store.DB(), db.WebhookDeliveryFilter{SubscriptionID: subArchived.ID, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delsA) != 1 || delsA[0].MessageID != mArchivedRecent.ID {
+		t.Fatalf("mail.archived replayed wrong messages: %+v (want only %s)", delsA, mArchivedRecent.ID)
+	}
+	_, enq1b, dedup1b := postReplay(subArchived.ID, "mail.archived")
+	if enq1b != 0 || dedup1b != 1 {
+		t.Fatalf("mail.archived replay 2nd run must dedup: enq=%d dedup=%d", enq1b, dedup1b)
+	}
+
+	// mail.collected replay MUST include ONLY mCollectedMatch (skipping uncollected, wrong folder, and old copied_at).
+	st2, enq2, dedup2 := postReplay(subCollected.ID, "mail.collected")
+	if st2 != 200 || enq2 != 1 || dedup2 != 0 {
+		t.Fatalf("mail.collected replay unexpected: status=%d enq=%d dedup=%d", st2, enq2, dedup2)
+	}
+	delsC, err := db.QueryWebhookDeliveries(ctx, h.store.DB(), db.WebhookDeliveryFilter{SubscriptionID: subCollected.ID, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delsC) != 1 || delsC[0].MessageID != mCollectedMatch.ID {
+		t.Fatalf("mail.collected replayed wrong messages: %+v (want only %s)", delsC, mCollectedMatch.ID)
+	}
+	_, enq2b, dedup2b := postReplay(subCollected.ID, "mail.collected")
+	if enq2b != 0 || dedup2b != 1 {
+		t.Fatalf("mail.collected replay 2nd run must dedup: enq=%d dedup=%d", enq2b, dedup2b)
+	}
+}
+
+func TestWave2GetMessageExpandsDerivedTextBodyAndPreservesPlain(t *testing.T) {
+	h := newTestAPIHarness(t, nil)
+	ctx := context.Background()
+
+	acc := &db.Account{Name: "Personal", Email: "owner@example.com", ProviderType: "purelymail", Sensitivity: db.SensitivityPersonal}
+	if err := db.CreateAccount(ctx, h.store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+
+	const tailMarker = "WAVE2_LONG_HTML_TAIL_BEYOND_64K"
+	hugeHTML := "<html><body><p>" + strings.Repeat("Reconciliation statement line entry for full-text check. ", 1700) + "</p><p>" + tailMarker + "</p></body></html>"
+	rawHTMLOnly := "Message-ID: <long-html-only@example.com>\r\n" +
+		"From: bank@example.com\r\nTo: owner@example.com\r\nSubject: Long HTML Statement\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n\r\n" + hugeHTML
+
+	ingHTML, err := h.engine.IngestLocal(ctx, archive.IngestRequest{
+		AccountID:   acc.ID,
+		Raw:         strings.NewReader(rawHTMLOnly),
+		SkipTriage:  true,
+		SkipWebhook: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbMsg, err := db.GetMessageByID(ctx, h.store.DB(), ingHTML.Message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dbMsg.TextBodyDerived {
+		t.Fatal("expected text_body_derived=true in SQLite for HTML-only message")
+	}
+	if strings.Contains(dbMsg.TextBody, tailMarker) {
+		t.Fatal("expected indexed SQLite text_body capped before tailMarker")
+	}
+
+	// Genuine multipart/alternative with explicit text/plain must preserve text/plain verbatim.
+	rawAlt := strings.Join([]string{
+		"Message-ID: <genuine-alt@example.com>",
+		"From: sender@example.com",
+		"To: owner@example.com",
+		"Subject: Genuine Multipart Alternative",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/alternative; boundary="ALT99"`,
+		"",
+		"--ALT99",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"GENUINE_PLAIN_TEXT_AUTHORITATIVE",
+		"--ALT99",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<html><body><p>DIFFERENT_HTML_VERSION</p></body></html>",
+		"--ALT99--",
+	}, "\r\n")
+	ingAlt, err := h.engine.IngestLocal(ctx, archive.IngestRequest{
+		AccountID:   acc.ID,
+		Raw:         strings.NewReader(rawAlt),
+		SkipTriage:  true,
+		SkipWebhook: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cli := newAuthedClient(t, h)
+	getTextBody := func(id string) string {
+		resp, err := cli.Get(h.server.URL + "/api/messages/" + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET /api/messages/%s status=%d", id, resp.StatusCode)
+		}
+		var out struct {
+			Message struct {
+				TextBody string `json:"text_body"`
+			} `json:"message"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Message.TextBody
+	}
+
+	gotFull := getTextBody(ingHTML.Message.ID)
+	if !strings.Contains(gotFull, tailMarker) {
+		t.Fatalf("expected handleGetMessage to expand full plain text beyond 64 KiB (len=%d), missing %q", len(gotFull), tailMarker)
+	}
+	gotAlt := getTextBody(ingAlt.Message.ID)
+	if gotAlt != "GENUINE_PLAIN_TEXT_AUTHORITATIVE" {
+		t.Fatalf("expected genuine text/plain preserved verbatim, got %q", gotAlt)
 	}
 }

@@ -11,7 +11,7 @@
   - `html_body` 退出热库，改为按需从不可变 `.eml` 原件流式解析并配 32 封受限内存 LRU 缓存（异常时优雅回退 `text_body`）；
   - 为 `attachments` 增加 `content_sha256` 校验和列。
 - 正文 `img src="cid:..."` 安全重写为受鉴权相对附件 URL，Web 隔离沙箱与 iOS 原生阅读器均可无裂图展示内联图片。
-- 高频路径性能优化：`GET /api/nav/tree` 合并为单次聚合扫描；进程内短 TTL 缓存 Web 会话纪元与撤销集（登出/轮换立即刷新）；不可变 `.eml` 与附件响应补齐强 `ETag` 与 `Cache-Control: private, max-age=31536000, immutable`；MCP `toolSendDraft` 改为进入 SQLite 写事务前预读并校验草稿附件字节。
+- 高频路径性能优化：`GET /api/nav/tree` 合并为单次聚合扫描；进程内短 TTL 缓存 Web 会话纪元与撤销集（带代次防并发旧快照回写，登出/轮换立即刷新）；不可变 `.eml` 与附件响应补齐强 `ETag` 与 `Cache-Control: private, no-cache`（每次重验鉴权并支持 `304 Not Modified`）；MCP `toolSendDraft` 改为进入 SQLite 写事务前预读并校验草稿附件字节。
 
 ### 联动协议与规则增强
 - Webhook 升级为向后兼容的 **Envelope v2**（`schema_version: 2`、`has_attachments`、`attachment_count`、`attachments` 含 `sha256`）；工作邮箱 `metadata_only` 严格脱敏，绝不泄露敏感附件文件名。

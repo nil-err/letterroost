@@ -2,9 +2,13 @@ import SwiftUI
 import WebKit
 import UniformTypeIdentifiers
 
-// Mail HTML renders inline at its full intrinsic content height (zero nested scrollbars,
-// zero JavaScript, zero external network access).
+// Mail HTML renders inline at its intrinsic height up to maxInlineHeight with no nested scrollbars;
+// for exceptionally long emails (> maxInlineHeight), frame height is capped to a comfortable
+// scrollable viewport and internal scrolling is re-enabled so the full tail stays reachable.
 struct MailHTML: UIViewRepresentable {
+    static let maxInlineHeight: CGFloat = 6000
+    static let overflowViewportHeight: CGFloat = 680
+
     let html: String
     @Binding var contentHeight: CGFloat
 
@@ -21,14 +25,23 @@ struct MailHTML: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            reportHeight(webView.scrollView.contentSize.height)
+            applyLayoutHeight(for: webView, rawHeight: webView.scrollView.contentSize.height)
         }
 
-        func reportHeight(_ raw: CGFloat) {
-            let clamped = max(120, ceil(raw))
-            guard clamped.isFinite, clamped < 24000 else { return }
-            DispatchQueue.main.async { [weak self] in
-                self?.onHeightChange?(clamped)
+        func applyLayoutHeight(for webView: WKWebView, rawHeight: CGFloat) {
+            guard rawHeight.isFinite, rawHeight > 0 else { return }
+            let needsInternalScroll = rawHeight > MailHTML.maxInlineHeight
+            let targetHeight = needsInternalScroll
+                ? MailHTML.overflowViewportHeight
+                : max(120, ceil(rawHeight))
+            DispatchQueue.main.async { [weak self, weak webView] in
+                if let webView {
+                    if webView.scrollView.isScrollEnabled != needsInternalScroll {
+                        webView.scrollView.isScrollEnabled = needsInternalScroll
+                        webView.scrollView.bounces = needsInternalScroll
+                    }
+                }
+                self?.onHeightChange?(targetHeight)
             }
         }
     }
@@ -84,9 +97,9 @@ struct MailHTML: UIViewRepresentable {
                 heightBinding.wrappedValue = nextHeight
             }
         }
-        coordinator.observation = view.scrollView.observe(\.contentSize, options: [.new]) { [weak coordinator] _, change in
-            guard let size = change.newValue else { return }
-            coordinator?.reportHeight(size.height)
+        coordinator.observation = view.scrollView.observe(\.contentSize, options: [.new]) { [weak coordinator, weak view] _, change in
+            guard let size = change.newValue, let view else { return }
+            coordinator?.applyLayoutHeight(for: view, rawHeight: size.height)
         }
         coordinator.lastHTML = html
         view.loadHTMLString(Self.wrap(html), baseURL: nil)
@@ -103,6 +116,8 @@ struct MailHTML: UIViewRepresentable {
         }
         if coordinator.lastHTML != html {
             coordinator.lastHTML = html
+            view.scrollView.isScrollEnabled = false
+            view.scrollView.bounces = false
             view.loadHTMLString(Self.wrap(html), baseURL: nil)
         }
     }

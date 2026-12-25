@@ -3,6 +3,7 @@ package archive
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1054,41 +1055,79 @@ func (e *Engine) backoffForAttempt(attempt int) time.Duration {
 	return e.retryBackoffs[idx]
 }
 
-func matchesTriageRule(r *db.TriageRule, p *mimeparse.ParsedMessage) bool {
-	if r.MatchFrom == "" && r.MatchTo == "" && r.MatchSubject == "" {
+func matchesTriageRuleFields(
+	r *db.TriageRule,
+	fromText string,
+	from []mimeparse.Address,
+	toText, deliveredTo, xOriginalTo, envelopeTo string,
+	to, cc []mimeparse.Address,
+	subject string,
+) bool {
+	if r == nil {
 		return false
 	}
-	if r.MatchFrom != "" {
-		haystack := strings.ToLower(p.FromText)
-		for _, a := range p.From {
+	mf := strings.TrimSpace(r.MatchFrom)
+	mt := strings.TrimSpace(r.MatchTo)
+	ms := strings.TrimSpace(r.MatchSubject)
+	if mf == "" && mt == "" && ms == "" {
+		return false
+	}
+	if mf != "" {
+		haystack := strings.ToLower(fromText)
+		for _, a := range from {
 			haystack += " " + strings.ToLower(a.Address) + " " + strings.ToLower(a.Name)
 		}
-		if !strings.Contains(haystack, strings.ToLower(r.MatchFrom)) {
+		if !strings.Contains(haystack, strings.ToLower(mf)) {
 			return false
 		}
 	}
-	if r.MatchTo != "" {
-		haystack := strings.ToLower(p.ToText + " " + p.DeliveredTo + " " + p.XOriginalTo + " " + p.EnvelopeTo)
-		for _, a := range p.To {
+	if mt != "" {
+		haystack := strings.ToLower(toText + " " + deliveredTo + " " + xOriginalTo + " " + envelopeTo)
+		for _, a := range to {
 			haystack += " " + strings.ToLower(a.Address) + " " + strings.ToLower(a.Name)
 		}
-		for _, a := range p.CC {
+		for _, a := range cc {
 			haystack += " " + strings.ToLower(a.Address)
 		}
-		if !strings.Contains(haystack, strings.ToLower(r.MatchTo)) {
+		if !strings.Contains(haystack, strings.ToLower(mt)) {
 			return false
 		}
 	}
-	if r.MatchSubject != "" {
-		if !strings.Contains(strings.ToLower(p.Subject), strings.ToLower(r.MatchSubject)) {
+	if ms != "" {
+		if !strings.Contains(strings.ToLower(subject), strings.ToLower(ms)) {
 			return false
 		}
 	}
 	return true
 }
 
-// MatchesTriageRuleMessage evaluates a triage rule against a persisted db.Message using the same
-// case-insensitive substring matching semantics as live ingest.
+func matchesTriageRule(r *db.TriageRule, p *mimeparse.ParsedMessage) bool {
+	if p == nil {
+		return false
+	}
+	return matchesTriageRuleFields(
+		r,
+		p.FromText, p.From,
+		p.ToText, p.DeliveredTo, p.XOriginalTo, p.EnvelopeTo,
+		p.To, p.CC,
+		p.Subject,
+	)
+}
+
+func parseStoredAddresses(rawJSON string) []mimeparse.Address {
+	rawJSON = strings.TrimSpace(rawJSON)
+	if rawJSON == "" || rawJSON == "[]" {
+		return nil
+	}
+	var addrs []mimeparse.Address
+	if err := json.Unmarshal([]byte(rawJSON), &addrs); err != nil {
+		return nil
+	}
+	return addrs
+}
+
+// MatchesTriageRuleMessage evaluates a triage rule against a persisted db.Message by unmarshaling
+// structured address lists and delegating directly to the canonical live-ingest rule matcher.
 func MatchesTriageRuleMessage(r *db.TriageRule, m *db.Message) bool {
 	if r == nil || m == nil {
 		return false
@@ -1096,27 +1135,13 @@ func MatchesTriageRuleMessage(r *db.TriageRule, m *db.Message) bool {
 	if strings.TrimSpace(r.AccountID) != "" && r.AccountID != m.AccountID {
 		return false
 	}
-	if strings.TrimSpace(r.MatchFrom) == "" && strings.TrimSpace(r.MatchTo) == "" && strings.TrimSpace(r.MatchSubject) == "" {
-		return false
-	}
-	if mf := strings.TrimSpace(r.MatchFrom); mf != "" {
-		haystack := strings.ToLower(m.FromText + " " + m.FromJSON)
-		if !strings.Contains(haystack, strings.ToLower(mf)) {
-			return false
-		}
-	}
-	if mt := strings.TrimSpace(r.MatchTo); mt != "" {
-		haystack := strings.ToLower(m.ToText + " " + m.ToJSON + " " + m.CCJSON + " " + m.DeliveredTo + " " + m.XOriginalTo + " " + m.EnvelopeTo)
-		if !strings.Contains(haystack, strings.ToLower(mt)) {
-			return false
-		}
-	}
-	if ms := strings.TrimSpace(r.MatchSubject); ms != "" {
-		if !strings.Contains(strings.ToLower(m.Subject), strings.ToLower(ms)) {
-			return false
-		}
-	}
-	return true
+	return matchesTriageRuleFields(
+		r,
+		m.FromText, parseStoredAddresses(m.FromJSON),
+		m.ToText, m.DeliveredTo, m.XOriginalTo, m.EnvelopeTo,
+		parseStoredAddresses(m.ToJSON), parseStoredAddresses(m.CCJSON),
+		m.Subject,
+	)
 }
 
 func (e *Engine) resolveThreadID(ctx context.Context, accountID string, p *mimeparse.ParsedMessage) string {

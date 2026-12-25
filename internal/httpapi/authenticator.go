@@ -34,11 +34,15 @@ type authenticator struct {
 	pending  *enrollment
 
 	// In-process cache for Web Session Epoch and short-TTL revoked JTI set (LR-10).
-	cacheMu          sync.RWMutex
-	cachedEpoch      string
-	cachedEpochAt    time.Time
-	revokedJTIs      map[string]int64
-	revokedLoadedAt  time.Time
+	// Monotonic generation counters prevent stale DB snapshots read before a logout or
+	// epoch rotation from overwriting newer invalidation state.
+	cacheMu         sync.RWMutex
+	epochGen        uint64
+	cachedEpoch     string
+	cachedEpochAt   time.Time
+	revokedGen      uint64
+	revokedJTIs     map[string]int64
+	revokedLoadedAt time.Time
 }
 
 type factorState struct {
@@ -151,6 +155,7 @@ func (s *Server) initAuthenticator() error {
 func (a *authenticator) currentEpochCached() (string, error) {
 	now := a.now()
 	a.cacheMu.RLock()
+	startGen := a.epochGen
 	if a.cachedEpoch != "" && !a.cachedEpochAt.IsZero() && now.Sub(a.cachedEpochAt) < sessionValidationCacheTTL && !now.Before(a.cachedEpochAt) {
 		ep := a.cachedEpoch
 		a.cacheMu.RUnlock()
@@ -163,23 +168,44 @@ func (a *authenticator) currentEpochCached() (string, error) {
 		return "", err
 	}
 	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	if a.epochGen != startGen {
+		// An epoch rotation happened while our DB read was in flight; discard stale snapshot.
+		if a.cachedEpoch != "" {
+			return a.cachedEpoch, nil
+		}
+		return f.Epoch, nil
+	}
 	a.cachedEpoch = f.Epoch
 	a.cachedEpochAt = now
-	a.cacheMu.Unlock()
 	return f.Epoch, nil
 }
 
 func (a *authenticator) refreshRevokedCache() error {
+	_, err := a.refreshRevokedCacheWithSnapshot()
+	return err
+}
+
+func (a *authenticator) refreshRevokedCacheWithSnapshot() (map[string]int64, error) {
 	now := a.now()
+	a.cacheMu.RLock()
+	startGen := a.revokedGen
+	a.cacheMu.RUnlock()
+
 	list, err := db.ListActiveRevokedSessions(context.Background(), a.db, now)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	if a.revokedGen != startGen {
+		// A concurrent logout/revocation arrived during our DB read; never overwrite
+		// the newer cache state with a stale snapshot.
+		return list, nil
+	}
 	a.revokedJTIs = list
 	a.revokedLoadedAt = now
-	a.cacheMu.Unlock()
-	return nil
+	return list, nil
 }
 
 func (a *authenticator) recordRevoked(jti string, expiresAt time.Time) {
@@ -187,6 +213,7 @@ func (a *authenticator) recordRevoked(jti string, expiresAt time.Time) {
 		return
 	}
 	a.cacheMu.Lock()
+	a.revokedGen++
 	if a.revokedJTIs == nil {
 		a.revokedJTIs = make(map[string]int64)
 	}
@@ -196,24 +223,27 @@ func (a *authenticator) recordRevoked(jti string, expiresAt time.Time) {
 
 func (a *authenticator) isRevokedCached(jti string) (bool, error) {
 	now := a.now()
+	nowUnix := now.UTC().Unix()
 	a.cacheMu.RLock()
 	if a.revokedJTIs != nil && !a.revokedLoadedAt.IsZero() && now.Sub(a.revokedLoadedAt) < sessionValidationCacheTTL && !now.Before(a.revokedLoadedAt) {
 		exp, exists := a.revokedJTIs[jti]
 		a.cacheMu.RUnlock()
-		if exists && exp >= now.UTC().Unix() {
-			return true, nil
-		}
-		return false, nil
+		return exists && exp >= nowUnix, nil
 	}
 	a.cacheMu.RUnlock()
 
-	if err := a.refreshRevokedCache(); err != nil {
+	snapshot, err := a.refreshRevokedCacheWithSnapshot()
+	if err != nil {
 		return false, err
 	}
 	a.cacheMu.RLock()
-	exp, exists := a.revokedJTIs[jti]
+	expCached, inCached := a.revokedJTIs[jti]
 	a.cacheMu.RUnlock()
-	return exists && exp >= now.UTC().Unix(), nil
+	if inCached && expCached >= nowUnix {
+		return true, nil
+	}
+	expSnap, inSnap := snapshot[jti]
+	return inSnap && expSnap >= nowUnix, nil
 }
 
 func (a *authenticator) read() (factorState, error) {
@@ -252,6 +282,7 @@ func (a *authenticator) save(f factorState) error {
 		return errFactor
 	}
 	a.cacheMu.Lock()
+	a.epochGen++
 	a.cachedEpoch = f.Epoch
 	a.cachedEpochAt = a.now()
 	a.cacheMu.Unlock()

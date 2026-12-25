@@ -396,4 +396,4 @@ iOS 客户端登录的第二步，用授权码换取会话。
 认证头：`Authorization: Bearer mh_pat_...`（须含 `read` Scope，校验 `account_scopes`，每次调用均写入 `mcp_audit_logs`）。
 
 - `GET /api/integration/messages/{id}`：返回邮件元数据、完整清洗纯文本、消毒 HTML 与附件清单（含 `sha256`）。未显式授权的工作邮箱返回 `404`；显式授权的工作邮箱强制脱敏返回元数据（`body_redacted: true`，不含正文与附件文件名）。
-- `GET /api/integration/messages/{id}/attachments/{attId}`：流式返回个人邮箱附件原件，附 `X-LetterRoost-SHA256`、`Content-Type`、`Content-Disposition` 与强 `ETag` / `Cache-Control: private, max-age=31536000, immutable`。工作邮箱附件下载一律返回 `403`。
+- `GET /api/integration/messages/{id}/attachments/{attId}`：流式返回个人邮箱附件原件，附 `X-LetterRoost-SHA256`、`Content-Type`、`Content-Disposition` 与强 `ETag` / `Cache-Control: private, no-cache`（每次访问重验鉴权并在未变更时返回 `304`）。工作邮箱附件下载一律返回 `403`。

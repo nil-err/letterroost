@@ -634,7 +634,7 @@ func (s *Server) handleReplayWebhookHistory(w http.ResponseWriter, r *http.Reque
 	}
 
 	since := s.now().UTC().AddDate(0, 0, -days)
-	msgs, err := db.ListRecentMessagesWindow(ctx, s.store.DB(), "", since, 2000)
+	msgs, err := db.ListRecentMessagesForWebhookReplay(ctx, s.store.DB(), eventType, since, 2000)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to scan historical messages")
 		return
@@ -654,12 +654,32 @@ func (s *Server) handleReplayWebhookHistory(w http.ResponseWriter, r *http.Reque
 	matched := 0
 	enqueued := 0
 	dedupSkipped := 0
+	seenKeys := make(map[string]struct{}, len(msgs))
 
 	err = s.store.WithTx(ctx, func(tx *sql.Tx) error {
 		for _, m := range msgs {
 			if enqueued >= limit {
 				break
 			}
+			// Deduplicate replay batch strictly by (message_id, event_type).
+			dedupKey := m.ID + "|" + eventType
+			if _, dup := seenKeys[dedupKey]; dup {
+				continue
+			}
+			seenKeys[dedupKey] = struct{}{}
+
+			// Double-check domain fact invariants inside the transaction.
+			switch eventType {
+			case archive.EventMailReceived:
+				if m.IsSent || m.ReceivedAt.Before(since) {
+					continue
+				}
+			case archive.EventMailArchived:
+				if m.IsSent || m.State != db.StateRemoteRemoved || m.RemoteRemovedAt == nil || m.RemoteRemovedAt.Before(since) {
+					continue
+				}
+			}
+
 			acc := accMap[m.AccountID]
 			if acc == nil {
 				continue
@@ -674,17 +694,29 @@ func (s *Server) handleReplayWebhookHistory(w http.ResponseWriter, r *http.Reque
 			if !archive.SubscriptionMatchesKeywordFields(sub, m.Subject, m.FromText, m.ToText) {
 				continue
 			}
-			folders, ferr := db.ListFoldersForMessage(ctx, tx, m.ID)
+
+			memberships, ferr := db.ListFolderMembershipsForMessage(ctx, tx, m.ID)
 			if ferr != nil {
 				return ferr
 			}
-			folderPaths := make([]string, 0, len(folders))
-			for _, fl := range folders {
-				folderPaths = append(folderPaths, fl.Path)
+			folderPaths := make([]string, 0, len(memberships))
+			recentCollectionPaths := make([]string, 0, len(memberships))
+			for _, mem := range memberships {
+				folderPaths = append(folderPaths, mem.FolderPath)
+				if mem.Kind == db.FolderKindCollection && !mem.CopiedAt.Before(since) {
+					recentCollectionPaths = append(recentCollectionPaths, mem.FolderPath)
+				}
 			}
-			if !archive.SubscriptionMatchesFolders(sub, folderPaths) {
+
+			if eventType == archive.EventMailCollected {
+				// Must actually have been copied into at least one matching collection folder within the window.
+				if len(recentCollectionPaths) == 0 || !archive.SubscriptionMatchesFolders(sub, recentCollectionPaths) {
+					continue
+				}
+			} else if !archive.SubscriptionMatchesFolders(sub, folderPaths) {
 				continue
 			}
+
 			matched++
 			atts, aerr := db.ListAttachmentsByMessage(ctx, tx, m.ID)
 			if aerr != nil {
