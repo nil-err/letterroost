@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type Config struct {
 	AdminPasswordHash       string
 	AdminTOTPSecret         string
 	PublicBaseURL           string
+	TrustedProxies          []netip.Prefix
 	StaticFS                fs.FS
 	Logger                  *slog.Logger
 	Clock                   func() time.Time
@@ -156,7 +158,7 @@ func NewServer(
 			return nil, err
 		}
 	}
-	csrf := auth.CSRFMiddleware(cfg.PublicBaseURL)
+	csrf := auth.CSRFMiddlewareWithProxies(cfg.TrustedProxies, cfg.PublicBaseURL)
 	csrfProtected := csrf(s.mux)
 	// Mount /mcp outside browser CSRF middleware (authenticates strictly via Bearer Scoped PAT, zero cookies).
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -402,15 +404,12 @@ func decodeJSONBody(r *http.Request, dst any) error {
 	return nil
 }
 
-func effectiveRequestOrigin(r *http.Request) string {
+func (s *Server) effectiveRequestOrigin(r *http.Request) string {
 	scheme := "http"
-	if auth.IsHTTPSRequest(r) {
+	if auth.IsHTTPSRequestFrom(r, s.cfg.TrustedProxies...) {
 		scheme = "https"
 	}
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if host != "" {
-		host = strings.TrimSpace(strings.Split(host, ",")[0])
-	}
+	host := auth.TrustedForwardedHost(r, s.cfg.TrustedProxies...)
 	if host == "" {
 		host = r.Host
 	}

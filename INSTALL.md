@@ -40,7 +40,7 @@ export MAILHUB_ADMIN_PASSWORD_HASH MAILHUB_MASTER_KEY
 
 另开终端在相同目录运行 `./mailhub healthcheck`，访问 http://127.0.0.1:8080/ 并以默认用户 `admin` 登录。试用实例仅导入合成数据。停止后关闭试用 shell。上述密钥随 shell 退出而丢失。
 
-长期实例须在首次启动前生成并在密钥管理器中保存独立的主密钥、管理员密码哈希和已配置的其他秘密。每次启动从相同的私密环境注入，勿重复运行随机生成步骤。主密钥遗失会导致已加密的账号凭据无法解密。请参阅[安全说明](SECURITY.md)。
+长期实例须在首次启动前生成并在密钥管理器中保存独立的主密钥、管理员密码哈希和已配置的其他秘密。每次启动从相同的私密环境注入，勿重复运行随机生成步骤。主密钥遗失会导致已加密的账号凭据无法解密。Webhook 默认禁止投递至私网/回环地址（与安全说明一致）；仅当明确需要推送至受信任本机或内网 Webhook 服务时，显式设置 `MAILHUB_WEBHOOK_ALLOW_PRIVATE=true`（云元数据地址 `169.254.169.254`、`100.100.100.200`、`fd00:ec2::254` 仍永久封禁）。当反向代理不在本机回环地址（如 Docker 桥接网络）时，显式设置 `MAILHUB_TRUSTED_PROXIES`（如 `172.17.0.1/32`）以授权 `X-Forwarded-Host`/`X-Forwarded-Proto`。请参阅[安全说明](SECURITY.md)。
 
 ## Web 两步验证
 
@@ -70,7 +70,7 @@ mkdir backup
 cp -a trial-data/archive trial-data/collections trial-data/drafts backup/
 ```
 
-2. 确认输出含 `integrity=ok`。v0.2.1 起，`backup-db --output` 默认拒绝已有目标。确认需要替换已有普通文件时，再显式传入 `--overwrite`。快照只包含 SQLite。核验所有文件数量、大小与 SHA-256，另存运行版本、配置和加密保护的密钥备份。保留原实例。
+2. 确认输出含 `integrity=ok`。v0.2.1 起，`backup-db --output` 默认拒绝已有目标。确认需要替换已有普通文件时，再显式传入 `--overwrite`。若需将轮转快照写到热盘之外的目录并控制保留份数，可传入 `--out-dir`（或环境变量 `MAILHUB_BACKUP_DIR`）与 `--keep`（或环境变量 `MAILHUB_BACKUP_KEEP`，支持 `1` 及以上；默认写入 `<data-dir>/db/snapshots` 保留 3 份）。快照只包含 SQLite，备份完成后会顺带执行一次 `wal_checkpoint(TRUNCATE)` 释放 WAL 空间。升级历史数据后如需为纯 HTML 邮件回填全文搜索索引，可运行幂等维护命令 `./mailhub reindex-fts --data-dir ./trial-data`（支持 `--dry-run` 预检）。核验所有文件数量、大小与 SHA-256，另存运行版本、配置和加密保护的密钥备份。保留原实例。
 3. 在隔离、禁止外联的环境恢复到空目录，不带入旧数据库的 WAL 或 SHM 文件。注入匹配的配置及密钥。**有实验设备的 v6 及更新版本恢复副本必须在验密后、启动前执行下方实验设备失效步骤。v7 及更新版本且已初始化验证器状态（由服务启动过至少一次）的恢复副本必须在启动前执行 `revoke-sessions`；v6 及以前快照尚无 `web_authenticator` 表，跳过 `revoke-sessions` 直接用新版启动（首次启动会自动迁移并生成新会话纪元）**，见[会话失效](#会话失效)。
 
 ```sh

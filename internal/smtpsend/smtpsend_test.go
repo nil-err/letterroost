@@ -1605,8 +1605,13 @@ func TestHTMLOnlyReplyAndForwardPreservesFullBodyOver500Chars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IngestLocal html-only: %v", err)
 	}
-	if ing.Message.TextBody != "" {
-		t.Fatalf("expected HTML-only email to have empty TextBody, got %q", ing.Message.TextBody)
+	if ing.Message.TextBody == "" || !strings.Contains(ing.Message.TextBody, tailMarker) {
+		t.Fatalf("expected HTML-only email to backfill searchable TextBody containing %q, got %q", tailMarker, ing.Message.TextBody)
+	}
+	for _, forbidden := range []string{"SECRET_SCRIPT_LEAK", "secret-css", "Hidden Title", "hidden html comment"} {
+		if strings.Contains(ing.Message.TextBody, forbidden) {
+			t.Fatalf("HTML-only backfilled TextBody leaked %q: %q", forbidden, ing.Message.TextBody)
+		}
 	}
 	if len([]rune(ing.Message.Snippet)) > 240 {
 		t.Fatalf("expected Snippet to be <= 240 runes, got %d", len([]rune(ing.Message.Snippet)))
@@ -1616,24 +1621,32 @@ func TestHTMLOnlyReplyAndForwardPreservesFullBodyOver500Chars(t *testing.T) {
 	}
 
 	// Verify BOTH forward and reply preserve complete text (>500 chars) including tailMarker,
-	// with scripts/styles stripped and HTML entities decoded.
-	for _, mode := range []string{db.DraftModeForward, db.DraftModeReply} {
-		cc, err := BuildComposeContext(ctx, store, storageMgr, ing.Message.ID, mode)
-		if err != nil {
-			t.Fatalf("BuildComposeContext(%s): %v", mode, err)
+	// with scripts/styles stripped and HTML entities decoded, both with backfilled TextBody
+	// and when reading a legacy historical row whose text_body column is empty.
+	for _, clearTextBody := range []bool{false, true} {
+		if clearTextBody {
+			if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET text_body = '' WHERE id = ?`, ing.Message.ID); err != nil {
+				t.Fatalf("clear legacy text_body: %v", err)
+			}
 		}
-		if len(cc.TextBody) < 550 {
-			t.Fatalf("mode=%s: expected full body (>550 chars), got len=%d:\n%s", mode, len(cc.TextBody), cc.TextBody)
-		}
-		if !strings.Contains(cc.TextBody, tailMarker) {
-			t.Fatalf("mode=%s: missing tail marker %q (body appears truncated):\n%s", mode, tailMarker, cc.TextBody)
-		}
-		if !strings.Contains(cc.TextBody, "<brackets> & non breaking space.") {
-			t.Fatalf("mode=%s: expected decoded HTML entities, got:\n%s", mode, cc.TextBody)
-		}
-		for _, forbidden := range []string{"SECRET_SCRIPT_LEAK", "secret-css", "Hidden Title", "hidden html comment"} {
-			if strings.Contains(cc.TextBody, forbidden) {
-				t.Fatalf("mode=%s: forbidden non-content token %q leaked into body:\n%s", mode, forbidden, cc.TextBody)
+		for _, mode := range []string{db.DraftModeForward, db.DraftModeReply} {
+			cc, err := BuildComposeContext(ctx, store, storageMgr, ing.Message.ID, mode)
+			if err != nil {
+				t.Fatalf("clearTextBody=%v mode=%s BuildComposeContext: %v", clearTextBody, mode, err)
+			}
+			if len(cc.TextBody) < 550 {
+				t.Fatalf("clearTextBody=%v mode=%s: expected full body (>550 chars), got len=%d:\n%s", clearTextBody, mode, len(cc.TextBody), cc.TextBody)
+			}
+			if !strings.Contains(cc.TextBody, tailMarker) {
+				t.Fatalf("clearTextBody=%v mode=%s: missing tail marker %q (body appears truncated):\n%s", clearTextBody, mode, tailMarker, cc.TextBody)
+			}
+			if !strings.Contains(cc.TextBody, "<brackets> & non breaking space.") {
+				t.Fatalf("clearTextBody=%v mode=%s: expected decoded HTML entities, got:\n%s", clearTextBody, mode, cc.TextBody)
+			}
+			for _, forbidden := range []string{"SECRET_SCRIPT_LEAK", "secret-css", "Hidden Title", "hidden html comment"} {
+				if strings.Contains(cc.TextBody, forbidden) {
+					t.Fatalf("clearTextBody=%v mode=%s: forbidden non-content token %q leaked into body:\n%s", clearTextBody, mode, forbidden, cc.TextBody)
+				}
 			}
 		}
 	}

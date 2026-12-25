@@ -359,4 +359,22 @@ func TestMicrosoftOAuthAutoRefreshAndFailureAuthErrorOutbox(t *testing.T) {
 	if deliveries[0].AccountID != acc.ID || !strings.Contains(deliveries[0].PayloadJSON, "invalid_grant") {
 		t.Fatalf("unexpected outbox payload: %+v", deliveries[0])
 	}
+
+	// Repeat refresh failures while still in auth_error within 24h must NOT create push storms.
+	now = now.Add(5 * time.Minute)
+	if _, _, err := mgr.EnsureAccessToken(ctx, acc.ID); !errors.Is(err, ErrRefreshFailed) {
+		t.Fatalf("expected repeat ErrRefreshFailed, got %v", err)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+		t.Fatalf("expected repeat auth_error within 24h to be deduplicated, got %d", len(dels))
+	}
+
+	// Once 24h has elapsed since last alert, allow a single reminder alert.
+	now = now.Add(24 * time.Hour)
+	if _, _, err := mgr.EnsureAccessToken(ctx, acc.ID); !errors.Is(err, ErrRefreshFailed) {
+		t.Fatalf("expected ErrRefreshFailed after 24h, got %v", err)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 2 {
+		t.Fatalf("expected reminder alert after 24h cooldown, got %d", len(dels))
+	}
 }

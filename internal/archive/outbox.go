@@ -18,7 +18,53 @@ const (
 	EventMailCollected    = "mail.collected"
 	EventMailSent         = "mail.sent"
 	EventAccountAuthError = "account.auth_error"
+
+	// DefaultAuthErrorAlertCooldown suppresses repeat account.auth_error Outbox alerts
+	// while an account remains continuously in auth_error.
+	DefaultAuthErrorAlertCooldown = 24 * time.Hour
 )
+
+// RecordAccountAuthErrorTx marks accountID as auth_error with reason inside q and enqueues an
+// account.auth_error Outbox alert only when transitioning from a non-auth_error status or when
+// at least cooldown has elapsed since the last account.auth_error alert for this account.
+func RecordAccountAuthErrorTx(
+	ctx context.Context,
+	q db.DBTX,
+	accountID string,
+	reason string,
+	now time.Time,
+	cooldown time.Duration,
+) (bool, error) {
+	acc, err := db.GetAccountByID(ctx, q, accountID)
+	if err != nil {
+		return false, err
+	}
+	wasAuthError := strings.EqualFold(strings.TrimSpace(acc.SyncStatus), "auth_error")
+	if err := db.UpdateAccountStatus(ctx, q, acc.ID, "auth_error", reason); err != nil {
+		return false, err
+	}
+
+	shouldAlert := !wasAuthError
+	if wasAuthError {
+		if cooldown <= 0 {
+			cooldown = DefaultAuthErrorAlertCooldown
+		}
+		lastAlertAt, err := db.LastAccountWebhookDeliveryTime(ctx, q, EventAccountAuthError, acc.ID)
+		if err != nil {
+			return false, err
+		}
+		if lastAlertAt == nil || !now.UTC().Before(lastAlertAt.Add(cooldown)) {
+			shouldAlert = true
+		}
+	}
+	if !shouldAlert {
+		return false, nil
+	}
+	if err := EnqueueAccountAuthErrorTx(ctx, q, acc, reason, now.UTC()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 type webhookAccountEventPayload struct {
 	EventID    string                `json:"event_id"`

@@ -24,6 +24,7 @@ import (
 	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
+	"github.com/nil-err/letterroost/internal/webhook"
 )
 
 type capturedSend struct {
@@ -110,12 +111,14 @@ func newComposeTestHarness(t *testing.T, maxAttBytes int64) *composeTestHarness 
 	sender := smtpsend.NewService(store, storageMgr, engine, dialer, smtpsend.NewCredentialResolver(cipher, nil),
 		smtpsend.WithClock(func() time.Time { return now }))
 
+	allowPrivate := true
 	apiSrv, err := NewServer(store, storageMgr, cipher, engine, nil, nil, sessions, limiter, Config{
 		AdminUser:               "admin",
 		AdminPasswordHash:       passHash,
 		AdminTOTPSecret:         totpSecret,
 		Clock:                   func() time.Time { return now },
 		Sender:                  sender,
+		WebhookWorker:           webhook.NewWorker(store, cipher, webhook.Config{Clock: func() time.Time { return now }, AllowPrivateNetworks: &allowPrivate}),
 		MaxDraftAttachmentBytes: maxAttBytes,
 	})
 	if err != nil {

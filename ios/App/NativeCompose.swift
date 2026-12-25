@@ -8,8 +8,16 @@ private struct ComposeAccount: Decodable, Identifiable {
         let is_default: Bool
     }
     let id, name, email, sync_status: String
+    let sensitivity: String?
+    let allow_custom_from: Bool?
+    let allowed_from_domains: [String]?
     let identities: [Identity]?
     let has_credentials: Bool
+
+    var isWork: Bool { sensitivity == "work" }
+    var allowsCustomFrom: Bool { allow_custom_from == true }
+    var allowedDomains: [String] { allowed_from_domains ?? [] }
+    var menuSectionTitle: String { (name.isEmpty ? email : name) + (isWork ? "（工作邮箱）" : "") }
 
     var senders: [Identity] {
         var result = identities ?? []
@@ -17,6 +25,19 @@ private struct ComposeAccount: Decodable, Identifiable {
             result.insert(Identity(id: "primary", email: email, display_name: "", reply_to: "", is_default: false), at: 0)
         }
         return result
+    }
+
+    func allowsSenderAddress(_ address: String) -> Bool {
+        let clean = address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return false }
+        if senders.contains(where: { $0.email.lowercased() == clean }) { return true }
+        guard allowsCustomFrom else { return false }
+        let parts = clean.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+        let domain = String(parts[1])
+        let allowed = allowedDomains.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        if allowed.isEmpty { return false }
+        return allowed.contains(domain)
     }
 }
 
@@ -55,6 +76,11 @@ private struct ComposeFields: Equatable {
     var bcc = ""
     var subject = ""
     var text = ""
+    var mode = "compose"
+    var inReplyTo = ""
+    var references = [String]()
+    var replyToMessageId = ""
+    var forwardSourceMessageId = ""
 
     var hasContent: Bool {
         [to, cc, bcc, subject, text].contains { !$0.isEmpty }
@@ -90,14 +116,19 @@ private struct ComposeFields: Equatable {
             }
             return Self.split(line)
         }
+        let effectiveMode = original?.mode ?? (mode.isEmpty ? "compose" : mode)
+        let effectiveInReplyTo = original?.in_reply_to ?? inReplyTo
+        let effectiveReferences = original?.references ?? references
+        let effectiveReplyToMessageID = original?.reply_to_message_id ?? replyToMessageId
+        let effectiveForwardSourceID = original?.forward_source_message_id ?? forwardSourceMessageId
         let fields: [String: Any] = [
             "account_id": account, "from_address": from, "from_name": name, "reply_to": replyTo,
             "to": addresses(to, original?.to), "cc": addresses(cc, original?.cc),
             "bcc": addresses(bcc, original?.bcc),
-            "subject": subject, "text_body": text, "mode": original?.mode ?? "compose",
-            "in_reply_to": original?.in_reply_to ?? "", "references": original?.references ?? [],
-            "reply_to_message_id": original?.reply_to_message_id ?? "",
-            "forward_source_message_id": original?.forward_source_message_id ?? ""
+            "subject": subject, "text_body": text, "mode": effectiveMode,
+            "in_reply_to": effectiveInReplyTo, "references": effectiveReferences,
+            "reply_to_message_id": effectiveReplyToMessageID,
+            "forward_source_message_id": effectiveForwardSourceID
         ]
         return try JSONSerialization.data(withJSONObject: fields)
     }
@@ -113,6 +144,9 @@ struct NativeCompose: View {
     @Environment(\.dismiss) private var dismiss
     private let session: WebSession
     private let preferredID: String
+    private let preferredFrom: String
+    private let preferredFromName: String
+    private let preferredReplyTo: String
     @State private var fields: ComposeFields
     @State private var saved = ComposeFields()
     @State private var accounts = [ComposeAccount]()
@@ -128,22 +162,83 @@ struct NativeCompose: View {
     @State private var sent = false
     @State private var completed = false
 
-    init(session: WebSession, accountID: String, to: String, subject: String, bodyText: String) {
+    init(session: WebSession, seed: MailDraftSeed) {
         self.session = session
-        preferredID = accountID
-        _fields = State(initialValue: ComposeFields(to: to, subject: subject, text: bodyText))
+        preferredID = seed.account
+        preferredFrom = seed.from.trimmingCharacters(in: .whitespacesAndNewlines)
+        preferredFromName = seed.fromName.trimmingCharacters(in: .whitespacesAndNewlines)
+        preferredReplyTo = seed.replyTo.trimmingCharacters(in: .whitespacesAndNewlines)
+        _fields = State(initialValue: ComposeFields(
+            to: seed.to,
+            cc: seed.cc,
+            subject: seed.subject,
+            text: seed.body,
+            mode: seed.mode.isEmpty ? "compose" : seed.mode,
+            inReplyTo: seed.inReplyTo,
+            references: seed.references,
+            replyToMessageId: seed.replyToMessageId,
+            forwardSourceMessageId: seed.forwardSourceMessageId
+        ))
+        _showCopies = State(initialValue: !seed.cc.isEmpty)
     }
 
     private var dirty: Bool { draft == nil ? fields.hasContent : fields != saved }
     private var busy: Bool { progress != nil || completed }
-    private var canSave: Bool { !fields.account.isEmpty && !fields.from.isEmpty }
+    private var canSave: Bool { !fields.account.isEmpty && !fields.from.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var account: ComposeAccount? { accounts.first { $0.id == fields.account } }
+    private var isWorkAccount: Bool { account?.isWork == true }
+    private var workAccountLabel: String {
+        guard let name = account?.name, !name.isEmpty else { return fields.from }
+        return name
+    }
+    private var sendConfirmationMessage: String {
+        let prefix = isWorkAccount ? "【工作邮箱外发】请再次核对收件人与内容，避免敏感信息外泄。\n" : ""
+        let subject = fields.subject.isEmpty ? "无主题" : fields.subject
+        let recipients = fields.recipients.joined(separator: "、")
+        let attachmentCount = draft?.attachments.count ?? 0
+        return "\(prefix)发件人　\(fields.from)\n主题　\(subject)\n收件地址　\(recipients)\n附件　\(attachmentCount) 个"
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                if isWorkAccount {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("正在使用工作邮箱外发")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.red)
+                                Text("当前账号（\(workAccountLabel)）为工作邮箱，请仔细核对收件人与正文内容，避免敏感信息外泄。")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .listRowBackground(Color.red.opacity(0.1))
+                    }
+                }
                 Section {
                     sender
+                    if let account, account.allowsCustomFrom {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("别名").foregroundStyle(.secondary)
+                                TextField("自定义发件地址", text: $fields.from)
+                                    .keyboardType(.emailAddress)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                            if !account.allowedDomains.isEmpty {
+                                Text("允许域名：\(account.allowedDomains.joined(separator: ", "))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     HStack(alignment: .firstTextBaseline) {
                         recipient("收件人", $fields.to)
                         Button {
@@ -217,11 +312,16 @@ struct NativeCompose: View {
                 Button(draft == nil ? "放弃邮件" : "放弃未保存的修改", role: .destructive) { dismiss() }
                 Button("继续编辑", role: .cancel) {}
             }
-            .confirmationDialog("确认发送邮件？", isPresented: $confirmingSend, titleVisibility: .visible) {
-                Button("发送") { perform("正在发送") { try await send() } }
+            .confirmationDialog(isWorkAccount ? "警告：确认使用工作邮箱外发？" : "确认发送邮件？",
+                                isPresented: $confirmingSend, titleVisibility: .visible) {
+                if isWorkAccount {
+                    Button("确认以工作邮箱发送", role: .destructive) { perform("正在发送") { try await send() } }
+                } else {
+                    Button("发送") { perform("正在发送") { try await send() } }
+                }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("发件人　\(fields.from)\n主题　\(fields.subject.isEmpty ? "无主题" : fields.subject)\n收件地址　\(fields.recipients.joined(separator: "、"))\n附件　\(draft?.attachments.count ?? 0) 个")
+                Text(sendConfirmationMessage)
             }
             .alert("未能完成操作", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
                 Button("好", role: .cancel) {}
@@ -246,10 +346,17 @@ struct NativeCompose: View {
                     problem = "请检查收件地址，多个邮箱请用逗号分隔。"
                     return
                 }
+                if let account, !account.allowsSenderAddress(fields.from) {
+                    problem = "发件地址不在当前账号允许的发件身份或别名域名范围内。"
+                    return
+                }
                 confirmingSend = true
             } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.title2)
-            }.accessibilityLabel("发送").disabled(!canSave || busy)
+            }
+            .tint(isWorkAccount ? .red : .accentColor)
+            .accessibilityLabel(isWorkAccount ? "以工作邮箱发送" : "发送")
+            .disabled(!canSave || busy)
         }
         ToolbarItemGroup(placement: .bottomBar) {
             Button {
@@ -279,10 +386,10 @@ struct NativeCompose: View {
         } else {
             Menu {
                 ForEach(accounts) { item in
-                    Section(item.name.isEmpty ? item.email : item.name) {
+                    Section(item.menuSectionTitle) {
                         ForEach(item.senders) { identity in
                             Button { select(item, identity) } label: {
-                                if item.id == fields.account && identity.email == fields.from {
+                                if item.id == fields.account && identity.email.lowercased() == fields.from.lowercased() {
                                     Label(identity.email, systemImage: "checkmark")
                                 } else {
                                     Text(identity.email)
@@ -296,8 +403,20 @@ struct NativeCompose: View {
                     Text("发件人").foregroundStyle(.secondary)
                     VStack(alignment: .leading) {
                         Text(fields.from.isEmpty ? "选择发件账号" : fields.from).lineLimit(1).minimumScaleFactor(0.7)
-                        if let account, !account.name.isEmpty {
-                            Text(account.name).font(.caption).foregroundStyle(.secondary)
+                        if let account {
+                            HStack(spacing: 4) {
+                                if !account.name.isEmpty {
+                                    Text(account.name).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if account.isWork {
+                                    Text("工作邮箱")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.red.opacity(0.12), in: Capsule())
+                                }
+                            }
                         }
                     }
                     Spacer()
@@ -373,8 +492,20 @@ struct NativeCompose: View {
             guard !accounts.isEmpty else { throw ComposeProblem("暂无发件账号，请先在网页端添加邮箱。") }
             let selected = accounts.first { $0.id == preferredID }
                 ?? (preferredID.isEmpty ? accounts.first { $0.has_credentials && $0.sync_status != "disabled" } ?? accounts.first : nil)
-            if let selected, let identity = selected.senders.first(where: { $0.is_default }) ?? selected.senders.first {
-                select(selected, identity)
+            if let selected {
+                if !preferredFrom.isEmpty,
+                   let matched = selected.senders.first(where: { $0.email.lowercased() == preferredFrom.lowercased() }) {
+                    select(selected, matched)
+                    if fields.name.isEmpty && !preferredFromName.isEmpty { fields.name = preferredFromName }
+                    if fields.replyTo.isEmpty && !preferredReplyTo.isEmpty { fields.replyTo = preferredReplyTo }
+                } else if !preferredFrom.isEmpty && selected.allowsSenderAddress(preferredFrom) {
+                    fields.account = selected.id
+                    fields.from = preferredFrom
+                    fields.name = preferredFromName
+                    fields.replyTo = preferredReplyTo
+                } else if let identity = selected.senders.first(where: { $0.is_default }) ?? selected.senders.first {
+                    select(selected, identity)
+                }
             }
         } catch { problem = error.localizedDescription }
     }
@@ -392,7 +523,10 @@ struct NativeCompose: View {
                                replyTo: item.reply_to, to: item.to.map(\.formatted).joined(separator: ", "),
                                cc: item.cc.map(\.formatted).joined(separator: ", "),
                                bcc: item.bcc.map(\.formatted).joined(separator: ", "),
-                               subject: item.subject, text: item.text_body)
+                               subject: item.subject, text: item.text_body, mode: item.mode,
+                               inReplyTo: item.in_reply_to, references: item.references,
+                               replyToMessageId: item.reply_to_message_id,
+                               forwardSourceMessageId: item.forward_source_message_id)
         saved = fields
         showCopies = !item.cc.isEmpty || !item.bcc.isEmpty
         showingDrafts = false

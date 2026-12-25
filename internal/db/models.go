@@ -489,3 +489,13 @@ type DateReparseCandidate struct {
 	DateUTCRaw     string
 	ParseWarning   string
 }
+
+// FTSBackfillCandidate holds the fields required to verify an archived .eml and backfill
+// searchable plain text for historical HTML-only messages.
+type FTSBackfillCandidate struct {
+	ID             string
+	ArchiveRelPath string
+	ContentSHA256  string
+	RawSize        int64
+	Snippet        string
+}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,14 +32,24 @@ func runBackupDB(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	dataDir := strings.TrimSpace(os.Getenv("MAILHUB_DATA_DIR"))
+	outDir := strings.TrimSpace(os.Getenv("MAILHUB_BACKUP_DIR"))
 	var outputPath string
 	var overwrite bool
 	keep := db.DefaultSnapshotKeep
+	if rawKeep := strings.TrimSpace(os.Getenv("MAILHUB_BACKUP_KEEP")); rawKeep != "" {
+		parsedKeep, err := strconv.Atoi(rawKeep)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: invalid MAILHUB_BACKUP_KEEP=%q (must be integer >= 1)\n", rawKeep)
+			return 2
+		}
+		keep = parsedKeep
+	}
 
 	fs.StringVar(&dataDir, "data-dir", dataDir, "Path to LetterRoost data directory (env MAILHUB_DATA_DIR)")
-	fs.StringVar(&outputPath, "output", "", "Optional explicit output path for the SQLite snapshot")
+	fs.StringVar(&outputPath, "output", "", "Optional explicit output file path for the SQLite snapshot")
+	fs.StringVar(&outDir, "out-dir", outDir, "Optional directory for managed rotating snapshots (env MAILHUB_BACKUP_DIR; default <data-dir>/db/snapshots)")
 	fs.BoolVar(&overwrite, "overwrite", false, "Allow replacing an existing regular file specified by --output")
-	fs.IntVar(&keep, "keep", keep, "Number of recent managed snapshots to retain in db/snapshots (when --output is omitted)")
+	fs.IntVar(&keep, "keep", keep, "Number of recent managed snapshots to retain (env MAILHUB_BACKUP_KEEP; default 3, supports >= 1)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -47,13 +58,29 @@ func runBackupDB(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
+	var outputFlagSet, outDirFlagSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "output" {
+			outputFlagSet = true
+		}
+		if f.Name == "out-dir" {
+			outDirFlagSet = true
+		}
+	})
+	if outputFlagSet && outDirFlagSet {
+		fmt.Fprintln(stderr, "error: --output and --out-dir are mutually exclusive")
+		return 2
+	}
+	if outputFlagSet && !outDirFlagSet {
+		outDir = ""
+	}
 	if strings.TrimSpace(dataDir) == "" {
 		fmt.Fprintln(stderr, "error: --data-dir (or MAILHUB_DATA_DIR) is required")
 		fs.Usage()
 		return 2
 	}
 	if keep < 1 {
-		fmt.Fprintf(stderr, "error: --keep must be >= 1 (got %d)\n", keep)
+		fmt.Fprintf(stderr, "error: --keep (or MAILHUB_BACKUP_KEEP) must be >= 1 (got %d)\n", keep)
 		return 2
 	}
 
@@ -65,6 +92,7 @@ func runBackupDB(args []string, stdout, stderr io.Writer) int {
 	res, err := db.BackupDatabase(context.Background(), db.BackupOptions{
 		DataDir:    dataDir,
 		OutputPath: outputPath,
+		OutputDir:  outDir,
 		Overwrite:  overwrite,
 		Keep:       keep,
 	})
@@ -566,5 +594,169 @@ func reparseDates(ctx context.Context, dataDir string, dryRun bool) (*reparseDat
 		}
 		report.Updated = len(planned)
 	}
+	return report, nil
+}
+
+type ftsBackfillPlan struct {
+	MessageID string
+	TextBody  string
+	Snippet   string
+}
+
+type reindexFTSReport struct {
+	DryRun     bool
+	Candidates int
+	Updated    int
+	Unchanged  int
+	FTSRebuilt bool
+	Failures   []string
+}
+
+func runReindexFTS(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("reindex-fts", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dataDir := strings.TrimSpace(os.Getenv("MAILHUB_DATA_DIR"))
+	var dryRun bool
+
+	fs.StringVar(&dataDir, "data-dir", dataDir, "Path to LetterRoost data directory (env MAILHUB_DATA_DIR)")
+	fs.BoolVar(&dryRun, "dry-run", false, "Verify archive .eml files and preview HTML-only backfill count without modifying SQLite")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "error: unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+	if strings.TrimSpace(dataDir) == "" {
+		fmt.Fprintln(stderr, "error: --data-dir (or MAILHUB_DATA_DIR) is required")
+		fs.Usage()
+		return 2
+	}
+
+	report, err := reindexFTS(context.Background(), dataDir, dryRun)
+	if err != nil {
+		fmt.Fprintf(stderr, "reindex-fts failed: %v\n", err)
+		return 1
+	}
+
+	mode := "LIVE"
+	if report.DryRun {
+		mode = "DRY-RUN"
+	}
+	fmt.Fprintf(stdout, "mailhub reindex-fts [%s] completed: candidates=%d updated=%d unchanged=%d fts_rebuilt=%v failed=%d\n",
+		mode, report.Candidates, report.Updated, report.Unchanged, report.FTSRebuilt, len(report.Failures))
+
+	if len(report.Failures) > 0 {
+		for _, msg := range report.Failures {
+			fmt.Fprintf(stderr, "  ERROR: %s\n", msg)
+		}
+		return 1
+	}
+	return 0
+}
+
+func reindexFTS(ctx context.Context, dataDir string, dryRun bool) (*reindexFTSReport, error) {
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve data-dir: %w", err)
+	}
+	dbPath, err := resolveExistingSQLiteDB(absData)
+	if err != nil {
+		return nil, err
+	}
+
+	var store *db.Store
+	if dryRun {
+		store, err = db.OpenReadOnly(ctx, dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite read-only: %w", err)
+		}
+	} else {
+		store, err = db.Open(ctx, dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite: %w", err)
+		}
+	}
+	defer store.Close()
+
+	if err := db.CheckIntegrity(ctx, store.DB()); err != nil {
+		return nil, err
+	}
+
+	inspector, err := storage.NewReadOnlyInspector(absData)
+	if err != nil {
+		return nil, fmt.Errorf("open read-only storage inspector: %w", err)
+	}
+	defer inspector.Close()
+
+	candidates, err := db.ListHTMLOnlyBackfillCandidates(ctx, store.DB())
+	if err != nil {
+		return nil, err
+	}
+
+	report := &reindexFTSReport{
+		DryRun:     dryRun,
+		Candidates: len(candidates),
+	}
+
+	var planned []ftsBackfillPlan
+	for _, cand := range candidates {
+		f, err := inspector.OpenVerifiedArchive(cand.ArchiveRelPath, cand.ContentSHA256, cand.RawSize)
+		if err != nil {
+			report.Failures = append(report.Failures,
+				fmt.Sprintf("message=%s archive=%q verification failed: %v", cand.ID, cand.ArchiveRelPath, err))
+			continue
+		}
+		parsed := mimeparse.Parse(f)
+		_ = f.Close()
+
+		textBody := strings.TrimSpace(parsed.TextBody)
+		if textBody == "" {
+			report.Unchanged++
+			continue
+		}
+		planned = append(planned, ftsBackfillPlan{
+			MessageID: cand.ID,
+			TextBody:  textBody,
+			Snippet:   parsed.Snippet,
+		})
+	}
+
+	if dryRun {
+		report.Updated = len(planned)
+		return report, nil
+	}
+
+	const batchSize = 100
+	now := time.Now().UTC()
+	for start := 0; start < len(planned); start += batchSize {
+		end := start + batchSize
+		if end > len(planned) {
+			end = len(planned)
+		}
+		batch := planned[start:end]
+		err := store.WithTx(ctx, func(tx *sql.Tx) error {
+			for _, item := range batch {
+				if err := db.UpdateMessageTextBodyAndSnippet(ctx, tx, item.MessageID, item.TextBody, item.Snippet, now); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		report.Updated += len(batch)
+	}
+
+	if err := db.RebuildMessagesFTS(ctx, store.DB()); err != nil {
+		return nil, err
+	}
+	report.FTSRebuilt = true
+
+	// Best-effort WAL truncation after FTS rebuild to keep -wal compact.
+	_, _ = store.CheckpointTruncate(ctx)
 	return report, nil
 }

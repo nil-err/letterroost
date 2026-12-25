@@ -82,6 +82,64 @@ func TestCLIBackupDB(t *testing.T) {
 	}
 }
 
+func TestCLIBackupDBOutDirAndEnvVars(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "mailhub.sqlite"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	envOutDir := filepath.Join(t.TempDir(), "env-backups")
+	t.Setenv("MAILHUB_DATA_DIR", dataDir)
+	t.Setenv("MAILHUB_BACKUP_DIR", envOutDir)
+	t.Setenv("MAILHUB_BACKUP_KEEP", "1")
+
+	var out, errOut bytes.Buffer
+	for i := 0; i < 2; i++ {
+		out.Reset()
+		errOut.Reset()
+		if code := run([]string{"backup-db"}, &out, &errOut); code != 0 {
+			t.Fatalf("backup-db env run #%d exit=%d stderr=%s", i, code, errOut.String())
+		}
+		if !strings.Contains(out.String(), envOutDir) || !strings.Contains(out.String(), "integrity=ok") {
+			t.Fatalf("unexpected stdout: %q", out.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	snaps, err := os.ReadDir(envOutDir)
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("expected exactly 1 retained snapshot with MAILHUB_BACKUP_KEEP=1, got len=%d err=%v", len(snaps), err)
+	}
+
+	// Explicit --output overrides MAILHUB_BACKUP_DIR env cleanly.
+	explicitFile := filepath.Join(t.TempDir(), "explicit.sqlite")
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"backup-db", "--output", explicitFile}, &out, &errOut); code != 0 {
+		t.Fatalf("backup-db --output with MAILHUB_BACKUP_DIR env failed exit=%d stderr=%s", code, errOut.String())
+	}
+	if err := db.VerifySnapshotReadOnly(ctx, explicitFile); err != nil {
+		t.Fatalf("VerifySnapshotReadOnly explicit: %v", err)
+	}
+
+	// Explicit --output + --out-dir together must fail with exit 2.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"backup-db", "--output", explicitFile, "--out-dir", envOutDir}, &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 when both --output and --out-dir are passed, got %d", code)
+	}
+
+	// Invalid MAILHUB_BACKUP_KEEP must fail with exit 2.
+	t.Setenv("MAILHUB_BACKUP_KEEP", "notanint")
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"backup-db"}, &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 for invalid MAILHUB_BACKUP_KEEP, got %d", code)
+	}
+}
+
 func TestCLIBackupDBRefusesExistingOutputUnlessOverwrite(t *testing.T) {
 	t.Setenv("MAILHUB_DATA_DIR", "")
 	ctx := context.Background()
@@ -762,6 +820,184 @@ func TestCLIReparseDatesEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "unsafe") && !strings.Contains(errOut.String(), "invalid") {
 		t.Fatalf("expected path validation error in stderr, got %q", errOut.String())
+	}
+}
+
+func TestCLIReindexFTSEndToEnd(t *testing.T) {
+	t.Setenv("MAILHUB_DATA_DIR", "")
+	ctx := context.Background()
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"reindex-fts"}, &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 without --data-dir, got %d (stderr=%s)", code, errOut.String())
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "data")
+	storageMgr, err := storage.NewManager(dataDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer storageMgr.Close()
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "mailhub.sqlite"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	engine := archive.NewEngine(store, storageMgr)
+	acc := &db.Account{
+		Name:             "Personal",
+		Email:            "owner@example.org",
+		ProviderType:     "generic",
+		Sensitivity:      db.SensitivityPersonal,
+		ArchiveTrigger:   db.ArchiveTriggerManual,
+		RemoteRemoveMode: db.RemoteRemoveModeExpunge,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	rawHTMLBill := strings.Join([]string{
+		"Message-ID: <html-bill-1@example.org>",
+		"From: bank@example.org",
+		"To: owner@example.org",
+		"Subject: Statement Notice",
+		"Date: Tue, 08 Dec 2026 08:00:00 +0000",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<html><head><style>.hidden{display:none}</style></head><body><script>var secret='NO_INDEX';</script>" +
+			"<h2>招商银行信用卡账单</h2><p>本期应还金额 &yen;2,580.00，包含电子发票明细。</p></body></html>",
+	}, "\r\n") + "\r\n"
+
+	rawHTMLEmpty := strings.Join([]string{
+		"Message-ID: <html-empty-2@example.org>",
+		"From: tracker@example.org",
+		"To: owner@example.org",
+		"Subject: Pixel Only",
+		"Date: Tue, 08 Dec 2026 09:00:00 +0000",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<html><head><style>body{margin:0}</style></head><body><img src=\"cid:pixel\"/></body></html>",
+	}, "\r\n") + "\r\n"
+
+	ingBill, err := engine.IngestLocal(ctx, archive.IngestRequest{AccountID: acc.ID, Raw: strings.NewReader(rawHTMLBill)})
+	if err != nil {
+		t.Fatalf("IngestLocal html bill: %v", err)
+	}
+	ingEmpty, err := engine.IngestLocal(ctx, archive.IngestRequest{AccountID: acc.ID, Raw: strings.NewReader(rawHTMLEmpty)})
+	if err != nil {
+		t.Fatalf("IngestLocal html empty: %v", err)
+	}
+
+	// Newly ingested HTML-only mail must already be searchable out of the box (LR-03).
+	if found, err := db.SearchMessages(ctx, store.DB(), db.SearchFilter{Query: "招商银行信用卡账单"}); err != nil || len(found) != 1 {
+		t.Fatalf("expected newly ingested HTML-only bill searchable via FTS5, got len=%d err=%v", len(found), err)
+	}
+
+	// Simulate pre-LR-03 historical DB row where text_body was empty while html_body was stored.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET text_body = '' WHERE id IN (?, ?)`, ingBill.Message.ID, ingEmpty.Message.ID); err != nil {
+		t.Fatalf("clear text_body for legacy simulation: %v", err)
+	}
+	if found, err := db.SearchMessages(ctx, store.DB(), db.SearchFilter{Query: "招商银行信用卡账单"}); err != nil || len(found) != 0 {
+		t.Fatalf("expected cleared legacy row not searchable before reindex-fts, got len=%d err=%v", len(found), err)
+	}
+
+	// 1) Dry-run reports candidates without mutating SQLite or leaking body text.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"reindex-fts", "--data-dir", dataDir, "--dry-run"}, &out, &errOut); code != 0 {
+		t.Fatalf("reindex-fts --dry-run failed exit=%d stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "[DRY-RUN]") ||
+		!strings.Contains(out.String(), "candidates=2 updated=1 unchanged=1 fts_rebuilt=false failed=0") {
+		t.Fatalf("unexpected dry-run summary: %q", out.String())
+	}
+	if strings.Contains(out.String(), "招商银行") || strings.Contains(out.String(), "2,580") {
+		t.Fatalf("dry-run leaked message content: %q", out.String())
+	}
+	if afterDry, _ := db.GetMessageByID(ctx, store.DB(), ingBill.Message.ID); afterDry.TextBody != "" {
+		t.Fatalf("dry-run mutated text_body: %q", afterDry.TextBody)
+	}
+
+	// 2) Live reindex-fts backfills text_body and rebuilds FTS5.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"reindex-fts", "--data-dir", dataDir}, &out, &errOut); code != 0 {
+		t.Fatalf("reindex-fts live failed exit=%d stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "[LIVE]") ||
+		!strings.Contains(out.String(), "candidates=2 updated=1 unchanged=1 fts_rebuilt=true failed=0") {
+		t.Fatalf("unexpected live summary: %q", out.String())
+	}
+
+	// Verify both FTS5 (>=3 chars) and LIKE (2 chars) match the backfilled HTML-only email, and <script> was NOT indexed.
+	if found, err := db.SearchMessages(ctx, store.DB(), db.SearchFilter{Query: "招商银行信用卡账单"}); err != nil || len(found) != 1 || found[0].ID != ingBill.Message.ID {
+		t.Fatalf("expected FTS5 match after reindex-fts, got len=%d err=%v", len(found), err)
+	}
+	if found, err := db.SearchMessages(ctx, store.DB(), db.SearchFilter{Query: "账单"}); err != nil || len(found) != 1 || found[0].ID != ingBill.Message.ID {
+		t.Fatalf("expected 2-char LIKE match after reindex-fts, got len=%d err=%v", len(found), err)
+	}
+	if found, err := db.SearchMessages(ctx, store.DB(), db.SearchFilter{Query: "NO_INDEX"}); err != nil || len(found) != 0 {
+		t.Fatalf("script content must not be indexed, got len=%d err=%v", len(found), err)
+	}
+
+	// 3) Idempotent second run updates 0 rows (only empty-text HTML row remains unchanged).
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"reindex-fts", "--data-dir", dataDir}, &out, &errOut); code != 0 {
+		t.Fatalf("idempotent reindex-fts failed exit=%d stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "candidates=1 updated=0 unchanged=1 fts_rebuilt=true failed=0") {
+		t.Fatalf("unexpected idempotent summary: %q", out.String())
+	}
+
+	// 4) Tampered archive .eml must fail closed without updating SQLite.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET text_body = '' WHERE id = ?`, ingBill.Message.ID); err != nil {
+		t.Fatal(err)
+	}
+	billAbs := filepath.Join(dataDir, filepath.FromSlash(ingBill.Message.ArchiveRelPath))
+	origBytes, err := os.ReadFile(billAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := append([]byte(nil), origBytes...)
+	tampered[len(tampered)-2] ^= 0x01
+	if err := os.WriteFile(billAbs, tampered, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"reindex-fts", "--data-dir", dataDir}, &out, &errOut); code != 1 {
+		t.Fatalf("expected exit 1 on tampered archive, got %d", code)
+	}
+	if !strings.Contains(errOut.String(), "digest mismatch") {
+		t.Fatalf("expected digest mismatch error, got %q", errOut.String())
+	}
+	if afterTamper, _ := db.GetMessageByID(ctx, store.DB(), ingBill.Message.ID); afterTamper.TextBody != "" {
+		t.Fatalf("tampered archive must not update text_body: %q", afterTamper.TextBody)
+	}
+}
+
+func TestLoadServeOptionsWebhookAllowPrivateDefaultFalse(t *testing.T) {
+	t.Setenv("MAILHUB_WEBHOOK_ALLOW_PRIVATE", "")
+	if opts := loadServeOptionsFromEnv(); opts.WebhookAllowPrivate {
+		t.Fatal("expected MAILHUB_WEBHOOK_ALLOW_PRIVATE default to be false")
+	}
+
+	t.Setenv("MAILHUB_WEBHOOK_ALLOW_PRIVATE", "true")
+	if opts := loadServeOptionsFromEnv(); !opts.WebhookAllowPrivate {
+		t.Fatal("expected MAILHUB_WEBHOOK_ALLOW_PRIVATE=true to enable private webhook targets")
+	}
+
+	t.Setenv("MAILHUB_WEBHOOK_ALLOW_PRIVATE", "1")
+	if opts := loadServeOptionsFromEnv(); !opts.WebhookAllowPrivate {
+		t.Fatal("expected MAILHUB_WEBHOOK_ALLOW_PRIVATE=1 to enable private webhook targets")
+	}
+
+	t.Setenv("MAILHUB_WEBHOOK_ALLOW_PRIVATE", "false")
+	if opts := loadServeOptionsFromEnv(); opts.WebhookAllowPrivate {
+		t.Fatal("expected MAILHUB_WEBHOOK_ALLOW_PRIVATE=false to disable private webhook targets")
 	}
 }
 

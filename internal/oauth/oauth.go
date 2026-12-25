@@ -521,10 +521,8 @@ func (m *Manager) EnsureAccessToken(ctx context.Context, accountID string) (acce
 
 func (m *Manager) recordAuthFailure(ctx context.Context, acc *db.Account, safeReason string, now time.Time) error {
 	return m.store.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := db.UpdateAccountStatus(ctx, tx, acc.ID, "auth_error", safeReason); err != nil {
-			return err
-		}
-		return archive.EnqueueAccountAuthErrorTx(ctx, tx, acc, safeReason, now)
+		_, err := archive.RecordAccountAuthErrorTx(ctx, tx, acc.ID, safeReason, now, archive.DefaultAuthErrorAlertCooldown)
+		return err
 	})
 }
 

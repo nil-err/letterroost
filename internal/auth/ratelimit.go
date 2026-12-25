@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -105,14 +107,104 @@ func (l *LoginLimiter) pruneKeyLocked(key string, cutoff time.Time) {
 	}
 }
 
-// ClientIP extracts the caller IP, trusting X-Forwarded-For / X-Real-IP only when
-// the immediate TCP peer is a loopback or private reverse proxy (e.g. local Caddy).
-func ClientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil {
-		host = strings.TrimSpace(r.RemoteAddr)
+// ParseTrustedProxies parses a comma-separated list of IP addresses or CIDR prefixes
+// authorized to supply X-Forwarded-* proxy headers in addition to loopback peers.
+func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
 	}
-	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
+	parts := strings.Split(raw, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		if strings.Contains(token, "/") {
+			p, err := netip.ParsePrefix(token)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", token, err)
+			}
+			if p.Addr().Zone() != "" {
+				return nil, fmt.Errorf("zone-scoped trusted proxy CIDR %q is not allowed", token)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(token)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy IP %q: %w", token, err)
+		}
+		if addr.Zone() != "" {
+			return nil, fmt.Errorf("zone-scoped trusted proxy IP %q is not allowed", token)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
+}
+
+// IsTrustedProxy reports whether r.RemoteAddr is a loopback peer or matches one of the
+// explicitly configured trusted proxy CIDRs.
+func IsTrustedProxy(r *http.Request, trusted ...netip.Prefix) bool {
+	if r == nil {
+		return false
+	}
+	host := remoteAddrHost(r.RemoteAddr)
+	if host == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return true
+	}
+	for _, prefix := range trusted {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// TrustedForwardedHost returns the first X-Forwarded-Host value only when r arrived from a trusted proxy.
+func TrustedForwardedHost(r *http.Request, trusted ...netip.Prefix) string {
+	if !IsTrustedProxy(r, trusted...) {
+		return ""
+	}
+	xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if xfh == "" {
+		return ""
+	}
+	return strings.TrimSpace(strings.Split(xfh, ",")[0])
+}
+
+func remoteAddrHost(remoteAddr string) string {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		return strings.TrimSpace(host)
+	}
+	return strings.Trim(raw, "[]")
+}
+
+// ClientIP extracts the caller IP, trusting X-Forwarded-For / X-Real-IP only when
+// the immediate TCP peer is a loopback reverse proxy.
+func ClientIP(r *http.Request) string {
+	return ClientIPFrom(r)
+}
+
+// ClientIPFrom extracts the caller IP, trusting X-Forwarded-For / X-Real-IP only when
+// the immediate TCP peer is a loopback address or explicitly listed in trusted.
+func ClientIPFrom(r *http.Request, trusted ...netip.Prefix) string {
+	host := remoteAddrHost(r.RemoteAddr)
+	if IsTrustedProxy(r, trusted...) {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			first := strings.TrimSpace(strings.Split(xff, ",")[0])
 			if first != "" {

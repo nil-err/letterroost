@@ -64,6 +64,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "reparse-dates":
 		return runReparseDates(args[1:], stdout, stderr)
 
+	case "reindex-fts":
+		return runReindexFTS(args[1:], stdout, stderr)
+
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand %q\n\n", args[0])
 		printUsage(stderr)
@@ -85,6 +88,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  healthcheck          Probe LetterRoost /health endpoint (zero-dependency Docker HEALTHCHECK)")
 	fmt.Fprintln(w, "  rebuild-collections  Verify archive SHA-256 and rebuild collections/ hard links from SQLite")
 	fmt.Fprintln(w, "  reparse-dates        Re-parse unparseable Date headers from verified archive .eml files")
+	fmt.Fprintln(w, "  reindex-fts          Backfill searchable plain text for HTML-only archive .eml files and rebuild FTS5")
 	fmt.Fprintln(w, "  version              Print LetterRoost version and build info")
 }
 

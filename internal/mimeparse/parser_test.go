@@ -181,6 +181,9 @@ func TestParseHTMLOnlySnippetAndMalformedTolerance(t *testing.T) {
 	if pHTML.Snippet != "Hello World!" {
 		t.Fatalf("HTML snippet = %q, want %q", pHTML.Snippet, "Hello World!")
 	}
+	if pHTML.TextBody != "Hello World!" {
+		t.Fatalf("HTML-only TextBody = %q, want %q", pHTML.TextBody, "Hello World!")
+	}
 
 	// Malformed headers, bad charset, bad date, broken From must NEVER panic and must record ParseWarning.
 	malformed := strings.Join([]string{
@@ -420,5 +423,47 @@ func TestParseFlexibleDateHeaders(t *testing.T) {
 
 	if dt, ok := parseFlexibleDate(""); ok || !dt.IsZero() {
 		t.Fatalf("parseFlexibleDate(%q) = (%v, %v), want zero/false", "", dt, ok)
+	}
+}
+
+func TestHTMLToPlainTextAndIndexedCap(t *testing.T) {
+	rawHTML := `<!doctype html><html><head><title>Hidden Title</title><style>.x{color:red}</style></head>` +
+		`<body><!-- hidden comment --><script>alert("secret")</script><noscript>nojs</noscript>` +
+		`<template>ignored-template</template>` +
+		`<h1>信用卡账单</h1><p>应付金额：&yen;1,234.50 &amp; &lt;明细&gt;&nbsp;已出账</p>` +
+		`<ul><li>商户A</li><li>商户B</li></ul>` +
+		`<table><tr><td>列1</td><td>列2</td></tr></table>` +
+		`</body></html>`
+
+	plain := HTMLToPlainText(rawHTML)
+	for _, want := range []string{"信用卡账单", "应付金额：¥1,234.50 & <明细> 已出账", "- 商户A", "- 商户B", "列1\t列2"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("HTMLToPlainText missing %q:\n%s", want, plain)
+		}
+	}
+	for _, forbidden := range []string{"Hidden Title", "color:red", "hidden comment", "alert(", "nojs", "ignored-template"} {
+		if strings.Contains(plain, forbidden) {
+			t.Fatalf("HTMLToPlainText leaked %q:\n%s", forbidden, plain)
+		}
+	}
+
+	// Verify UTF-8 boundary-safe truncation on multi-byte CJK text exceeding MaxIndexedHTMLTextBytes.
+	hugeHTML := "<p>" + strings.Repeat("电子发票对账单明细", 4000) + "</p>"
+	capped := HTMLToIndexedPlainText(hugeHTML, MaxIndexedHTMLTextBytes)
+	if len(capped) == 0 || len(capped) > MaxIndexedHTMLTextBytes {
+		t.Fatalf("capped len = %d, want (0, %d]", len(capped), MaxIndexedHTMLTextBytes)
+	}
+	if !utf8.ValidString(capped) {
+		t.Fatal("HTMLToIndexedPlainText produced invalid UTF-8")
+	}
+
+	// Verify ParseBytes caps HTML-only TextBody at MaxIndexedHTMLTextBytes while keeping full HTMLBody.
+	rawMail := "From: bank@example.org\r\nTo: owner@example.org\r\nSubject: Huge Statement\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + hugeHTML
+	parsed := ParseBytes([]byte(rawMail))
+	if len(parsed.TextBody) == 0 || len(parsed.TextBody) > MaxIndexedHTMLTextBytes || !utf8.ValidString(parsed.TextBody) {
+		t.Fatalf("HTML-only parsed TextBody len=%d valid=%v", len(parsed.TextBody), utf8.ValidString(parsed.TextBody))
+	}
+	if len(parsed.HTMLBody) <= MaxIndexedHTMLTextBytes {
+		t.Fatalf("expected full HTMLBody preserved, got len=%d", len(parsed.HTMLBody))
 	}
 }

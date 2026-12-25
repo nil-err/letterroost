@@ -95,14 +95,22 @@ struct Inbox: View {
     @State private var actionError: String?
     @State private var syncQueued = false
     @State private var syncing = false
+    @State private var syncBannerCollapsed = false
 
     init(session: WebSession) {
         _store = StateObject(wrappedValue: MailStore(session: session))
     }
 
+    private var errorAccounts: [MailNavigation.Account] {
+        (store.nav?.accounts ?? []).filter(\.hasSyncError)
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if !errorAccounts.isEmpty {
+                    syncErrorBanner
+                }
                 if let failure = store.failure {
                     Button { Task { await store.load() } } label: {
                         Label(failure, systemImage: "arrow.clockwise")
@@ -150,11 +158,13 @@ struct Inbox: View {
             FullWebView(session: store.session)
         }
         .sheet(item: $compose, onDismiss: { Task { await store.load() } }) { seed in
-            NativeCompose(session: store.session, accountID: seed.account, to: "", subject: "", bodyText: "")
+            NativeCompose(session: store.session, seed: seed)
         }
         .confirmationDialog("选择发件邮箱", isPresented: $pickSender, titleVisibility: .visible) {
             ForEach(store.nav?.accounts ?? []) { account in
-                Button(account.email) { compose = MailDraftSeed(account: account.id) }
+                Button(account.isWork ? "\(account.email)（工作邮箱）" : account.email) {
+                    compose = MailDraftSeed(account: account.id)
+                }
             }
         }
         .confirmationDialog("退出信巢？", isPresented: $confirmLogout, titleVisibility: .visible) {
@@ -196,14 +206,7 @@ struct Inbox: View {
                 Button("刷新", systemImage: "arrow.clockwise") { Task { await store.load() } }
                 if let account = store.account {
                     Button("同步此邮箱", systemImage: "arrow.triangle.2.circlepath") {
-                        syncing = true
-                        Task {
-                            defer { syncing = false }
-                            do {
-                                try await store.session.mailWrite("/api/accounts/" + mailSegment(account.id) + "/sync", [:])
-                                syncQueued = true
-                            } catch { actionError = "无法请求同步，请检查邮箱设置。" }
-                        }
+                        triggerSync(account)
                     }.disabled(syncing)
                 }
                 Button(role: .destructive) { confirmLogout = true } label: {
@@ -228,6 +231,77 @@ struct Inbox: View {
                 } else { pickSender = true }
             } label: { Label("写邮件", systemImage: "square.and.pencil") }
             .disabled(store.nav?.accounts.isEmpty != false)
+        }
+    }
+
+    private var syncErrorBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                if errorAccounts.count == 1, let first = errorAccounts.first {
+                    Text("\(first.label) · \(first.syncErrorBadge)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .lineLimit(1)
+                } else {
+                    Text("\(errorAccounts.count) 个邮箱同步异常")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+                Spacer()
+                Button(syncBannerCollapsed ? "展开" : "收起") {
+                    withAnimation { syncBannerCollapsed.toggle() }
+                }
+                .font(.caption.weight(.medium))
+                .buttonStyle(.borderless)
+            }
+            if !syncBannerCollapsed {
+                ForEach(errorAccounts) { account in
+                    VStack(alignment: .leading, spacing: 6) {
+                        if errorAccounts.count > 1 {
+                            Text("\(account.label) · \(account.syncErrorBadge)")
+                                .font(.caption.weight(.semibold))
+                        }
+                        Text(account.syncErrorSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Button("立即重试", systemImage: "arrow.triangle.2.circlepath") {
+                                triggerSync(account)
+                            }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(syncing)
+                            Button("去设置", systemImage: "gearshape") {
+                                showWeb = true
+                            }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    if account.id != errorAccounts.last?.id {
+                        Divider()
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+        .listRowSeparator(.hidden)
+    }
+
+    private func triggerSync(_ account: MailNavigation.Account) {
+        syncing = true
+        Task {
+            defer { syncing = false }
+            do {
+                try await store.session.mailWrite("/api/accounts/" + mailSegment(account.id) + "/sync", [:])
+                syncQueued = true
+            } catch { actionError = "无法请求同步，请检查邮箱设置。" }
         }
     }
 

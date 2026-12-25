@@ -279,6 +279,14 @@ func TestFTS5TrigramAndShortQueryFallback(t *testing.T) {
 	if err != nil || len(res) != 1 || res[0].ID != msgs[0].ID {
 		t.Fatalf("Chinese trigram search failed: len=%d err=%v", len(res), err)
 	}
+	// Summary projection must omit large text_body and html_body overflow columns while GetMessageByID retains them.
+	if res[0].TextBody != "" || res[0].HTMLBody != "" {
+		t.Fatalf("expected SearchMessages to omit text_body/html_body, got text=%q html=%q", res[0].TextBody, res[0].HTMLBody)
+	}
+	fullMsg, err := GetMessageByID(ctx, store.DB(), msgs[0].ID)
+	if err != nil || fullMsg.TextBody == "" {
+		t.Fatalf("expected GetMessageByID to return full TextBody, got %+v err=%v", fullMsg, err)
+	}
 
 	// >= 3 English chars + punctuation (hyphens, @) -> FTS5 trigram literal match.
 	res, err = SearchMessages(ctx, store.DB(), SearchFilter{Query: "EXP-2026-9981"})

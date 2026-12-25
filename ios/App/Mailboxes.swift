@@ -10,10 +10,44 @@ struct Mailboxes: View {
     @State private var path = ""
     @State private var busy = false
     @State private var errorText: String?
+    @State private var syncQueued = false
+
+    private var errorAccounts: [MailNavigation.Account] {
+        (store.nav?.accounts ?? []).filter(\.hasSyncError)
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                if !errorAccounts.isEmpty {
+                    Section("同步异常提醒") {
+                        ForEach(errorAccounts) { account in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.red)
+                                    Text(account.label).font(.subheadline.weight(.semibold))
+                                    Text(account.syncErrorBadge)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.red.opacity(0.12), in: Capsule())
+                                }
+                                Text(account.syncErrorSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Button("立即重试同步", systemImage: "arrow.triangle.2.circlepath") {
+                                    retrySync(account)
+                                }
+                                .font(.caption.weight(.medium))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
                 Section("邮箱") {
                     accountRow(nil)
                     ForEach(store.nav?.accounts ?? []) { account in accountRow(account) }
@@ -68,6 +102,9 @@ struct Mailboxes: View {
             } message: { folder in
                 Text("将删除“\(folder.path)”及子文件夹中的所有副本，归档原件保留。")
             }
+            .alert("已请求同步", isPresented: $syncQueued) {
+                Button("好") {}
+            } message: { Text("服务器将在后台重新同步此邮箱，稍后下拉刷新即可查看。") }
             .alert("文件夹操作失败", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("好") {}
             } message: { Text(errorText ?? "") }
@@ -81,12 +118,19 @@ struct Mailboxes: View {
             dismiss()
         } label: {
             HStack {
-                Image(systemName: account == nil ? "tray.2.fill" : "envelope.fill")
-                    .foregroundStyle(Color.accentColor).frame(width: 26)
-                VStack(alignment: .leading) {
+                Image(systemName: account == nil ? "tray.2.fill" : (account?.hasSyncError == true ? "exclamationmark.triangle.fill" : "envelope.fill"))
+                    .foregroundStyle(account?.hasSyncError == true ? Color.red : Color.accentColor)
+                    .frame(width: 26)
+                VStack(alignment: .leading, spacing: 2) {
                     Text(account?.label ?? "全部邮箱")
                     if let account, account.label != account.email {
                         Text(account.email).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let account, account.hasSyncError {
+                        Text("\(account.syncErrorBadge)：\(account.syncErrorSummary)")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
                     }
                 }
                 Spacer()
@@ -129,6 +173,18 @@ struct Mailboxes: View {
             } else {
                 try await store.session.mailWrite("/api/folders", fields)
             }
+        }
+    }
+
+    private func retrySync(_ account: MailNavigation.Account) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await store.session.mailWrite("/api/accounts/" + mailSegment(account.id) + "/sync", [:])
+                syncQueued = true
+                await store.load()
+            } catch { errorText = "无法请求同步，请检查网络连接或前往网页版设置查看。" }
         }
     }
 

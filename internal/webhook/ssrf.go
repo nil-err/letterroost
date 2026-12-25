@@ -21,20 +21,22 @@ var (
 )
 
 // SSRFPolicy governs outbound webhook target restrictions.
-// Deployments can deliver to private or loopback addresses,
-// while cloud instance metadata endpoints (169.254.169.254, link-local, AWS IPv6 IMDS) and non-HTTP schemes are ALWAYS blocked.
+// Private/loopback webhook delivery is disabled by default (opt-in via MAILHUB_WEBHOOK_ALLOW_PRIVATE=true),
+// while cloud instance metadata endpoints (169.254.169.254, 100.100.100.200, link-local, AWS IPv6 IMDS)
+// and non-HTTP schemes are ALWAYS blocked.
 type SSRFPolicy struct {
 	AllowPrivateNetworks bool
 }
 
-// DefaultSSRFPolicy allows private/loopback homelab targets while blocking cloud metadata & link-local addresses.
+// DefaultSSRFPolicy blocks private/loopback networks as well as cloud metadata & link-local addresses.
 func DefaultSSRFPolicy() SSRFPolicy {
-	return SSRFPolicy{AllowPrivateNetworks: true}
+	return SSRFPolicy{AllowPrivateNetworks: false}
 }
 
 var (
 	prefixThisNetwork   = netip.MustParsePrefix("0.0.0.0/8")
 	prefixLinkLocalV4   = netip.MustParsePrefix("169.254.0.0/16")
+	prefixAlibabaIMDSV4 = netip.MustParsePrefix("100.100.100.200/32")
 	prefixLinkLocalV6   = netip.MustParsePrefix("fe80::/10")
 	prefixAWSIMDSV6     = netip.MustParsePrefix("fd00:ec2::254/128")
 	prefixMulticastV4   = netip.MustParsePrefix("224.0.0.0/4")
@@ -129,6 +131,7 @@ func ValidateIP(addr netip.Addr, policy SSRFPolicy) error {
 		ip.IsMulticast() ||
 		prefixThisNetwork.Contains(ip) ||
 		prefixLinkLocalV4.Contains(ip) ||
+		prefixAlibabaIMDSV4.Contains(ip) ||
 		prefixLinkLocalV6.Contains(ip) ||
 		prefixAWSIMDSV6.Contains(ip) ||
 		prefixMulticastV4.Contains(ip) ||

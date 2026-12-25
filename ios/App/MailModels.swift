@@ -4,7 +4,41 @@ struct MailNavigation: Decodable {
     struct Account: Decodable, Identifiable {
         let id, name, email: String
         let unreadCount: Int
+        let sensitivity: String?
+        let syncStatus: String?
+        let lastError: String?
+
         var label: String { name.isEmpty ? email : name }
+        var isWork: Bool { sensitivity == "work" }
+        var hasSyncError: Bool { syncStatus == "error" || syncStatus == "auth_error" }
+
+        var syncErrorBadge: String {
+            let detail = (lastError ?? "").lowercased()
+            if detail.contains("unsafe login") { return "策略拒绝" }
+            if syncStatus == "auth_error" || detail.contains("oauth") || detail.contains("invalid_grant") || detail.contains("auth") {
+                return "认证失效"
+            }
+            if detail.contains("timeout") || detail.contains("deadline") { return "连接超时" }
+            if detail.contains("eof") || detail.contains("closed") { return "连接中断" }
+            return "同步异常"
+        }
+
+        var syncErrorSummary: String {
+            let detail = (lastError ?? "").lowercased()
+            if detail.contains("unsafe login") {
+                return "邮箱策略拒绝登录，请在网页版检查客户端授权设置"
+            }
+            if syncStatus == "auth_error" || detail.contains("oauth") || detail.contains("invalid_grant") || detail.contains("auth") {
+                return "认证已失效，请在网页版设置中重新授权或更新密码"
+            }
+            if detail.contains("timeout") || detail.contains("deadline") {
+                return "连接超时，系统将自动退避重试"
+            }
+            if detail.contains("eof") || detail.contains("closed") {
+                return "上游连接意外断开，可点击重试"
+            }
+            return "同步异常，可点击重试或在网页版查看设置"
+        }
     }
     struct Folder: Decodable, Identifiable {
         let id, path, kind: String
@@ -18,6 +52,12 @@ struct MailNavigation: Decodable {
 struct MailAddress: Decodable {
     let address: String
     let name: String?
+
+    var formatted: String {
+        guard let name, !name.isEmpty else { return address }
+        let quoted = name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(quoted)\" <\(address)>"
+    }
 }
 
 struct MailItem: Decodable, Identifiable {
@@ -71,17 +111,38 @@ struct MailPage: Decodable {
 
 struct MailDetailResponse: Decodable { let message: MailItem }
 
+struct MailSuggestedFrom: Decodable {
+    let address: String
+    let displayName: String?
+    let replyTo: String?
+}
+
 struct MailReply: Decodable {
+    let mode: String?
     let accountId, subject, textBody: String
-    let to: [MailAddress]?
+    let to, cc: [MailAddress]?
+    let suggestedFrom: MailSuggestedFrom?
+    let inReplyTo: String?
+    let references: [String]?
+    let replyToMessageId: String?
+    let forwardSourceMessageId: String?
 }
 
 struct MailDraftSeed: Identifiable {
     let id = UUID()
     let account: String
+    var mode = "compose"
+    var from = ""
+    var fromName = ""
+    var replyTo = ""
     var to = ""
+    var cc = ""
     var subject = ""
     var body = ""
+    var inReplyTo = ""
+    var references: [String] = []
+    var replyToMessageId = ""
+    var forwardSourceMessageId = ""
 }
 
 enum MailBox: Hashable {

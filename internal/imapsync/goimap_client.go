@@ -29,6 +29,12 @@ const (
 	DefaultCommandTimeout = 30 * time.Second
 	DefaultFetchTimeout   = 5 * time.Minute
 	DefaultLogoutTimeout  = 3 * time.Second
+
+	DefaultIMAPIDName       = "MailHub"
+	DefaultIMAPIDVersion    = "1.0"
+	DefaultIMAPIDVendor     = "LetterRoost"
+	DefaultIMAPIDSupportURL = "https://github.com/nil-err/letterroost"
+	DefaultIMAPIDAddress    = "support@example.org"
 )
 
 // ErrTruncatedFetch is returned when an IMAP BODY.PEEK[] literal ends before its declared byte length.
@@ -42,6 +48,35 @@ type GoIMAPDialer struct {
 	LogoutTimeout  time.Duration
 	TLSConfig      *tls.Config
 	TempDir        string
+	ClientID       *imap.IDData
+}
+
+func (d *GoIMAPDialer) clientIDData() *imap.IDData {
+	id := imap.IDData{
+		Name:       DefaultIMAPIDName,
+		Version:    DefaultIMAPIDVersion,
+		Vendor:     DefaultIMAPIDVendor,
+		SupportURL: DefaultIMAPIDSupportURL,
+		Address:    DefaultIMAPIDAddress,
+	}
+	if d.ClientID != nil {
+		if strings.TrimSpace(d.ClientID.Name) != "" {
+			id.Name = strings.TrimSpace(d.ClientID.Name)
+		}
+		if strings.TrimSpace(d.ClientID.Version) != "" {
+			id.Version = strings.TrimSpace(d.ClientID.Version)
+		}
+		if strings.TrimSpace(d.ClientID.Vendor) != "" {
+			id.Vendor = strings.TrimSpace(d.ClientID.Vendor)
+		}
+		if strings.TrimSpace(d.ClientID.SupportURL) != "" {
+			id.SupportURL = strings.TrimSpace(d.ClientID.SupportURL)
+		}
+		if strings.TrimSpace(d.ClientID.Address) != "" {
+			id.Address = strings.TrimSpace(d.ClientID.Address)
+		}
+	}
+	return &id
 }
 
 // NewGoIMAPDialer creates a production go-imap/v2 dialer with sensible defaults.
@@ -248,15 +283,13 @@ func (d *GoIMAPDialer) Dial(ctx context.Context, account *db.Account, auth AuthC
 	// Best-effort RFC 2971 IMAP ID after login when advertised (improves QQMail / 163 compatibility).
 	if sess.hasCap(imap.CapID) {
 		if err := sess.runCommand(ctx, sess.cmdTimeout(), "ID", func() error {
-			_, ierr := c.ID(&imap.IDData{
-				Name:    "MailHub",
-				Version: "1.0",
-			}).Wait()
+			_, ierr := c.ID(d.clientIDData()).Wait()
 			return ierr
 		}); err != nil {
-			// Ignore protocol rejections (NO/BAD) so ID never blocks sync,
-			// but fail if the guard aborted the connection on timeout or ctx cancel.
-			if sess.aborted.Load() || ctx.Err() != nil {
+			// Ignore server-side protocol rejections (NO/BAD) while the connection stays healthy,
+			// but fail immediately on timeout, cancellation, or transport disconnect (e.g. EOF).
+			var imapErr *imap.Error
+			if sess.aborted.Load() || ctx.Err() != nil || !errors.As(err, &imapErr) {
 				sess.closeImmediate()
 				return nil, fmt.Errorf("imap ID failed: %w", err)
 			}

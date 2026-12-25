@@ -214,7 +214,7 @@ func ListMessagesByThread(ctx context.Context, q DBTX, threadID string) ([]*Mess
 		return nil, nil
 	}
 	rows, err := q.QueryContext(ctx, `
-SELECT `+messageSelectCols+`
+SELECT `+messageSummarySelectCols+`
 FROM messages m
 WHERE m.thread_id = ?
 ORDER BY m.date_utc ASC, m.id ASC`, threadID)
@@ -225,7 +225,7 @@ ORDER BY m.date_utc ASC, m.id ASC`, threadID)
 
 	var out []*Message
 	for rows.Next() {
-		m, err := scanMessage(rows)
+		m, err := scanMessageSummary(rows)
 		if err != nil {
 			return nil, err
 		}

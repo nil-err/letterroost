@@ -110,6 +110,7 @@ internal/mcp/server.go
 internal/mcp/tools.go
 internal/mimeparse/extract.go
 internal/mimeparse/extract_test.go
+internal/mimeparse/htmltext.go
 internal/mimeparse/parser.go
 internal/mimeparse/parser_test.go
 internal/oauth/oauth.go
@@ -213,6 +214,7 @@ web/src/components/MessageList.tsx
 web/src/components/MessageReader.tsx
 web/src/components/SettingsView.tsx
 web/src/components/Sidebar.tsx
+web/src/components/SyncAlertBanner.tsx
 web/src/components/WebhookSettingsPanel.tsx
 web/src/draftSaveState.ts
 web/src/icons.tsx
@@ -222,6 +224,8 @@ web/src/navigation.test.ts
 web/src/navigation.ts
 web/src/remoteStatus.test.ts
 web/src/remoteStatus.ts
+web/src/syncAlert.test.ts
+web/src/syncAlert.ts
 web/src/types.ts
 web/src/utils.ts
 web/tsconfig.json
