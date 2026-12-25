@@ -182,11 +182,6 @@ func (a *authenticator) currentEpochCached() (string, error) {
 }
 
 func (a *authenticator) refreshRevokedCache() error {
-	_, err := a.refreshRevokedCacheWithSnapshot()
-	return err
-}
-
-func (a *authenticator) refreshRevokedCacheWithSnapshot() (map[string]int64, error) {
 	now := a.now()
 	a.cacheMu.RLock()
 	startGen := a.revokedGen
@@ -194,18 +189,15 @@ func (a *authenticator) refreshRevokedCacheWithSnapshot() (map[string]int64, err
 
 	list, err := db.ListActiveRevokedSessions(context.Background(), a.db, now)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	a.cacheMu.Lock()
-	defer a.cacheMu.Unlock()
-	if a.revokedGen != startGen {
-		// A concurrent logout/revocation arrived during our DB read; never overwrite
-		// the newer cache state with a stale snapshot.
-		return list, nil
+	if a.revokedGen == startGen {
+		a.revokedJTIs = list
+		a.revokedLoadedAt = now
 	}
-	a.revokedJTIs = list
-	a.revokedLoadedAt = now
-	return list, nil
+	a.cacheMu.Unlock()
+	return nil
 }
 
 func (a *authenticator) recordRevoked(jti string, expiresAt time.Time) {
@@ -214,10 +206,13 @@ func (a *authenticator) recordRevoked(jti string, expiresAt time.Time) {
 	}
 	a.cacheMu.Lock()
 	a.revokedGen++
-	if a.revokedJTIs == nil {
-		a.revokedJTIs = make(map[string]int64)
+	// Copy-on-write replacement ensures any published revokedJTIs map is immutable.
+	next := make(map[string]int64, len(a.revokedJTIs)+1)
+	for k, v := range a.revokedJTIs {
+		next[k] = v
 	}
-	a.revokedJTIs[jti] = expiresAt.UTC().Unix()
+	next[jti] = expiresAt.UTC().Unix()
+	a.revokedJTIs = next
 	a.cacheMu.Unlock()
 }
 
@@ -230,19 +225,28 @@ func (a *authenticator) isRevokedCached(jti string) (bool, error) {
 		a.cacheMu.RUnlock()
 		return exists && exp >= nowUnix, nil
 	}
+	startGen := a.revokedGen
 	a.cacheMu.RUnlock()
 
-	snapshot, err := a.refreshRevokedCacheWithSnapshot()
+	list, err := db.ListActiveRevokedSessions(context.Background(), a.db, now)
 	if err != nil {
 		return false, err
 	}
-	a.cacheMu.RLock()
-	expCached, inCached := a.revokedJTIs[jti]
-	a.cacheMu.RUnlock()
-	if inCached && expCached >= nowUnix {
+	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	if a.revokedGen == startGen {
+		a.revokedJTIs = list
+		a.revokedLoadedAt = now
+		exp, exists := a.revokedJTIs[jti]
+		return exists && exp >= nowUnix, nil
+	}
+	// A concurrent logout/revocation arrived during our DB read: discard the stale cache
+	// timestamp update, but evaluate both the newer in-memory map and the DB snapshot under
+	// the same lock so neither map is ever accessed without synchronization.
+	if expCached, inCached := a.revokedJTIs[jti]; inCached && expCached >= nowUnix {
 		return true, nil
 	}
-	expSnap, inSnap := snapshot[jti]
+	expSnap, inSnap := list[jti]
 	return inSnap && expSnap >= nowUnix, nil
 }
 

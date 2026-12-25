@@ -27,6 +27,7 @@ import (
 	"github.com/nil-err/letterroost/internal/httpapi"
 	"github.com/nil-err/letterroost/internal/imapsync"
 	"github.com/nil-err/letterroost/internal/mcp"
+	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/oauth"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
@@ -344,9 +345,11 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 		smtpsend.WithSentAppender(syncMgr),
 	)
 
+	sharedHTMLCache := mimeparse.NewHTMLBodyCache(mimeparse.DefaultHTMLCacheCapacity)
 	mcpSrv := mcp.NewServer(store, storageMgr, engine, smtpSvc, syncMgr, mcp.Config{
 		PublicBaseURL: opts.PublicBaseURL,
 		ServerVersion: version,
+		HTMLCache:     sharedHTMLCache,
 		Logger:        logger,
 	})
 
@@ -354,6 +357,7 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 	cfg.Sender = smtpSvc
 	cfg.WebhookWorker = webhookWorker
 	cfg.MCPServer = mcpSrv
+	cfg.HTMLCache = sharedHTMLCache
 	cfg.IMAPDialer = dialer
 	cfg.SMTPDialer = smtpDialer
 	apiServer, err := httpapi.NewServer(store, storageMgr, cipher, engine, oauthMgr, syncMgr, sessions, limiter, cfg)

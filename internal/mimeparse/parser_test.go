@@ -734,3 +734,82 @@ func TestHTMLBodyCacheSingleflightAndBoundedConcurrency(t *testing.T) {
 		t.Fatalf("concurrency limit exceeded: max concurrent parses = %d, want <= 2", peak)
 	}
 }
+
+func TestParseUTF8MultibyteBudgetBoundaryNoGB18030Mojibake(t *testing.T) {
+	// Test all 3 cut alignments (0, 1, 2 dangling bytes of a 3-byte Chinese UTF-8 char) across
+	// the 4 MiB message-wide budget boundary, plus 4-byte emoji cut, for both text/plain and text/html.
+	// Without trimming incomplete trailing UTF-8 bytes before ensureUTF8, utf8.Valid returns false
+	// and GB18030 fallback corrupts the entire Chinese body into mojibake.
+	const cnPhrase = "电子发票明细确认" // 8 chars * 3 bytes = 24 bytes
+	for _, padLen := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("utf8_chinese_cut_pad_%d", padLen), func(t *testing.T) {
+			part1ASCII := strings.Repeat("A", maxTotalTextBodyBytes-100-padLen)
+			// Part 2 has 100+ bytes of pure Chinese UTF-8 so readLimit cuts right inside a 3-byte rune
+			// for padLen=1 and padLen=2 (100+1=101 -> 101%3=2 dangling bytes; 100+2=102 -> 0; 100+0=100 -> 1 dangling byte).
+			part2Chinese := strings.Repeat(cnPhrase, 20) + "🎉尾部测试"
+
+			var buf bytes.Buffer
+			buf.WriteString("Message-ID: <cn-budget-" + fmt.Sprintf("%d", padLen) + "@example.com>\r\n")
+			buf.WriteString("From: finance@example.com\r\n")
+			buf.WriteString("To: owner@example.com\r\n")
+			buf.WriteString("Subject: Chinese UTF-8 Budget Boundary\r\n")
+			buf.WriteString("MIME-Version: 1.0\r\n")
+			buf.WriteString("Content-Type: multipart/mixed; boundary=\"CNBND\"\r\n\r\n")
+			buf.WriteString("--CNBND\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+			buf.WriteString(part1ASCII)
+			buf.WriteString("\r\n--CNBND\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+			buf.WriteString(part2Chinese)
+			buf.WriteString("\r\n--CNBND\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
+			buf.WriteString("<p>" + strings.Repeat("B", maxTotalHTMLBodyBytes-103-padLen) + "</p>")
+			buf.WriteString("\r\n--CNBND\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
+			buf.WriteString("<p>" + part2Chinese + "</p>")
+			buf.WriteString("\r\n--CNBND--\r\n")
+
+			parsed := ParseBytes(buf.Bytes())
+			if len(parsed.TextBody) > maxTotalTextBodyBytes {
+				t.Fatalf("TextBody len=%d exceeded %d", len(parsed.TextBody), maxTotalTextBodyBytes)
+			}
+			if len(parsed.HTMLBody) > maxTotalHTMLBodyBytes {
+				t.Fatalf("HTMLBody len=%d exceeded %d", len(parsed.HTMLBody), maxTotalHTMLBodyBytes)
+			}
+			if !utf8.ValidString(parsed.TextBody) || !utf8.ValidString(parsed.HTMLBody) {
+				t.Fatal("truncated Chinese UTF-8 bodies must remain valid UTF-8")
+			}
+			if !strings.Contains(parsed.TextBody, cnPhrase) {
+				t.Fatalf("TextBody Chinese was corrupted (mojibake): tail=%q", parsed.TextBody[len(parsed.TextBody)-80:])
+			}
+			if !strings.Contains(parsed.HTMLBody, cnPhrase) {
+				t.Fatalf("HTMLBody Chinese was corrupted (mojibake): tail=%q", parsed.HTMLBody[len(parsed.HTMLBody)-80:])
+			}
+			if strings.ContainsRune(parsed.TextBody, '\uFFFD') || strings.ContainsRune(parsed.HTMLBody, '\uFFFD') {
+				t.Fatal("unexpected replacement character U+FFFD in truncated valid UTF-8 Chinese body")
+			}
+		})
+	}
+
+	// Single-part >4 MiB pure Chinese UTF-8 body (4194304 % 3 == 1 -> guaranteed 1 dangling UTF-8 byte).
+	singlePartCN := strings.Repeat(cnPhrase, (maxTotalTextBodyBytes/len(cnPhrase))+100)
+	rawSingle := "Message-ID: <cn-single-4m@example.com>\r\nFrom: a@example.com\r\nTo: b@example.com\r\nSubject: Single 4M CN\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + singlePartCN
+	parsedSingle := ParseBytes([]byte(rawSingle))
+	if len(parsedSingle.TextBody) > maxTotalTextBodyBytes || !utf8.ValidString(parsedSingle.TextBody) {
+		t.Fatalf("single 4MiB CN invalid: len=%d valid=%v", len(parsedSingle.TextBody), utf8.ValidString(parsedSingle.TextBody))
+	}
+	if !strings.HasPrefix(parsedSingle.TextBody, cnPhrase) || strings.ContainsRune(parsedSingle.TextBody, '\uFFFD') {
+		t.Fatalf("single 4MiB CN suffered GB18030 mojibake! prefix=%q", parsedSingle.TextBody[:60])
+	}
+
+	// Verify 4-byte UTF-8 emoji cut at 1, 2, and 3 dangling bytes trims cleanly without mojibake.
+	emojiBytes := []byte("前缀🎉")
+	for cut := len(emojiBytes) - 3; cut < len(emojiBytes); cut++ {
+		trimmed := trimIncompleteTrailingUTF8(emojiBytes[:cut])
+		if string(trimmed) != "前缀" {
+			t.Fatalf("cut=%d: trimIncompleteTrailingUTF8 got %q, want %q", cut, string(trimmed), "前缀")
+		}
+	}
+
+	// Verify genuine unlabelled GB18030 Chinese bytes are NOT broken by trimIncompleteTrailingUTF8.
+	gbkRaw := encodeGBK(t, "电子发票对账单")
+	if got := ensureUTF8(trimIncompleteTrailingUTF8(gbkRaw)); got != "电子发票对账单" {
+		t.Fatalf("GB18030 fallback regressed: got %q, want %q", got, "电子发票对账单")
+	}
+}

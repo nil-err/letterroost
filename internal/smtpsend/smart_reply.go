@@ -332,12 +332,28 @@ type ComposeContext struct {
 
 // BuildComposeContext computes reply, reply_all, or forward compose defaults for messageID,
 // including Smart Reply-From, RFC 5322 threading headers, self-excluded recipients, and quoted text.
+// Uses the process-wide shared HTMLBodyCache when no explicit cache is provided.
 func BuildComposeContext(
 	ctx context.Context,
 	store *db.Store,
 	storageMgr *storage.Manager,
 	messageID string,
 	mode string,
+) (*ComposeContext, error) {
+	return BuildComposeContextWithHTMLCache(ctx, store, storageMgr, messageID, mode, nil)
+}
+
+// BuildComposeContextWithHTMLCache computes reply, reply_all, or forward compose defaults using
+// the provided shared HTMLBodyCache (falling back to mimeparse.DefaultHTMLBodyCache when nil)
+// so on-demand .eml HTML parsing shares singleflight coalescing and bounded parse concurrency
+// with Web and MCP readers.
+func BuildComposeContextWithHTMLCache(
+	ctx context.Context,
+	store *db.Store,
+	storageMgr *storage.Manager,
+	messageID string,
+	mode string,
+	htmlCache *mimeparse.HTMLBodyCache,
 ) (*ComposeContext, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
@@ -463,9 +479,20 @@ func BuildComposeContext(
 	resolvedHTML := msg.HTMLBody
 	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(resolvedHTML) == "" &&
 		storageMgr != nil && strings.TrimSpace(msg.ArchiveRelPath) != "" {
-		if hf, herr := storageMgr.OpenArchive(msg.ArchiveRelPath); herr == nil {
-			resolvedHTML = mimeparse.ParseHTMLBody(hf)
-			_ = hf.Close()
+		cache := htmlCache
+		if cache == nil {
+			cache = mimeparse.DefaultHTMLBodyCache()
+		}
+		cacheKey := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
+		if htmlStr, herr := cache.GetOrLoad(cacheKey, func() (string, error) {
+			hf, oerr := storageMgr.OpenArchive(msg.ArchiveRelPath)
+			if oerr != nil {
+				return "", oerr
+			}
+			defer hf.Close()
+			return mimeparse.ParseHTMLBody(hf), nil
+		}); herr == nil {
+			resolvedHTML = htmlStr
 		}
 	}
 

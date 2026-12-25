@@ -3,6 +3,7 @@ package mimeparse
 import (
 	"container/list"
 	"io"
+	"strings"
 	"sync"
 )
 
@@ -14,6 +15,23 @@ const (
 	// DefaultHTMLParseConcurrency limits concurrent on-demand .eml HTML parses across distinct keys.
 	DefaultHTMLParseConcurrency = 4
 )
+
+var defaultHTMLBodyCache = NewHTMLBodyCache(DefaultHTMLCacheCapacity)
+
+// DefaultHTMLBodyCache returns the process-wide shared HTMLBodyCache fallback used when a
+// caller does not inject an explicit cache instance.
+func DefaultHTMLBodyCache() *HTMLBodyCache {
+	return defaultHTMLBodyCache
+}
+
+// ArchiveCacheKey constructs the canonical cache/singleflight key for an immutable .eml archive.
+func ArchiveCacheKey(archiveRelPath, contentSHA256 string) string {
+	rel := strings.TrimSpace(archiveRelPath)
+	if rel == "" {
+		return ""
+	}
+	return rel + "|" + strings.TrimSpace(contentSHA256)
+}
 
 type htmlCacheItem struct {
 	key  string

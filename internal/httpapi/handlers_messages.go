@@ -483,7 +483,7 @@ func (s *Server) loadMessageHTML(msg *db.Message) string {
 		return ""
 	}
 	if s.storage != nil && strings.TrimSpace(msg.ArchiveRelPath) != "" {
-		cacheKey := msg.ArchiveRelPath + "|" + msg.ContentSHA256
+		cacheKey := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
 		htmlStr, err := s.htmlCache.GetOrLoad(cacheKey, func() (string, error) {
 			f, oerr := s.storage.OpenArchive(msg.ArchiveRelPath)
 			if oerr != nil {

@@ -1740,7 +1740,7 @@ func (s *Server) toolCreateDraft(ctx context.Context, tc *TokenContext, rawArgs 
 			ctxMode = db.DraftModeReply
 		}
 		var err error
-		composeCtx, err = smtpsend.BuildComposeContext(ctx, s.store, s.storage, srcMsg.ID, ctxMode)
+		composeCtx, err = smtpsend.BuildComposeContextWithHTMLCache(ctx, s.store, s.storage, srcMsg.ID, ctxMode, s.htmlCache)
 		if err != nil {
 			return nil, auditMeta{AccountID: accountID, MessageID: srcMsg.ID}, execErr("reply_context_failed", err.Error())
 		}
@@ -1966,7 +1966,7 @@ func (s *Server) toolUpdateDraft(ctx context.Context, tc *TokenContext, rawArgs 
 			if terr != nil {
 				return nil, meta, terr
 			}
-			cc, cerr := smtpsend.BuildComposeContext(ctx, s.store, s.storage, srcMsg.ID, db.DraftModeReply)
+			cc, cerr := smtpsend.BuildComposeContextWithHTMLCache(ctx, s.store, s.storage, srcMsg.ID, db.DraftModeReply, s.htmlCache)
 			if cerr != nil {
 				return nil, meta, execErr("reply_context_failed", cerr.Error())
 			}
@@ -2413,7 +2413,7 @@ func (s *Server) loadMessageHTML(msg *db.Message) string {
 		return ""
 	}
 	if s.storage != nil && strings.TrimSpace(msg.ArchiveRelPath) != "" {
-		cacheKey := msg.ArchiveRelPath + "|" + msg.ContentSHA256
+		cacheKey := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
 		htmlStr, err := s.htmlCache.GetOrLoad(cacheKey, func() (string, error) {
 			f, oerr := s.storage.OpenArchive(msg.ArchiveRelPath)
 			if oerr != nil {

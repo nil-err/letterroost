@@ -1986,3 +1986,72 @@ func TestSendImmutableSnapshotIgnoresPostFreezeDBMutation(t *testing.T) {
 		t.Fatalf("expected exactly 1 SMTP delivery, got %d", fakeSrv.dataDelivered.Load())
 	}
 }
+
+func TestBuildComposeContextUsesSharedHTMLCacheSingleflight(t *testing.T) {
+	ctx := context.Background()
+	store, storageMgr, eng, _, acc := setupTestSendEnv(t, "127.0.0.1", 465, nil)
+
+	rawHTMLMail := "Message-ID: <smart-reply-sf@example.org>\r\n" +
+		"From: Partner <partner@example.com>\r\n" +
+		"To: Owner <owner@example.org>\r\n" +
+		"Subject: HTML Quote Cache Coalesce\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n\r\n" +
+		"<html><body><p>Disk body content</p></body></html>"
+
+	ing, err := eng.IngestLocal(ctx, archive.IngestRequest{
+		AccountID:   acc.ID,
+		Raw:         strings.NewReader(rawHTMLMail),
+		SkipTriage:  true,
+		SkipWebhook: true,
+	})
+	if err != nil {
+		t.Fatalf("IngestLocal: %v", err)
+	}
+
+	sharedCache := mimeparse.NewHTMLBodyCacheWithConcurrency(16, 1)
+	cacheKey := mimeparse.ArchiveCacheKey(ing.Message.ArchiveRelPath, ing.Message.ContentSHA256)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	const marker = "SMTPSEND_SINGLEFLIGHT_COALESCED_HTML"
+
+	var loaderWG sync.WaitGroup
+	loaderWG.Add(1)
+	go func() {
+		defer loaderWG.Done()
+		_, _ = sharedCache.GetOrLoad(cacheKey, func() (string, error) {
+			close(started)
+			<-release
+			return "<p>" + marker + "</p>", nil
+		})
+	}()
+	<-started
+
+	modes := []string{db.DraftModeReply, db.DraftModeForward}
+	results := make([]*ComposeContext, len(modes))
+	errs := make([]error, len(modes))
+	var callWG sync.WaitGroup
+	for i, mode := range modes {
+		callWG.Add(1)
+		go func(idx int, m string) {
+			defer callWG.Done()
+			results[idx], errs[idx] = BuildComposeContextWithHTMLCache(ctx, store, storageMgr, ing.Message.ID, m, sharedCache)
+		}(i, mode)
+	}
+
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	callWG.Wait()
+	loaderWG.Wait()
+
+	for i, mode := range modes {
+		if errs[i] != nil {
+			t.Fatalf("mode=%s BuildComposeContextWithHTMLCache err: %v", mode, errs[i])
+		}
+		if !strings.Contains(results[i].TextBody, marker) {
+			t.Fatalf("mode=%s bypassed shared HTMLBodyCache singleflight: got %q", mode, results[i].TextBody)
+		}
+	}
+	if sharedCache.Len() != 1 {
+		t.Fatalf("expected sharedCache.Len()=1, got %d", sharedCache.Len())
+	}
+}

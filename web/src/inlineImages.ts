@@ -10,6 +10,7 @@ const SAFE_RASTER_TYPES = new Set([
   'image/webp',
 ])
 
+const DATA_IMAGE_PREFIX_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,/i
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i
 
 export interface InlineAttachmentDescriptor {
@@ -22,6 +23,8 @@ export interface InlineExpansionBudget {
   replacements: number
   maxTotalBytes: number
   maxReplacements: number
+  validatedDataURIs: Map<string, boolean>
+  validationCalls: number
 }
 
 export function createInlineExpansionBudget(
@@ -33,6 +36,8 @@ export function createInlineExpansionBudget(
     replacements: 0,
     maxTotalBytes,
     maxReplacements,
+    validatedDataURIs: new Map<string, boolean>(),
+    validationCalls: 0,
   }
 }
 
@@ -41,7 +46,24 @@ export function isSafeInlineImageType(contentType: string): boolean {
 }
 
 export function isSafeDataImageURI(src: string): boolean {
-  return SAFE_DATA_IMAGE_RE.test((src || '').trim())
+  const trimmed = (src || '').trim()
+  return DATA_IMAGE_PREFIX_RE.test(trimmed) && SAFE_DATA_IMAGE_RE.test(trimmed)
+}
+
+function isSafeDataImageURICached(uri: string, budget: InlineExpansionBudget): boolean {
+  let cache = budget.validatedDataURIs
+  if (!cache) {
+    cache = new Map<string, boolean>()
+    budget.validatedDataURIs = cache
+  }
+  const cached = cache.get(uri)
+  if (cached !== undefined) {
+    return cached
+  }
+  budget.validationCalls = (budget.validationCalls || 0) + 1
+  const valid = isSafeDataImageURI(uri)
+  cache.set(uri, valid)
+  return valid
 }
 
 /**
@@ -121,27 +143,35 @@ export function evaluateEmailImageSrc(
   const { allowRemoteImages, allowedInlineSrcs, inlineImageMap, budget } = options
 
   if (allowedInlineSrcs?.has(src)) {
-    const resolved = inlineImageMap?.[src]
-    if (!resolved || !isSafeDataImageURI(resolved)) {
+    const resolved = inlineImageMap?.[src]?.trim()
+    if (!resolved) {
       return { action: 'strip', reason: 'unresolved_inline' }
     }
+    // Check replacement count and byte budget BEFORE any regex validation of large data URIs.
     if (
       budget.replacements >= budget.maxReplacements ||
       budget.totalBytes + resolved.length > budget.maxTotalBytes
     ) {
       return { action: 'strip', reason: 'budget_exceeded' }
     }
+    if (!isSafeDataImageURICached(resolved, budget)) {
+      return { action: 'strip', reason: 'unresolved_inline' }
+    }
     budget.replacements++
     budget.totalBytes += resolved.length
     return { action: 'replace', src: resolved }
   }
 
-  if (isSafeDataImageURI(src)) {
+  if (DATA_IMAGE_PREFIX_RE.test(src)) {
+    // Check budget BEFORE full-payload base64 validation so repeated huge data URIs fail in O(1).
     if (
       budget.replacements >= budget.maxReplacements ||
       budget.totalBytes + src.length > budget.maxTotalBytes
     ) {
       return { action: 'strip', reason: 'budget_exceeded' }
+    }
+    if (!isSafeDataImageURICached(src, budget)) {
+      return { action: 'strip', reason: 'disallowed_src' }
     }
     budget.replacements++
     budget.totalBytes += src.length

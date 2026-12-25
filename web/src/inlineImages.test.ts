@@ -89,5 +89,85 @@ describe('Inline image allowlist and expansion budget (P1-5 / P1-6)', () => {
     assert.equal(budget.replacements, 2)
     assert.equal(budget.totalBytes, 600)
     assert.ok(budget.totalBytes <= budget.maxTotalBytes)
+    assert.equal(budget.validationCalls, 1)
+  })
+
+  it('checks budget before regex scanning and caches validation per unique large data URI (R2-4)', () => {
+    const allowed = buildAllowedInlineImageSrcs('msg_repeat', [
+      { id: 'att_huge', content_type: 'image/png' },
+      { id: 'att_extra', content_type: 'image/png' },
+      { id: 'att_bad', content_type: 'image/png' },
+    ])
+    const hugeSrc = './api/messages/msg_repeat/attachments/att_huge?inline=1'
+    const extraSrc = './api/messages/msg_repeat/attachments/att_extra?inline=1'
+    const badSrc = './api/messages/msg_repeat/attachments/att_bad?inline=1'
+
+    const hugeDataURI = 'data:image/png;base64,' + 'A'.repeat(300_000)
+    const extraDataURI = 'data:image/png;base64,' + 'B'.repeat(300_000)
+    const badDataURI = 'data:image/png;base64,NOT*VALID*BASE64!'
+
+    // Budget allows at most 2 x 300KB expansions (700_000 bytes).
+    const budget = createInlineExpansionBudget(700_000, 24)
+    const imageMap = {
+      [hugeSrc]: hugeDataURI,
+      [extraSrc]: extraDataURI,
+      [badSrc]: badDataURI,
+    }
+
+    // 1. 500 repeated references to hugeSrc MUST validate hugeDataURI strictly ONCE.
+    for (let i = 0; i < 500; i++) {
+      const d = evaluateEmailImageSrc(hugeSrc, {
+        allowRemoteImages: false,
+        allowedInlineSrcs: allowed,
+        inlineImageMap: imageMap,
+        budget,
+      })
+      if (i < 2) {
+        assert.equal(d.action, 'replace')
+      } else {
+        assert.deepEqual(d, { action: 'strip', reason: 'budget_exceeded' })
+      }
+    }
+    assert.equal(budget.validationCalls, 1)
+
+    // 2. Once budget is exhausted, a brand-new huge data URI MUST fail in O(1) with 0 new regex scans.
+    const dExtra = evaluateEmailImageSrc(extraSrc, {
+      allowRemoteImages: false,
+      allowedInlineSrcs: allowed,
+      inlineImageMap: imageMap,
+      budget,
+    })
+    assert.deepEqual(dExtra, { action: 'strip', reason: 'budget_exceeded' })
+    assert.equal(budget.validationCalls, 1)
+
+    // 3. Raw repeated data: URI in HTML also checks budget before regex & validates at most once.
+    const rawBudget = createInlineExpansionBudget(700_000, 24)
+    for (let i = 0; i < 500; i++) {
+      const d = evaluateEmailImageSrc(hugeDataURI, {
+        allowRemoteImages: false,
+        budget: rawBudget,
+      })
+      if (i < 2) {
+        assert.equal(d.action, 'keep')
+      } else {
+        assert.deepEqual(d, { action: 'strip', reason: 'budget_exceeded' })
+      }
+    }
+    assert.equal(rawBudget.validationCalls, 1)
+
+    // 4. Invalid base64 data URI is rejected and cached (never re-scanned on repeats).
+    const badBudget = createInlineExpansionBudget(700_000, 24)
+    for (let i = 0; i < 50; i++) {
+      assert.deepEqual(
+        evaluateEmailImageSrc(badSrc, {
+          allowRemoteImages: false,
+          allowedInlineSrcs: allowed,
+          inlineImageMap: imageMap,
+          budget: badBudget,
+        }),
+        { action: 'strip', reason: 'unresolved_inline' },
+      )
+    }
+    assert.equal(badBudget.validationCalls, 1)
   })
 })

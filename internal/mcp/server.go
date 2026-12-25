@@ -39,6 +39,7 @@ type RemoteRemovalTrigger interface {
 type Config struct {
 	PublicBaseURL string
 	ServerVersion string
+	HTMLCache     *mimeparse.HTMLBodyCache
 	Logger        *slog.Logger
 	Clock         func() time.Time
 }
@@ -88,19 +89,31 @@ func NewServer(
 	if ver == "" {
 		ver = DefaultServerVersion
 	}
+	htmlCache := cfg.HTMLCache
+	if htmlCache == nil {
+		htmlCache = mimeparse.NewHTMLBodyCache(mimeparse.DefaultHTMLCacheCapacity)
+	}
 	return &Server{
 		store:                    store,
 		storage:                  storageMgr,
 		archive:                  archiveEngine,
 		sender:                   sender,
 		removalTrigger:           removalTrigger,
-		htmlCache:                mimeparse.NewHTMLBodyCache(mimeparse.DefaultHTMLCacheCapacity),
+		htmlCache:                htmlCache,
 		publicBaseURL:            strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"),
 		serverVersion:            ver,
 		workAccountsBlockMCPSend: true, // Hard lock: enabled and never mutable via MCP.
 		logger:                   logger,
 		now:                      clock,
 	}
+}
+
+// HTMLCache returns the shared bounded HTML body cache used by this MCP server.
+func (s *Server) HTMLCache() *mimeparse.HTMLBodyCache {
+	if s == nil {
+		return nil
+	}
+	return s.htmlCache
 }
 
 // WorkAccountsBlockMCPSend reports the immutable system hard lock status.

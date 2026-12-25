@@ -114,7 +114,7 @@ func (s *Server) handleComposeContext(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cc, err := smtpsend.BuildComposeContext(ctx, s.store, s.storage, msgID, mode)
+	cc, err := smtpsend.BuildComposeContextWithHTMLCache(ctx, s.store, s.storage, msgID, mode, s.htmlCache)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "message not found")

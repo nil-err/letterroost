@@ -25,6 +25,7 @@ import (
 	"github.com/nil-err/letterroost/internal/db"
 	"github.com/nil-err/letterroost/internal/imapsync"
 	"github.com/nil-err/letterroost/internal/mcp"
+	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/oauth"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
@@ -1109,24 +1110,33 @@ func TestWave2AuthenticatorCacheGenerationGuard(t *testing.T) {
 		t.Fatalf("stale snapshot clobbered latest epoch: got %q want %q", gotEpoch, latestEpoch)
 	}
 
-	// 2. Concurrent stale revoked-session refreshes cannot drop any newly revoked JTI.
+	// 2. Concurrent stale revoked-session refreshes cannot drop any newly revoked JTI AND
+	// concurrent isRevokedCached refreshes + recordRevoked writes MUST never trigger a map data race.
 	exp := now.Add(24 * time.Hour)
 	a.cacheMu.Lock()
 	a.revokedLoadedAt = time.Time{}
 	a.cacheMu.Unlock()
 
-	revokedJTIs := make([]string, 0, 12)
+	revokedJTIs := make([]string, 0, 24)
 	var wg2 sync.WaitGroup
-	for i := 0; i < 16; i++ {
+	for i := 0; i < 24; i++ {
 		wg2.Add(1)
-		go func() {
+		go func(worker int) {
 			defer wg2.Done()
-			for j := 0; j < 25; j++ {
-				_, _ = a.isRevokedCached("jti-probe")
+			for j := 0; j < 60; j++ {
+				if j%3 == 0 {
+					// Force frequent uncached refresh paths concurrently with recordRevoked writes.
+					a.cacheMu.Lock()
+					a.revokedLoadedAt = time.Time{}
+					a.cacheMu.Unlock()
+				}
+				if _, err := a.isRevokedCached("jti-probe-missing"); err != nil {
+					t.Errorf("worker %d isRevokedCached error: %v", worker, err)
+				}
 			}
-		}()
+		}(i)
 	}
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 24; i++ {
 		jti := "jti-revoked-" + randomBase32()[:8]
 		revokedJTIs = append(revokedJTIs, jti)
 		if err := db.RevokeSession(ctx, store.DB(), jti, exp); err != nil {
@@ -1148,6 +1158,268 @@ func TestWave2AuthenticatorCacheGenerationGuard(t *testing.T) {
 		if !revoked {
 			t.Fatalf("CRITICAL: revoked JTI %q was lost due to stale snapshot overwrite", jti)
 		}
+	}
+}
+
+func TestWave2WebAndMCPReplyShareHTMLCacheSingleflight(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "mailhub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	storageMgr, err := storage.NewManager(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storageMgr.Close()
+	keyB64, _ := crypto.GenerateKeyBase64()
+	cipher, _ := crypto.NewFromString(keyB64)
+	engine := archive.NewEngine(store, storageMgr)
+	passHash, _ := auth.HashPasswordWithParams("pass123456", auth.Argon2Params{Memory: 8 * 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32})
+	sessions, _ := auth.NewSessionManager([]byte("test-session-secret-key-32-bytes!"))
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	apiSrv, err := NewServer(store, storageMgr, cipher, engine, nil, nil, sessions, nil, Config{
+		AdminUser:         "admin",
+		AdminPasswordHash: passHash,
+		Clock:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if apiSrv.htmlCache == nil || apiSrv.htmlCache != apiSrv.mcpServer.HTMLCache() {
+		t.Fatalf("expected httpapi.Server and mcp.Server to share the exact same HTMLBodyCache instance")
+	}
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	acc := &db.Account{
+		Name:         "Personal",
+		Email:        "owner@example.com",
+		ProviderType: "purelymail",
+		Sensitivity:  db.SensitivityPersonal,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	rawHTMLMail := "Message-ID: <shared-sf-reply@example.com>\r\n" +
+		"From: Sender <sender@example.com>\r\n" +
+		"To: Owner <owner@example.com>\r\n" +
+		"Subject: Shared Singleflight HTML Reply\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n\r\n" +
+		"<html><body><p>Original disk HTML body</p></body></html>"
+	ing, err := engine.IngestLocal(ctx, archive.IngestRequest{
+		AccountID:   acc.ID,
+		Raw:         strings.NewReader(rawHTMLMail),
+		SkipTriage:  true,
+		SkipWebhook: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Authenticate Web client & create MCP PAT with read+draft scopes.
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar}
+	loginBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "pass123456"})
+	loginReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/login", bytes.NewReader(loginBody))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("Origin", ts.URL)
+	loginResp, err := cli.Do(loginReq)
+	if err != nil || loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: err=%v resp=%v", err, loginResp)
+	}
+	loginResp.Body.Close()
+
+	plainPAT, patHash, patPrefix, err := mcp.GeneratePAT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateMCPToken(ctx, store.DB(), &db.MCPToken{
+		Name:              "reply-sf-test",
+		TokenPrefix:       patPrefix,
+		TokenHash:         patHash,
+		ScopesJSON:        `["read","draft"]`,
+		AccountScopesJSON: `["` + acc.ID + `"]`,
+		Enabled:           true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold a single in-flight load on the shared HTMLBodyCache key; Web read, Web compose-context,
+	// and MCP reply create_draft MUST all coalesce onto this single in-flight call.
+	cacheKey := mimeparse.ArchiveCacheKey(ing.Message.ArchiveRelPath, ing.Message.ContentSHA256)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	const marker = "COALESCED_SHARED_HTML_CACHE_MARKER"
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = apiSrv.htmlCache.GetOrLoad(cacheKey, func() (string, error) {
+			close(started)
+			<-release
+			return "<html><body><p>" + marker + "</p></body></html>", nil
+		})
+	}()
+	<-started
+
+	var webReadText, webComposeText, mcpGetHTML, mcpDraftID string
+	mcpCreateDraftDone := make(chan struct{})
+	var reqWG sync.WaitGroup
+	reqWG.Add(4)
+
+	// 1. Web GET /api/messages/{id}
+	go func() {
+		defer reqWG.Done()
+		resp, err := cli.Get(ts.URL + "/api/messages/" + ing.Message.ID)
+		if err != nil {
+			t.Errorf("web get message err: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Message struct {
+				TextBody string `json:"text_body"`
+			} `json:"message"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Errorf("decode web get message: %v", err)
+			return
+		}
+		webReadText = out.Message.TextBody
+	}()
+
+	// 2. Web GET /api/messages/{id}/compose-context?mode=reply
+	go func() {
+		defer reqWG.Done()
+		resp, err := cli.Get(ts.URL + "/api/messages/" + ing.Message.ID + "/compose-context?mode=reply")
+		if err != nil {
+			t.Errorf("web compose-context err: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		var out struct {
+			TextBody string `json:"text_body"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Errorf("decode web compose-context: %v", err)
+			return
+		}
+		webComposeText = out.TextBody
+	}()
+
+	// 3. MCP get_message (reads HTML via shared s.htmlCache)
+	go func() {
+		defer reqWG.Done()
+		rpcBody, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "get_message",
+				"arguments": map[string]any{
+					"message_id": ing.Message.ID,
+				},
+			},
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(rpcBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+plainPAT)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Errorf("mcp get_message err: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		var rpcResp struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&rpcResp); err != nil {
+			t.Errorf("decode mcp get_message: %v", err)
+			return
+		}
+		if len(rpcResp.Result.Content) > 0 {
+			mcpGetHTML = rpcResp.Result.Content[0].Text
+		}
+	}()
+
+	// 4. MCP create_draft (mode=reply) -> invokes smtpsend.BuildComposeContextWithHTMLCache
+	//    MUST block on the shared singleflight loader rather than bypassing it to read disk directly.
+	go func() {
+		defer reqWG.Done()
+		defer close(mcpCreateDraftDone)
+		rpcBody, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "create_draft",
+				"arguments": map[string]any{
+					"reply_to_message_id": ing.Message.ID,
+					"mode":                "reply",
+					"text_body":           "Thanks!",
+				},
+			},
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(rpcBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+plainPAT)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Errorf("mcp create_draft err: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		var rpcResp struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&rpcResp); err != nil {
+			t.Errorf("decode mcp create_draft: %v", err)
+			return
+		}
+		if len(rpcResp.Result.Content) > 0 {
+			var payload struct {
+				DraftID string `json:"draft_id"`
+			}
+			_ = json.Unmarshal([]byte(rpcResp.Result.Content[0].Text), &payload)
+			mcpDraftID = payload.DraftID
+		}
+	}()
+
+	// Verify MCP create_draft cannot bypass the shared in-flight singleflight before release.
+	select {
+	case <-mcpCreateDraftDone:
+		close(release)
+		t.Fatal("MCP create_draft finished before shared HTMLBodyCache singleflight released (bypassed shared cache)")
+	case <-time.After(60 * time.Millisecond):
+	}
+	close(release)
+	reqWG.Wait()
+	wg.Wait()
+
+	if !strings.Contains(webReadText, marker) {
+		t.Fatalf("Web GET /api/messages bypassed shared HTML cache singleflight: got %q", webReadText)
+	}
+	if !strings.Contains(webComposeText, marker) {
+		t.Fatalf("Web compose-context bypassed shared HTML cache singleflight: got %q", webComposeText)
+	}
+	if !strings.Contains(mcpGetHTML, marker) {
+		t.Fatalf("MCP get_message bypassed shared HTML cache singleflight: got %q", mcpGetHTML)
+	}
+	if mcpDraftID == "" {
+		t.Fatal("MCP create_draft failed to create reply draft after singleflight release")
 	}
 }
 

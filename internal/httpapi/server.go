@@ -41,6 +41,7 @@ type Config struct {
 	MaxDraftAttachmentBytes int64
 	WebhookWorker           *webhook.Worker
 	MCPServer               *mcp.Server
+	HTMLCache               *mimeparse.HTMLBodyCache
 }
 
 // Server serves LetterRoost's REST API, Streamable HTTP MCP endpoint (/mcp), and embedded React SPA.
@@ -112,6 +113,14 @@ func NewServer(
 			Logger:        logger,
 		})
 	}
+	htmlCache := cfg.HTMLCache
+	if htmlCache == nil && cfg.MCPServer != nil {
+		htmlCache = cfg.MCPServer.HTMLCache()
+	}
+	if htmlCache == nil {
+		htmlCache = mimeparse.NewHTMLBodyCache(mimeparse.DefaultHTMLCacheCapacity)
+	}
+
 	mcpServer := cfg.MCPServer
 	if mcpServer == nil {
 		var removalTrig mcp.RemoteRemovalTrigger
@@ -120,6 +129,7 @@ func NewServer(
 		}
 		mcpServer = mcp.NewServer(store, storageMgr, archiveEngine, cfg.Sender, removalTrig, mcp.Config{
 			PublicBaseURL: cfg.PublicBaseURL,
+			HTMLCache:     htmlCache,
 			Logger:        logger,
 			Clock:         clock,
 		})
@@ -137,7 +147,7 @@ func NewServer(
 		smtpDialer:              cfg.SMTPDialer,
 		webhookWorker:           webhookWorker,
 		mcpServer:               mcpServer,
-		htmlCache:               mimeparse.NewHTMLBodyCache(mimeparse.DefaultHTMLCacheCapacity),
+		htmlCache:               htmlCache,
 		maxDraftAttachmentBytes: maxAttBytes,
 		sessions:                sessions,
 		limiter:                 limiter,

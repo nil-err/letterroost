@@ -406,7 +406,7 @@ func walkEntity(e *message.Entity, partID string, res *ParsedMessage, textParts,
 	}
 	truncated := int64(len(rawBody)) > readLimit
 	if truncated {
-		rawBody = rawBody[:readLimit]
+		rawBody = trimIncompleteTrailingUTF8(rawBody[:readLimit])
 		if warnedPtr != nil && !*warnedPtr {
 			*warnedPtr = true
 			addWarn("total " + budgetLabel + " body budget exceeded; truncated")
@@ -467,6 +467,28 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:cut]
 }
 
+// trimIncompleteTrailingUTF8 drops an incomplete trailing multi-byte UTF-8 sequence (1–3 bytes)
+// introduced by slicing a stream at a hard byte budget, ONLY when the prefix before that sequence
+// is valid UTF-8. Genuine non-UTF-8 encodings (e.g. GB18030) are preserved intact for fallback.
+func trimIncompleteTrailingUTF8(raw []byte) []byte {
+	if len(raw) == 0 || utf8.Valid(raw) {
+		return raw
+	}
+	// Walk back at most 3 bytes over UTF-8 continuation bytes (10xxxxxx) to locate the lead byte.
+	i := len(raw) - 1
+	minIdx := len(raw) - 4
+	if minIdx < 0 {
+		minIdx = 0
+	}
+	for i > minIdx && (raw[i]&0xC0) == 0x80 {
+		i--
+	}
+	if !utf8.FullRune(raw[i:]) && utf8.Valid(raw[:i]) {
+		return raw[:i]
+	}
+	return raw
+}
+
 func fallbackParseFromBytes(raw []byte, res *ParsedMessage, addWarn func(string)) {
 	if len(raw) == 0 {
 		return
@@ -480,7 +502,10 @@ func fallbackParseFromBytes(raw []byte, res *ParsedMessage, addWarn func(string)
 			}
 		}
 		extractHeaders(&h, res, addWarn)
-		b, _ := io.ReadAll(io.LimitReader(m.Body, maxTextBodyBytes))
+		b, _ := io.ReadAll(io.LimitReader(m.Body, maxTextBodyBytes+1))
+		if len(b) > maxTextBodyBytes {
+			b = trimIncompleteTrailingUTF8(b[:maxTextBodyBytes])
+		}
 		res.TextBody = strings.TrimSpace(ensureUTF8(b))
 		return
 	}
