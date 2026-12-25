@@ -1704,6 +1704,9 @@ func TestBuildComposeContextLongHTMLOnlyExceeds64KiBPreservesTail(t *testing.T) 
 	if err != nil {
 		t.Fatalf("IngestLocal huge html-only: %v", err)
 	}
+	if !ing.Message.TextBodyDerived {
+		t.Fatal("expected persisted text_body_derived=true for HTML-only email")
+	}
 	if len(ing.Message.TextBody) == 0 || len(ing.Message.TextBody) > mimeparse.MaxIndexedHTMLTextBytes {
 		t.Fatalf("expected capped indexed TextBody <= %d, got %d", mimeparse.MaxIndexedHTMLTextBytes, len(ing.Message.TextBody))
 	}
@@ -1711,34 +1714,45 @@ func TestBuildComposeContextLongHTMLOnlyExceeds64KiBPreservesTail(t *testing.T) 
 		t.Fatal("test setup error: tailMarker must fall beyond 64 KiB indexed TextBody cap")
 	}
 
-	for _, mode := range []string{db.DraftModeReply, db.DraftModeForward} {
-		cc, err := BuildComposeContext(ctx, store, storageMgr, ing.Message.ID, mode)
-		if err != nil {
-			t.Fatalf("BuildComposeContext(%s): %v", mode, err)
+	// Also simulate an older/different parser backfill stored in text_body while text_body_derived=1:
+	// quoting must still convert full HTMLBody rather than relying on prefix equality.
+	for _, overwriteLegacyDerived := range []bool{false, true} {
+		if overwriteLegacyDerived {
+			if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET text_body = 'LEGACY_DIFFERENT_PARSER_TEXT' WHERE id = ?`, ing.Message.ID); err != nil {
+				t.Fatalf("overwrite derived text_body: %v", err)
+			}
 		}
-		if !strings.Contains(cc.TextBody, tailMarker) {
-			t.Fatalf("mode=%s lost tail beyond 64 KiB cap (len=%d)", mode, len(cc.TextBody))
-		}
-		if len(cc.TextBody) <= mimeparse.MaxIndexedHTMLTextBytes {
-			t.Fatalf("mode=%s expected complete >64 KiB quoted body, got len=%d", mode, len(cc.TextBody))
+		for _, mode := range []string{db.DraftModeReply, db.DraftModeForward} {
+			cc, err := BuildComposeContext(ctx, store, storageMgr, ing.Message.ID, mode)
+			if err != nil {
+				t.Fatalf("overwrite=%v BuildComposeContext(%s): %v", overwriteLegacyDerived, mode, err)
+			}
+			if !strings.Contains(cc.TextBody, tailMarker) {
+				t.Fatalf("overwrite=%v mode=%s lost tail beyond 64 KiB cap (len=%d)", overwriteLegacyDerived, mode, len(cc.TextBody))
+			}
+			if len(cc.TextBody) <= mimeparse.MaxIndexedHTMLTextBytes {
+				t.Fatalf("overwrite=%v mode=%s expected complete >64 KiB quoted body, got len=%d", overwriteLegacyDerived, mode, len(cc.TextBody))
+			}
 		}
 	}
 
-	// Genuine multipart/alternative with short text/plain + >64 KiB HTML must preserve text/plain priority.
-	const realPlain = "Concise authoritative text/plain summary."
+	// Genuine multipart/alternative whose text/plain is BYTE-FOR-BYTE IDENTICAL to the 64 KiB
+	// prefix of HTMLToPlainText(hugeHTML) (text_body_derived=0) MUST keep genuine text/plain
+	// without substituting the full HTML tail!
+	exact64KPrefix := mimeparse.HTMLToIndexedPlainText(hugeHTML, mimeparse.MaxIndexedHTMLTextBytes)
 	rawAlt := strings.Join([]string{
 		"From: Finance <finance@partner.test>",
 		"To: owner@example.org",
 		"Date: Tue, 08 Dec 2026 11:05:00 +0000",
 		"Message-ID: <multipart-priority-over-64k@partner.test>",
-		"Subject: Multipart With Huge HTML",
+		"Subject: Multipart With Identical 64K Prefix",
 		"MIME-Version: 1.0",
 		`Content-Type: multipart/alternative; boundary="mix-alt-64k"`,
 		"",
 		"--mix-alt-64k",
 		"Content-Type: text/plain; charset=utf-8",
 		"",
-		realPlain,
+		exact64KPrefix,
 		"--mix-alt-64k",
 		"Content-Type: text/html; charset=utf-8",
 		"",
@@ -1753,12 +1767,18 @@ func TestBuildComposeContextLongHTMLOnlyExceeds64KiBPreservesTail(t *testing.T) 
 	if err != nil {
 		t.Fatalf("IngestLocal multipart: %v", err)
 	}
+	if ingAlt.Message.TextBodyDerived {
+		t.Fatal("expected text_body_derived=false for genuine multipart/alternative")
+	}
 	ccAlt, err := BuildComposeContext(ctx, store, storageMgr, ingAlt.Message.ID, db.DraftModeReply)
 	if err != nil {
 		t.Fatalf("BuildComposeContext multipart reply: %v", err)
 	}
-	if !strings.Contains(ccAlt.TextBody, realPlain) || strings.Contains(ccAlt.TextBody, tailMarker) {
-		t.Fatalf("multipart reply should keep genuine text/plain priority, got len=%d", len(ccAlt.TextBody))
+	if strings.Contains(ccAlt.TextBody, tailMarker) {
+		t.Fatalf("genuine text/plain (text_body_derived=0) matching 64 KiB HTML prefix was wrongly replaced with full HTML tail")
+	}
+	if !strings.Contains(ccAlt.TextBody, exact64KPrefix[:120]) {
+		t.Fatalf("expected genuine text/plain body preserved in reply quote")
 	}
 }
 

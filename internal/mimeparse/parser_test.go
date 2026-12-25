@@ -514,12 +514,12 @@ func TestHTMLToPlainTextImplicitHeadClosure(t *testing.T) {
 	}
 }
 
-func TestResolveFullPlainTextLongHTMLOnlyVsMultipart(t *testing.T) {
+func TestParseBytesTextBodyDerivedFlag(t *testing.T) {
 	const tailMarker = "LONG_HTML_TAIL_MARKER_BEYOND_64K"
 	hugeHTML := "<html><body><p>" + strings.Repeat("Statement line item details for reconciliation. ", 1800) + "</p><p>" + tailMarker + "</p></body></html>"
 
-	// 1) Long HTML-only email (>64 KiB): TextBody is capped at 64 KiB for FTS5,
-	//    while ResolveFullPlainText recovers the complete plain text including tailMarker.
+	// 1) Long HTML-only email (>64 KiB): TextBody is capped at 64 KiB for FTS5 and
+	//    explicitly flagged as TextBodyDerivedFromHTML=true.
 	rawHTMLOnly := "From: bank@example.org\r\nTo: owner@example.org\r\nSubject: Long HTML\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + hugeHTML
 	parsedHTMLOnly := ParseBytes([]byte(rawHTMLOnly))
 	if !parsedHTMLOnly.TextBodyDerivedFromHTML {
@@ -528,25 +528,21 @@ func TestResolveFullPlainTextLongHTMLOnlyVsMultipart(t *testing.T) {
 	if strings.Contains(parsedHTMLOnly.TextBody, tailMarker) {
 		t.Fatal("test setup error: indexed TextBody should have been capped before tailMarker")
 	}
-	full := ResolveFullPlainText(parsedHTMLOnly.TextBody, parsedHTMLOnly.HTMLBody)
-	if !strings.Contains(full, tailMarker) || len(full) <= MaxIndexedHTMLTextBytes {
-		t.Fatalf("ResolveFullPlainText did not recover full HTML body: len=%d hasTail=%v", len(full), strings.Contains(full, tailMarker))
-	}
 
-	// 2) Genuine multipart/alternative with distinct text/plain + huge HTML:
-	//    genuine text/plain MUST retain priority.
-	const realPlain = "Genuine short plain-text version."
+	// 2) Genuine multipart/alternative whose text/plain equals the exact 64 KiB prefix of
+	//    HTMLToPlainText(hugeHTML): MUST still record TextBodyDerivedFromHTML=false.
+	exact64KPrefix := HTMLToIndexedPlainText(hugeHTML, MaxIndexedHTMLTextBytes)
 	rawMultipart := strings.Join([]string{
 		"From: sender@example.org",
 		"To: owner@example.org",
-		"Subject: Multipart Priority",
+		"Subject: Multipart Identical Prefix",
 		"MIME-Version: 1.0",
 		`Content-Type: multipart/alternative; boundary="b-alt-1"`,
 		"",
 		"--b-alt-1",
 		"Content-Type: text/plain; charset=utf-8",
 		"",
-		realPlain,
+		exact64KPrefix,
 		"--b-alt-1",
 		"Content-Type: text/html; charset=utf-8",
 		"",
@@ -555,10 +551,9 @@ func TestResolveFullPlainTextLongHTMLOnlyVsMultipart(t *testing.T) {
 	}, "\r\n")
 	parsedAlt := ParseBytes([]byte(rawMultipart))
 	if parsedAlt.TextBodyDerivedFromHTML {
-		t.Fatal("expected TextBodyDerivedFromHTML=false for genuine multipart/alternative")
+		t.Fatal("expected TextBodyDerivedFromHTML=false for genuine multipart/alternative even when text/plain matches 64 KiB HTML prefix")
 	}
-	gotAlt := ResolveFullPlainText(parsedAlt.TextBody, parsedAlt.HTMLBody)
-	if gotAlt != realPlain {
-		t.Fatalf("ResolveFullPlainText overrode genuine text/plain: got len=%d %q", len(gotAlt), gotAlt)
+	if parsedAlt.TextBody != exact64KPrefix {
+		t.Fatalf("expected genuine text/plain preserved verbatim, got len=%d want len=%d", len(parsedAlt.TextBody), len(exact64KPrefix))
 	}
 }

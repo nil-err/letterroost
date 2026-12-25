@@ -130,36 +130,6 @@ func HTMLToIndexedPlainText(rawHTML string, maxBytes int) string {
 	return truncatePlainTextUTF8(HTMLToPlainText(rawHTML), maxBytes)
 }
 
-// ResolveFullPlainText returns the complete plain-text body for a stored message.
-// A genuine text/plain body always retains priority over HTMLBody. When TextBody is empty
-// or matches the capped 64 KiB HTML-derived index text written by HTMLToIndexedPlainText,
-// full HTMLToPlainText(HTMLBody) is returned so long HTML-only emails (>64 KiB) keep their
-// tail in reply/forward quotes and report accurate truncation in MCP reads.
-func ResolveFullPlainText(textBody, htmlBody string) string {
-	trimmedText := strings.TrimSpace(textBody)
-	trimmedHTML := strings.TrimSpace(htmlBody)
-	if trimmedHTML == "" {
-		return trimmedText
-	}
-	if trimmedText == "" {
-		return HTMLToPlainText(htmlBody)
-	}
-	// Stored text longer than MaxIndexedHTMLTextBytes cannot be a capped HTML-derived extract.
-	if len(trimmedText) > MaxIndexedHTMLTextBytes {
-		return trimmedText
-	}
-	// HTML far below the 64 KiB cap cannot expand past MaxIndexedHTMLTextBytes after stripping tags.
-	if len(trimmedHTML) < MaxIndexedHTMLTextBytes/2 {
-		return trimmedText
-	}
-	fullFromHTML := HTMLToPlainText(htmlBody)
-	if len(fullFromHTML) > MaxIndexedHTMLTextBytes &&
-		trimmedText == truncatePlainTextUTF8(fullFromHTML, MaxIndexedHTMLTextBytes) {
-		return fullFromHTML
-	}
-	return trimmedText
-}
-
 func truncatePlainTextUTF8(plain string, maxBytes int) string {
 	if maxBytes <= 0 || len(plain) <= maxBytes {
 		return plain

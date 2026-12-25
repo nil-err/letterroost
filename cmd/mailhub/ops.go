@@ -598,9 +598,10 @@ func reparseDates(ctx context.Context, dataDir string, dryRun bool) (*reparseDat
 }
 
 type ftsBackfillPlan struct {
-	MessageID string
-	TextBody  string
-	Snippet   string
+	MessageID       string
+	TextBody        string
+	TextBodyDerived bool
+	Snippet         string
 }
 
 type reindexFTSReport struct {
@@ -718,9 +719,10 @@ func reindexFTS(ctx context.Context, dataDir string, dryRun bool) (*reindexFTSRe
 			continue
 		}
 		planned = append(planned, ftsBackfillPlan{
-			MessageID: cand.ID,
-			TextBody:  textBody,
-			Snippet:   parsed.Snippet,
+			MessageID:       cand.ID,
+			TextBody:        textBody,
+			TextBodyDerived: parsed.TextBodyDerivedFromHTML,
+			Snippet:         parsed.Snippet,
 		})
 	}
 
@@ -739,7 +741,7 @@ func reindexFTS(ctx context.Context, dataDir string, dryRun bool) (*reindexFTSRe
 		batch := planned[start:end]
 		err := store.WithTx(ctx, func(tx *sql.Tx) error {
 			for _, item := range batch {
-				if err := db.UpdateMessageTextBodyAndSnippet(ctx, tx, item.MessageID, item.TextBody, item.Snippet, now); err != nil {
+				if err := db.UpdateMessageTextBodyAndSnippet(ctx, tx, item.MessageID, item.TextBody, item.Snippet, item.TextBodyDerived, now); err != nil {
 					return err
 				}
 			}

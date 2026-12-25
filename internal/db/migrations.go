@@ -456,4 +456,11 @@ CREATE TABLE web_session_revoked (
 CREATE INDEX web_session_revoked_expiry ON web_session_revoked(expires_at);
 `,
 	},
+	{
+		Version: 10,
+		Name:    "message_text_body_derived",
+		SQL: `
+ALTER TABLE messages ADD COLUMN text_body_derived INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }

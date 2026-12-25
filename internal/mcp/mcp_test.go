@@ -1795,7 +1795,8 @@ func TestMCPGetMessageLongHTMLOnlyFullBodyAndAccurateTruncation(t *testing.T) {
 		t.Fatalf("expected body_truncated=false for ~80K body under max_body_chars=%d", maxGetMessageMaxChars)
 	}
 
-	// Case 2: HTML-only email >131072 chars (~145 KiB plain text).
+	// Case 2: HTML-only email >131072 chars (~145 KiB plain text), including when stored
+	// text_body contains arbitrary/older-parser text with text_body_derived=1.
 	// MCP get_message(max_body_chars=131072) must return 131072 runes and body_truncated=true (never false!).
 	html145K := "<html><body><p>" + strings.Repeat("Extended statement ledger entry item 0123456789. ", 3100) + "</p></body></html>"
 	raw145K := strings.Join([]string{
@@ -1816,8 +1817,15 @@ func TestMCPGetMessageLongHTMLOnlyFullBodyAndAccurateTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IngestLocal 145K: %v", err)
 	}
+	if !ing145K.Message.TextBodyDerived {
+		t.Fatal("expected text_body_derived=true for 145K HTML-only email")
+	}
 	if len(ing145K.Message.TextBody) > mimeparse.MaxIndexedHTMLTextBytes {
 		t.Fatalf("expected capped indexed TextBody <= %d, got %d", mimeparse.MaxIndexedHTMLTextBytes, len(ing145K.Message.TextBody))
+	}
+	// Overwrite text_body with legacy/different-parser text while keeping text_body_derived=1.
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE messages SET text_body = 'LEGACY_PARSER_INDEX_SNAPSHOT' WHERE id = ?`, ing145K.Message.ID); err != nil {
+		t.Fatalf("overwrite derived text_body: %v", err)
 	}
 
 	isErr, res145K := h.callTool(t, pat, "get_message", map[string]any{
@@ -1837,21 +1845,23 @@ func TestMCPGetMessageLongHTMLOnlyFullBodyAndAccurateTruncation(t *testing.T) {
 		t.Fatalf("expected exactly %d runes returned, got %d", maxGetMessageMaxChars, gotRunes)
 	}
 
-	// Case 3: Genuine multipart/alternative with short text/plain + 80K HTML keeps text/plain priority.
-	const genuinePlain = "Authoritative plain text part."
+	// Case 3: Genuine multipart/alternative whose text/plain is BYTE-FOR-BYTE IDENTICAL to
+	// the 64 KiB HTML prefix (text_body_derived=0) MUST return the genuine text/plain verbatim
+	// without substituting the full HTML tail!
+	exact64KPrefix := mimeparse.HTMLToIndexedPlainText(html80K, mimeparse.MaxIndexedHTMLTextBytes)
 	rawAlt := strings.Join([]string{
 		"From: billing@partner.test",
 		"To: owner@sample.test",
 		"Date: Tue, 08 Dec 2026 12:10:00 +0000",
 		"Message-ID: <mcp-alt-priority@partner.test>",
-		"Subject: Multipart Priority",
+		"Subject: Multipart Identical 64K Prefix",
 		"MIME-Version: 1.0",
 		`Content-Type: multipart/alternative; boundary="mcp-alt-b1"`,
 		"",
 		"--mcp-alt-b1",
 		"Content-Type: text/plain; charset=utf-8",
 		"",
-		genuinePlain,
+		exact64KPrefix,
 		"--mcp-alt-b1",
 		"Content-Type: text/html; charset=utf-8",
 		"",
@@ -1865,6 +1875,9 @@ func TestMCPGetMessageLongHTMLOnlyFullBodyAndAccurateTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IngestLocal alt: %v", err)
 	}
+	if ingAlt.Message.TextBodyDerived {
+		t.Fatal("expected text_body_derived=false for genuine multipart/alternative")
+	}
 	isErr, resAlt := h.callTool(t, pat, "get_message", map[string]any{
 		"message_id":     ingAlt.Message.ID,
 		"max_body_chars": maxGetMessageMaxChars,
@@ -1872,10 +1885,12 @@ func TestMCPGetMessageLongHTMLOnlyFullBodyAndAccurateTruncation(t *testing.T) {
 	if isErr {
 		t.Fatalf("get_message alt failed: %+v", resAlt)
 	}
-	if got, _ := resAlt["text_body"].(string); got != genuinePlain {
-		t.Fatalf("expected genuine text/plain priority %q, got len=%d", genuinePlain, len(got))
+	gotAlt, _ := resAlt["text_body"].(string)
+	if gotAlt != exact64KPrefix {
+		t.Fatalf("genuine text/plain (text_body_derived=0) was wrongly replaced: got len=%d want len=%d hasTail=%v",
+			len(gotAlt), len(exact64KPrefix), strings.Contains(gotAlt, tail80K))
 	}
 	if trunc, _ := resAlt["body_truncated"].(bool); trunc {
-		t.Fatal("expected body_truncated=false for short genuine text/plain")
+		t.Fatal("expected body_truncated=false for 64 KiB genuine text/plain under max_body_chars=131072")
 	}
 }

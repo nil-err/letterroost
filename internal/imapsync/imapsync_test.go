@@ -1651,3 +1651,126 @@ func TestSafeIMAPErrorNeverLeaksCredentialsToLastErrorOrOutbox(t *testing.T) {
 		}
 	}
 }
+
+// P1-4 Root-Fix Regression: Background OAuth token auto-refresh must NOT overwrite an active
+// IMAP auth_error to "ok" and clear last_error; otherwise the next IMAP failure looks like a
+// fresh transition and fires repeated account.auth_error alerts within the 24h cooldown.
+func TestOAuthAutoRefreshPreservesPersistentIMAPAuthErrorDedup(t *testing.T) {
+	ctx := context.Background()
+	store, _, cipher, _, _, engine, _ := setupSyncTestEnv(t)
+
+	var refreshCalls atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := refreshCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": fmt.Sprintf("fresh-access-token-%d", n),
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	}))
+	defer tokenSrv.Close()
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	oauthMgr := oauth.NewManager(store, cipher, oauth.Config{
+		Google: oauth.ProviderConfig{
+			ClientID:     "synthetic-client-id",
+			ClientSecret: "synthetic-client-secret",
+			AuthURL:      tokenSrv.URL + "/auth",
+			TokenURL:     tokenSrv.URL + "/token",
+		},
+		HTTPClient: tokenSrv.Client(),
+		Clock:      clock,
+	})
+
+	encCreds, err := cipher.EncryptCredentials(&crypto.AccountCredentials{
+		Provider:     oauth.ProviderGoogle,
+		Username:     "oauth-user@example.test",
+		AccessToken:  "initial-access-token",
+		RefreshToken: "synthetic-refresh-token",
+		Expiry:       now.Add(30 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := &db.Account{
+		Name:                 "OAuthIMAPAuthErrBox",
+		Email:                "oauth-user@example.test",
+		ProviderType:         "gmail",
+		IMAPHost:             "imap.gmail.com",
+		IMAPPort:             993,
+		AuthType:             "oauth2",
+		EncryptedCredentials: encCreds,
+		SyncStatus:           "ok",
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	sub := &db.WebhookSubscription{
+		Name:                "OAuth IMAP Alert Hook",
+		URL:                 "https://hooks.example.test/auth",
+		EventsJSON:          `["account.auth_error"]`,
+		Enabled:             true,
+		IncludeWorkAccounts: true,
+	}
+	if err := db.CreateWebhookSubscription(ctx, store.DB(), sub); err != nil {
+		t.Fatal(err)
+	}
+
+	dialer := &sequencedErrorDialer{
+		errs: []error{&imap.Error{Type: imap.StatusResponseTypeNo, Text: "Unsafe Login"}},
+	}
+	mgr := NewManager(store, engine, dialer, NewCredentialResolver(cipher, oauthMgr), ManagerConfig{
+		AuthErrorAlertCooldown: 24 * time.Hour,
+		Clock:                  clock,
+	})
+
+	// 1) Initial IMAP sync fails with persistent IMAP policy/auth error -> 1st alert enqueued.
+	if err := mgr.SyncAccountOnce(ctx, acc.ID); err == nil {
+		t.Fatal("expected initial IMAP sync to fail with Unsafe Login")
+	}
+	got1, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if got1.SyncStatus != "auth_error" || !strings.Contains(got1.LastError, "imap_unsafe_login") {
+		t.Fatalf("after 1st IMAP failure: status=%q last_error=%q", got1.SyncStatus, got1.LastError)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+		t.Fatalf("expected 1 alert after 1st IMAP failure, got %d", len(dels))
+	}
+
+	// 2) Advance 25 minutes so access token is within refresh lead (<10m left).
+	//    EnsureAccessToken auto-refreshes token successfully, then IMAP still fails.
+	//    Status MUST stay auth_error across token refresh and MUST NOT enqueue a 2nd alert!
+	now = now.Add(25 * time.Minute)
+	tok, _, err := oauthMgr.EnsureAccessToken(ctx, acc.ID)
+	if err != nil || tok != "fresh-access-token-1" || refreshCalls.Load() != 1 {
+		t.Fatalf("expected OAuth auto-refresh to succeed: tok=%q calls=%d err=%v", tok, refreshCalls.Load(), err)
+	}
+	afterRefresh, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if afterRefresh.SyncStatus != "auth_error" || afterRefresh.LastError != got1.LastError {
+		t.Fatalf("OAuth auto-refresh cleared persistent IMAP auth_error: status=%q last_error=%q (want %q)",
+			afterRefresh.SyncStatus, afterRefresh.LastError, got1.LastError)
+	}
+
+	if err := mgr.SyncAccountOnce(ctx, acc.ID); err == nil {
+		t.Fatal("expected 2nd IMAP sync to fail with Unsafe Login")
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+		t.Fatalf("OAuth auto-refresh bypassed 24h auth_error dedup: expected 1 alert, got %d", len(dels))
+	}
+
+	// 3) Conversely, when last_error IS an OAuth refresh error, a successful background
+	//    token refresh SHOULD recover sync_status to "ok" and clear last_error.
+	if err := db.UpdateAccountStatus(ctx, store.DB(), acc.ID, "auth_error", "oauth_refresh_failed: invalid_grant (http 400)"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(55 * time.Minute)
+	if _, _, err := oauthMgr.EnsureAccessToken(ctx, acc.ID); err != nil {
+		t.Fatalf("expected 2nd OAuth refresh to succeed: %v", err)
+	}
+	afterOAuthRecover, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if afterOAuthRecover.SyncStatus != "ok" || afterOAuthRecover.LastError != "" {
+		t.Fatalf("expected OAuth-originated auth_error to recover to ok after refresh, got status=%q last_error=%q",
+			afterOAuthRecover.SyncStatus, afterOAuthRecover.LastError)
+	}
+}

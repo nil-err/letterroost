@@ -896,7 +896,7 @@ func TestCLIReindexFTSEndToEnd(t *testing.T) {
 	}
 
 	// Simulate pre-LR-03 historical DB row where text_body was empty while html_body was stored.
-	if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET text_body = '' WHERE id IN (?, ?)`, ingBill.Message.ID, ingEmpty.Message.ID); err != nil {
+	if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET text_body = '', text_body_derived = 0 WHERE id IN (?, ?)`, ingBill.Message.ID, ingEmpty.Message.ID); err != nil {
 		t.Fatalf("clear text_body for legacy simulation: %v", err)
 	}
 	if found, err := db.SearchMessages(ctx, store.DB(), db.SearchFilter{Query: "招商银行信用卡账单"}); err != nil || len(found) != 0 {
@@ -931,7 +931,11 @@ func TestCLIReindexFTSEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected live summary: %q", out.String())
 	}
 
-	// Verify both FTS5 (>=3 chars) and LIKE (2 chars) match the backfilled HTML-only email, and <script> was NOT indexed.
+	// Verify both FTS5 (>=3 chars) and LIKE (2 chars) match the backfilled HTML-only email,
+	// text_body_derived=true is persisted, and <script> was NOT indexed.
+	if afterLive, err := db.GetMessageByID(ctx, store.DB(), ingBill.Message.ID); err != nil || !afterLive.TextBodyDerived {
+		t.Fatalf("expected text_body_derived=true after reindex-fts, got derived=%v err=%v", afterLive != nil && afterLive.TextBodyDerived, err)
+	}
 	if found, err := db.SearchMessages(ctx, store.DB(), db.SearchFilter{Query: "招商银行信用卡账单"}); err != nil || len(found) != 1 || found[0].ID != ingBill.Message.ID {
 		t.Fatalf("expected FTS5 match after reindex-fts, got len=%d err=%v", len(found), err)
 	}

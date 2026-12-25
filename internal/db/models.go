@@ -181,6 +181,7 @@ type Message struct {
 	Subject                  string
 	Snippet                  string
 	TextBody                 string
+	TextBodyDerived          bool
 	HTMLBody                 string
 	DateUTC                  time.Time
 	ReceivedAt               time.Time

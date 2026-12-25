@@ -171,6 +171,11 @@ func offlineSnapshot(t *testing.T, version int) (dir string, cipher *crypto.Ciph
 	}
 	// Older releases recorded fewer migrations. Remove the ones they did not
 	// have, along with the objects only they created.
+	if version < 10 {
+		if _, err := store.DB().ExecContext(t.Context(), "ALTER TABLE messages DROP COLUMN text_body_derived"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if version < 9 {
 		if _, err := store.DB().ExecContext(t.Context(), "DROP TABLE IF EXISTS web_session_revoked"); err != nil {
 			t.Fatal(err)

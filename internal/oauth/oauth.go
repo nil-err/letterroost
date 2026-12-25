@@ -513,14 +513,40 @@ func (m *Manager) EnsureAccessToken(ctx context.Context, accountID string) (acce
 	if err != nil {
 		return "", "", fmt.Errorf("encrypt refreshed oauth credentials: %w", err)
 	}
-	nextStatus := acc.SyncStatus
-	if nextStatus == "" || nextStatus == "auth_error" {
-		nextStatus = "ok"
-	}
-	if err := db.UpdateAccountCredentials(ctx, m.store.DB(), acc.ID, "", "oauth2", enc, nextStatus, ""); err != nil {
+	// Background token refresh must not clear a persistent IMAP auth_error (or other
+	// non-OAuth sync error); only recover sync_status when the account had no error or
+	// failed specifically during OAuth token refresh.
+	if err := m.store.WithTx(ctx, func(tx *sql.Tx) error {
+		latest, gerr := db.GetAccountByID(ctx, tx, acc.ID)
+		if gerr != nil {
+			return gerr
+		}
+		nextStatus := latest.SyncStatus
+		nextError := latest.LastError
+		if nextStatus == "" {
+			nextStatus = "ok"
+			nextError = ""
+		} else if strings.EqualFold(strings.TrimSpace(nextStatus), "auth_error") && isOAuthErrorReason(latest.LastError) {
+			nextStatus = "ok"
+			nextError = ""
+		}
+		return db.UpdateAccountCredentials(ctx, tx, acc.ID, "", "oauth2", enc, nextStatus, nextError)
+	}); err != nil {
 		return "", "", fmt.Errorf("persist refreshed oauth credentials: %w", err)
 	}
 	return creds.AccessToken, username, nil
+}
+
+func isOAuthErrorReason(lastError string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(lastError))
+	if trimmed == "" {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "oauth_") ||
+		strings.HasPrefix(trimmed, "oauth ") ||
+		strings.Contains(trimmed, "oauth_refresh_failed") ||
+		strings.Contains(trimmed, "oauth_missing_refresh_token") ||
+		strings.Contains(trimmed, "oauth_provider_")
 }
 
 func (m *Manager) recordAuthFailure(ctx context.Context, acc *db.Account, safeReason string, now time.Time) error {
