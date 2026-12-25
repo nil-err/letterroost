@@ -460,10 +460,105 @@ func TestHTMLToPlainTextAndIndexedCap(t *testing.T) {
 	// Verify ParseBytes caps HTML-only TextBody at MaxIndexedHTMLTextBytes while keeping full HTMLBody.
 	rawMail := "From: bank@example.org\r\nTo: owner@example.org\r\nSubject: Huge Statement\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + hugeHTML
 	parsed := ParseBytes([]byte(rawMail))
+	if !parsed.TextBodyDerivedFromHTML {
+		t.Fatal("expected TextBodyDerivedFromHTML=true for HTML-only email")
+	}
 	if len(parsed.TextBody) == 0 || len(parsed.TextBody) > MaxIndexedHTMLTextBytes || !utf8.ValidString(parsed.TextBody) {
 		t.Fatalf("HTML-only parsed TextBody len=%d valid=%v", len(parsed.TextBody), utf8.ValidString(parsed.TextBody))
 	}
 	if len(parsed.HTMLBody) <= MaxIndexedHTMLTextBytes {
 		t.Fatalf("expected full HTMLBody preserved, got len=%d", len(parsed.HTMLBody))
+	}
+}
+
+func TestHTMLToPlainTextImplicitHeadClosure(t *testing.T) {
+	// P1-2: Legal HTML5 omitting </head> (and optionally <body>) must never swallow body text.
+	cases := []struct {
+		name      string
+		rawHTML   string
+		want      string
+		forbidden []string
+	}{
+		{
+			name:      "omitted_head_close_before_body",
+			rawHTML:   `<head><title>T</title><body>正文</body>`,
+			want:      "正文",
+			forbidden: []string{"T"},
+		},
+		{
+			name:      "omitted_head_close_and_body_tag",
+			rawHTML:   `<head><style>.hidden{display:none}</style><title>Ignored</title><p>无显式body标签正文</p>`,
+			want:      "无显式body标签正文",
+			forbidden: []string{"Ignored", "display:none"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := HTMLToPlainText(tc.rawHTML)
+			if got != tc.want {
+				t.Fatalf("HTMLToPlainText(%q) = %q, want %q", tc.rawHTML, got, tc.want)
+			}
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Fatalf("HTMLToPlainText leaked %q in %q", bad, got)
+				}
+			}
+
+			rawMail := "From: bank@example.org\r\nTo: owner@example.org\r\nSubject: Head Closure\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + tc.rawHTML
+			parsed := ParseBytes([]byte(rawMail))
+			if parsed.TextBody != tc.want {
+				t.Fatalf("ParseBytes TextBody = %q, want %q", parsed.TextBody, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveFullPlainTextLongHTMLOnlyVsMultipart(t *testing.T) {
+	const tailMarker = "LONG_HTML_TAIL_MARKER_BEYOND_64K"
+	hugeHTML := "<html><body><p>" + strings.Repeat("Statement line item details for reconciliation. ", 1800) + "</p><p>" + tailMarker + "</p></body></html>"
+
+	// 1) Long HTML-only email (>64 KiB): TextBody is capped at 64 KiB for FTS5,
+	//    while ResolveFullPlainText recovers the complete plain text including tailMarker.
+	rawHTMLOnly := "From: bank@example.org\r\nTo: owner@example.org\r\nSubject: Long HTML\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + hugeHTML
+	parsedHTMLOnly := ParseBytes([]byte(rawHTMLOnly))
+	if !parsedHTMLOnly.TextBodyDerivedFromHTML {
+		t.Fatal("expected TextBodyDerivedFromHTML=true for HTML-only message")
+	}
+	if strings.Contains(parsedHTMLOnly.TextBody, tailMarker) {
+		t.Fatal("test setup error: indexed TextBody should have been capped before tailMarker")
+	}
+	full := ResolveFullPlainText(parsedHTMLOnly.TextBody, parsedHTMLOnly.HTMLBody)
+	if !strings.Contains(full, tailMarker) || len(full) <= MaxIndexedHTMLTextBytes {
+		t.Fatalf("ResolveFullPlainText did not recover full HTML body: len=%d hasTail=%v", len(full), strings.Contains(full, tailMarker))
+	}
+
+	// 2) Genuine multipart/alternative with distinct text/plain + huge HTML:
+	//    genuine text/plain MUST retain priority.
+	const realPlain = "Genuine short plain-text version."
+	rawMultipart := strings.Join([]string{
+		"From: sender@example.org",
+		"To: owner@example.org",
+		"Subject: Multipart Priority",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/alternative; boundary="b-alt-1"`,
+		"",
+		"--b-alt-1",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		realPlain,
+		"--b-alt-1",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		hugeHTML,
+		"--b-alt-1--",
+	}, "\r\n")
+	parsedAlt := ParseBytes([]byte(rawMultipart))
+	if parsedAlt.TextBodyDerivedFromHTML {
+		t.Fatal("expected TextBodyDerivedFromHTML=false for genuine multipart/alternative")
+	}
+	gotAlt := ResolveFullPlainText(parsedAlt.TextBody, parsedAlt.HTMLBody)
+	if gotAlt != realPlain {
+		t.Fatalf("ResolveFullPlainText overrode genuine text/plain: got len=%d %q", len(gotAlt), gotAlt)
 	}
 }

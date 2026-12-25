@@ -50,26 +50,27 @@ type AttachmentMeta struct {
 
 // ParsedMessage holds extracted metadata, bodies, and non-fatal parse warnings for an RFC 5322 email.
 type ParsedMessage struct {
-	MessageID    string
-	InReplyTo    string
-	References   []string
-	DeliveredTo  string
-	XOriginalTo  string
-	EnvelopeTo   string
-	From         []Address
-	FromText     string
-	To           []Address
-	ToText       string
-	CC           []Address
-	BCC          []Address
-	Subject      string
-	DateUTC      time.Time
-	HasDate      bool
-	TextBody     string
-	HTMLBody     string
-	Snippet      string
-	Attachments  []AttachmentMeta
-	ParseWarning string
+	MessageID               string
+	InReplyTo               string
+	References              []string
+	DeliveredTo             string
+	XOriginalTo             string
+	EnvelopeTo              string
+	From                    []Address
+	FromText                string
+	To                      []Address
+	ToText                  string
+	CC                      []Address
+	BCC                     []Address
+	Subject                 string
+	DateUTC                 time.Time
+	HasDate                 bool
+	TextBody                string
+	TextBodyDerivedFromHTML bool
+	HTMLBody                string
+	Snippet                 string
+	Attachments             []AttachmentMeta
+	ParseWarning            string
 }
 
 // FormatAddressesJSON serializes an address slice to compact JSON ("[]" when empty).
@@ -435,6 +436,9 @@ func fallbackParseFromBytes(raw []byte, res *ParsedMessage, addWarn func(string)
 func finalizeParsedMessage(res *ParsedMessage, warnings []string) {
 	if res.TextBody == "" && res.HTMLBody != "" {
 		res.TextBody = HTMLToIndexedPlainText(res.HTMLBody, MaxIndexedHTMLTextBytes)
+		if res.TextBody != "" {
+			res.TextBodyDerivedFromHTML = true
+		}
 	}
 	if res.TextBody != "" {
 		res.Snippet = buildSnippet(res.TextBody, 240)

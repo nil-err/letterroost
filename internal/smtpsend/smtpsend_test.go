@@ -1652,6 +1652,116 @@ func TestHTMLOnlyReplyAndForwardPreservesFullBodyOver500Chars(t *testing.T) {
 	}
 }
 
+// P1-1 Regression: Long HTML-only emails (>64 KiB) whose indexed TextBody was capped at
+// MaxIndexedHTMLTextBytes must NOT lose their tail when quoted in reply/forward compose-context,
+// while genuine multipart/alternative text/plain parts retain strict priority.
+func TestBuildComposeContextLongHTMLOnlyExceeds64KiBPreservesTail(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	storageMgr, err := storage.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("storage.NewManager: %v", err)
+	}
+	defer storageMgr.Close()
+
+	acc := &db.Account{
+		Name:         "LongHTMLReplyAcc",
+		Email:        "owner@example.org",
+		ProviderType: "generic",
+		Sensitivity:  db.SensitivityPersonal,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	eng := archive.NewEngine(store, storageMgr)
+
+	const tailMarker = "OVER_64K_HTML_TAIL_MARKER_2026"
+	hugeHTML := `<!DOCTYPE html><html><head><title>Hidden</title><body><p>` +
+		strings.Repeat("Long quarterly ledger row for audit reconciliation. ", 1600) +
+		`</p><p>` + tailMarker + `</p></body></html>`
+
+	rawHTMLOnly := strings.Join([]string{
+		"From: Finance <finance@partner.test>",
+		"To: owner@example.org",
+		"Date: Tue, 08 Dec 2026 11:00:00 +0000",
+		"Message-ID: <long-html-over-64k@partner.test>",
+		"Subject: Oversized HTML Ledger",
+		"MIME-Version: 1.0",
+		`Content-Type: text/html; charset="utf-8"`,
+		"",
+		hugeHTML,
+	}, "\r\n")
+
+	ing, err := eng.IngestLocal(ctx, archive.IngestRequest{
+		AccountID: acc.ID,
+		Raw:       strings.NewReader(rawHTMLOnly),
+	})
+	if err != nil {
+		t.Fatalf("IngestLocal huge html-only: %v", err)
+	}
+	if len(ing.Message.TextBody) == 0 || len(ing.Message.TextBody) > mimeparse.MaxIndexedHTMLTextBytes {
+		t.Fatalf("expected capped indexed TextBody <= %d, got %d", mimeparse.MaxIndexedHTMLTextBytes, len(ing.Message.TextBody))
+	}
+	if strings.Contains(ing.Message.TextBody, tailMarker) {
+		t.Fatal("test setup error: tailMarker must fall beyond 64 KiB indexed TextBody cap")
+	}
+
+	for _, mode := range []string{db.DraftModeReply, db.DraftModeForward} {
+		cc, err := BuildComposeContext(ctx, store, storageMgr, ing.Message.ID, mode)
+		if err != nil {
+			t.Fatalf("BuildComposeContext(%s): %v", mode, err)
+		}
+		if !strings.Contains(cc.TextBody, tailMarker) {
+			t.Fatalf("mode=%s lost tail beyond 64 KiB cap (len=%d)", mode, len(cc.TextBody))
+		}
+		if len(cc.TextBody) <= mimeparse.MaxIndexedHTMLTextBytes {
+			t.Fatalf("mode=%s expected complete >64 KiB quoted body, got len=%d", mode, len(cc.TextBody))
+		}
+	}
+
+	// Genuine multipart/alternative with short text/plain + >64 KiB HTML must preserve text/plain priority.
+	const realPlain = "Concise authoritative text/plain summary."
+	rawAlt := strings.Join([]string{
+		"From: Finance <finance@partner.test>",
+		"To: owner@example.org",
+		"Date: Tue, 08 Dec 2026 11:05:00 +0000",
+		"Message-ID: <multipart-priority-over-64k@partner.test>",
+		"Subject: Multipart With Huge HTML",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/alternative; boundary="mix-alt-64k"`,
+		"",
+		"--mix-alt-64k",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		realPlain,
+		"--mix-alt-64k",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		hugeHTML,
+		"--mix-alt-64k--",
+	}, "\r\n")
+
+	ingAlt, err := eng.IngestLocal(ctx, archive.IngestRequest{
+		AccountID: acc.ID,
+		Raw:       strings.NewReader(rawAlt),
+	})
+	if err != nil {
+		t.Fatalf("IngestLocal multipart: %v", err)
+	}
+	ccAlt, err := BuildComposeContext(ctx, store, storageMgr, ingAlt.Message.ID, db.DraftModeReply)
+	if err != nil {
+		t.Fatalf("BuildComposeContext multipart reply: %v", err)
+	}
+	if !strings.Contains(ccAlt.TextBody, realPlain) || strings.Contains(ccAlt.TextBody, tailMarker) {
+		t.Fatalf("multipart reply should keep genuine text/plain priority, got len=%d", len(ccAlt.TextBody))
+	}
+}
+
 // P1-3 Regression: Per RFC 5322 §3.6.4, when parent References is empty and parent In-Reply-To
 // contains a single valid message identifier, both reply and reply_all MUST seed References
 // with [parent In-Reply-To, parent Message-ID] (deduplicated).

@@ -628,10 +628,7 @@ func buildQuotedComposeBody(mode string, msg *db.Message, signature string) stri
 		b.WriteString(sig)
 	}
 
-	origBody := strings.TrimSpace(msg.TextBody)
-	if origBody == "" && strings.TrimSpace(msg.HTMLBody) != "" {
-		origBody = mimeparse.HTMLToPlainText(msg.HTMLBody)
-	}
+	origBody := mimeparse.ResolveFullPlainText(msg.TextBody, msg.HTMLBody)
 	if origBody == "" && strings.TrimSpace(msg.Snippet) != "" {
 		origBody = strings.TrimSpace(msg.Snippet)
 	}

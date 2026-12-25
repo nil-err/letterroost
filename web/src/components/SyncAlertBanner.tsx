@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw, Settings } from '../icons'
 import type { NavAccount } from '../types'
-import { describeSyncIssue, getSyncErrorAccounts, sanitizeSyncDetail } from '../syncAlert'
+import { describeSyncIssue, formatSafeSyncDiagnostic, getSyncErrorAccounts } from '../syncAlert'
 
 interface SyncAlertBannerProps {
   accounts: readonly NavAccount[] | undefined
@@ -146,17 +146,15 @@ export function SyncAlertBanner({
             去设置
           </button>
 
-          {(errorAccounts.length > 1 || Boolean(sanitizeSyncDetail(firstAcc.last_error))) && (
-            <button
-              type="button"
-              data-testid="sync-alert-details-toggle"
-              onClick={() => setShowDetails((v) => !v)}
-              className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-medium hover:bg-white/50 rounded-md cursor-pointer"
-            >
-              {showDetails ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-              {showDetails ? '隐藏详情' : '详情'}
-            </button>
-          )}
+          <button
+            type="button"
+            data-testid="sync-alert-details-toggle"
+            onClick={() => setShowDetails((v) => !v)}
+            className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-medium hover:bg-white/50 rounded-md cursor-pointer"
+          >
+            {showDetails ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+            {showDetails ? '隐藏详情' : '详情'}
+          </button>
 
           <button
             type="button"
@@ -174,7 +172,7 @@ export function SyncAlertBanner({
         <div className="mt-2 pt-2 border-t border-current/15 space-y-1.5">
           {errorAccounts.map((acc) => {
             const issue = describeSyncIssue(acc.sync_status, acc.last_error)
-            const detail = sanitizeSyncDetail(acc.last_error)
+            const diagnostic = formatSafeSyncDiagnostic(acc.sync_status, acc.last_error)
             return (
               <div
                 key={acc.id}
@@ -189,11 +187,9 @@ export function SyncAlertBanner({
                     </span>
                     <span className="text-[11px] text-[#344054]">{issue.summary}</span>
                   </div>
-                  {detail && (
-                    <div className="text-[11px] font-mono text-[#667085] break-all">
-                      诊断摘要：{detail}
-                    </div>
-                  )}
+                  <div className="text-[11px] font-mono text-[#667085] break-all">
+                    {diagnostic}
+                  </div>
                 </div>
                 <button
                   type="button"

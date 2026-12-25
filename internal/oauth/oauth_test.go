@@ -378,3 +378,140 @@ func TestMicrosoftOAuthAutoRefreshAndFailureAuthErrorOutbox(t *testing.T) {
 		t.Fatalf("expected reminder alert after 24h cooldown, got %d", len(dels))
 	}
 }
+
+// P1-5 Regression: OAuth refresh failures must persist only controlled allowlisted summaries,
+// never leaking Basic Auth headers, URL userinfo, or JSON-quoted secrets from error_description
+// or transport errors into accounts.last_error or webhook outbox payloads.
+func TestOAuthRefreshFailureNeverLeaksSecretsFromErrorDescriptionOrURL(t *testing.T) {
+	ctx := context.Background()
+	store, cipher := newTestStoreAndCipher(t)
+
+	forbidden := []string{
+		"c2VjcmV0X2Jhc2lj",
+		"urlpass99",
+		"alice:urlpass99",
+		"json_pw_secret_77",
+		"json_token_88",
+		"synthetic-refresh-token",
+		"synthetic-client-secret",
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":             "invalid_grant",
+			"error_description": `Authorization: Basic c2VjcmV0X2Jhc2lj https://alice:urlpass99@idp.example.test {"password":"json_pw_secret_77","access_token":"json_token_88"}`,
+		})
+	}))
+	defer ts.Close()
+
+	encCreds, err := cipher.EncryptCredentials(&crypto.AccountCredentials{
+		Provider:     ProviderGoogle,
+		Username:     "owner@example.test",
+		AccessToken:  "expired-access",
+		RefreshToken: "synthetic-refresh-token",
+		Expiry:       time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := &db.Account{
+		Name:                 "OAuthRedactionAcc",
+		Email:                "owner@example.test",
+		ProviderType:         "gmail",
+		AuthType:             "oauth2",
+		EncryptedCredentials: encCreds,
+		SyncStatus:           "ok",
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	sub := &db.WebhookSubscription{
+		Name:                "OAuth Alert Hook",
+		URL:                 "https://hooks.example.test/oauth",
+		EventsJSON:          `["account.auth_error"]`,
+		Enabled:             true,
+		IncludeWorkAccounts: true,
+	}
+	if err := db.CreateWebhookSubscription(ctx, store.DB(), sub); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	mgr := NewManager(store, cipher, Config{
+		Google: ProviderConfig{
+			ClientID:     "client-id",
+			ClientSecret: "synthetic-client-secret",
+			AuthURL:      ts.URL + "/auth",
+			TokenURL:     ts.URL + "/token",
+		},
+		HTTPClient: ts.Client(),
+		Clock:      func() time.Time { return now },
+	})
+
+	if _, _, err := mgr.EnsureAccessToken(ctx, acc.ID); !errors.Is(err, ErrRefreshFailed) {
+		t.Fatalf("expected ErrRefreshFailed, got %v", err)
+	}
+
+	gotAcc, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if gotAcc.SyncStatus != "auth_error" || !strings.Contains(gotAcc.LastError, "invalid_grant") {
+		t.Fatalf("expected controlled invalid_grant summary, got status=%q last_error=%q", gotAcc.SyncStatus, gotAcc.LastError)
+	}
+	dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	if len(dels) != 1 {
+		t.Fatalf("expected 1 outbox alert, got %d", len(dels))
+	}
+	for _, secret := range forbidden {
+		if strings.Contains(gotAcc.LastError, secret) {
+			t.Fatalf("secret %q leaked into accounts.last_error: %q", secret, gotAcc.LastError)
+		}
+		if strings.Contains(dels[0].PayloadJSON, secret) {
+			t.Fatalf("secret %q leaked into outbox payload: %s", secret, dels[0].PayloadJSON)
+		}
+	}
+
+	// Transport/URL error containing URL userinfo must also never leak into last_error or outbox.
+	if err := db.UpdateAccountStatus(ctx, store.DB(), acc.ID, "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	errTransport := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, &url.Error{
+				Op:  "Post",
+				URL: "https://alice:urlpass99@proxy.example.test/token",
+				Err: errors.New(`Authorization: Basic c2VjcmV0X2Jhc2lj {"password":"json_pw_secret_77"}`),
+			}
+		}),
+	}
+	mgr2 := NewManager(store, cipher, Config{
+		Google: ProviderConfig{
+			ClientID:     "client-id",
+			ClientSecret: "synthetic-client-secret",
+			AuthURL:      ts.URL + "/auth",
+			TokenURL:     "https://alice:urlpass99@proxy.example.test/token",
+		},
+		HTTPClient: errTransport,
+		Clock:      func() time.Time { return now.Add(time.Minute) },
+	})
+	if _, _, err := mgr2.EnsureAccessToken(ctx, acc.ID); !errors.Is(err, ErrRefreshFailed) {
+		t.Fatalf("expected ErrRefreshFailed on transport error, got %v", err)
+	}
+	gotAcc2, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	dels2, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	if len(dels2) != 2 {
+		t.Fatalf("expected 2nd outbox alert after ok->auth_error transition, got %d", len(dels2))
+	}
+	for _, secret := range forbidden {
+		if strings.Contains(gotAcc2.LastError, secret) {
+			t.Fatalf("secret %q leaked into transport last_error: %q", secret, gotAcc2.LastError)
+		}
+		if strings.Contains(dels2[1].PayloadJSON, secret) {
+			t.Fatalf("secret %q leaked into transport outbox payload: %s", secret, dels2[1].PayloadJSON)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -10,18 +10,26 @@ import (
 // MaxIndexedHTMLTextBytes bounds plain text extracted from HTML-only emails for FTS5 indexing.
 const MaxIndexedHTMLTextBytes = 64 * 1024
 
+type htmlWalkFrame struct {
+	node  *xhtml.Node
+	inPre bool
+	exit  bool
+}
+
 // HTMLToPlainText converts an HTML email body into clean plain text without length truncation,
-// stripping <script>/<style>/<head>/<noscript>/<title>/<template> blocks and comments,
-// preserving block/line-break structure, decoding HTML entities, and normalizing whitespace.
+// using HTML5 tree parsing (handling implicit tag closures such as omitted </head>), skipping
+// <head>/<script>/<style>/<noscript>/<title>/<template> subtrees and comments, preserving
+// block/line-break structure, decoding HTML entities, and normalizing whitespace.
 func HTMLToPlainText(rawHTML string) string {
 	if strings.TrimSpace(rawHTML) == "" {
 		return ""
 	}
-	z := xhtml.NewTokenizer(strings.NewReader(rawHTML))
-	var b strings.Builder
-	skipDepth := 0
-	inPre := 0
+	doc, err := xhtml.Parse(strings.NewReader(rawHTML))
+	if err != nil || doc == nil {
+		return ""
+	}
 
+	var b strings.Builder
 	ensureNewline := func() {
 		if b.Len() == 0 {
 			return
@@ -32,80 +40,65 @@ func HTMLToPlainText(rawHTML string) string {
 		}
 	}
 
-	for {
-		tt := z.Next()
-		switch tt {
-		case xhtml.ErrorToken:
-			return normalizePlainTextLines(b.String())
+	stack := []htmlWalkFrame{{node: doc}}
+	for len(stack) > 0 {
+		frame := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 
-		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
-			nameBytes, _ := z.TagName()
-			tag := strings.ToLower(string(nameBytes))
-			isSelfClosing := tt == xhtml.SelfClosingTagToken || isVoidHTMLTag(tag)
-			switch tag {
-			case "script", "style", "head", "noscript", "title", "template":
-				if !isSelfClosing {
-					skipDepth++
-				}
+		if frame.exit {
+			tag := strings.ToLower(frame.node.Data)
+			if isHTMLBlockBreakTag(tag) {
+				ensureNewline()
+			}
+			continue
+		}
+
+		n := frame.node
+		switch n.Type {
+		case xhtml.DocumentNode:
+			for c := n.LastChild; c != nil; c = c.PrevSibling {
+				stack = append(stack, htmlWalkFrame{node: c, inPre: frame.inPre})
+			}
+
+		case xhtml.ElementNode:
+			tag := strings.ToLower(n.Data)
+			if isSkippedHTMLSubtree(tag) {
 				continue
 			}
-			if skipDepth > 0 {
-				continue
-			}
+
 			switch tag {
 			case "br":
 				b.WriteByte('\n')
 			case "hr":
 				ensureNewline()
 				b.WriteString("---\n")
-			case "pre":
-				ensureNewline()
-				if !isSelfClosing {
-					inPre++
-				}
 			case "li":
 				ensureNewline()
 				b.WriteString("- ")
-			case "p", "div", "tr", "blockquote", "section", "article", "header", "footer", "table", "ul", "ol", "dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6":
-				ensureNewline()
 			case "td", "th":
 				s := b.String()
 				if len(s) > 0 && !strings.HasSuffix(s, "\n") && !strings.HasSuffix(s, "\t") && !strings.HasSuffix(s, " ") {
 					b.WriteByte('\t')
 				}
+			default:
+				if isHTMLBlockBreakTag(tag) {
+					ensureNewline()
+				}
 			}
 
-		case xhtml.EndTagToken:
-			nameBytes, _ := z.TagName()
-			tag := strings.ToLower(string(nameBytes))
-			switch tag {
-			case "script", "style", "head", "noscript", "title", "template":
-				if skipDepth > 0 {
-					skipDepth--
-				}
-				continue
+			if isHTMLBlockBreakTag(tag) {
+				stack = append(stack, htmlWalkFrame{node: n, inPre: frame.inPre, exit: true})
 			}
-			if skipDepth > 0 {
-				continue
-			}
-			switch tag {
-			case "pre":
-				if inPre > 0 {
-					inPre--
-				}
-				ensureNewline()
-			case "p", "div", "tr", "li", "blockquote", "section", "article", "header", "footer", "table", "ul", "ol", "dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6":
-				ensureNewline()
+			childInPre := frame.inPre || tag == "pre"
+			for c := n.LastChild; c != nil; c = c.PrevSibling {
+				stack = append(stack, htmlWalkFrame{node: c, inPre: childInPre})
 			}
 
-		case xhtml.TextToken:
-			if skipDepth > 0 {
-				continue
-			}
-			txt := strings.ReplaceAll(z.Token().Data, "\u00a0", " ")
+		case xhtml.TextNode:
+			txt := strings.ReplaceAll(n.Data, "\u00a0", " ")
 			txt = strings.ReplaceAll(txt, "\r\n", "\n")
 			txt = strings.ReplaceAll(txt, "\r", "\n")
-			if inPre > 0 {
+			if frame.inPre {
 				b.WriteString(txt)
 				continue
 			}
@@ -124,6 +117,8 @@ func HTMLToPlainText(rawHTML string) string {
 			}
 		}
 	}
+
+	return normalizePlainTextLines(b.String())
 }
 
 // HTMLToIndexedPlainText converts rawHTML to plain text and truncates at a valid UTF-8
@@ -132,8 +127,41 @@ func HTMLToIndexedPlainText(rawHTML string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = MaxIndexedHTMLTextBytes
 	}
-	plain := HTMLToPlainText(rawHTML)
-	if len(plain) <= maxBytes {
+	return truncatePlainTextUTF8(HTMLToPlainText(rawHTML), maxBytes)
+}
+
+// ResolveFullPlainText returns the complete plain-text body for a stored message.
+// A genuine text/plain body always retains priority over HTMLBody. When TextBody is empty
+// or matches the capped 64 KiB HTML-derived index text written by HTMLToIndexedPlainText,
+// full HTMLToPlainText(HTMLBody) is returned so long HTML-only emails (>64 KiB) keep their
+// tail in reply/forward quotes and report accurate truncation in MCP reads.
+func ResolveFullPlainText(textBody, htmlBody string) string {
+	trimmedText := strings.TrimSpace(textBody)
+	trimmedHTML := strings.TrimSpace(htmlBody)
+	if trimmedHTML == "" {
+		return trimmedText
+	}
+	if trimmedText == "" {
+		return HTMLToPlainText(htmlBody)
+	}
+	// Stored text longer than MaxIndexedHTMLTextBytes cannot be a capped HTML-derived extract.
+	if len(trimmedText) > MaxIndexedHTMLTextBytes {
+		return trimmedText
+	}
+	// HTML far below the 64 KiB cap cannot expand past MaxIndexedHTMLTextBytes after stripping tags.
+	if len(trimmedHTML) < MaxIndexedHTMLTextBytes/2 {
+		return trimmedText
+	}
+	fullFromHTML := HTMLToPlainText(htmlBody)
+	if len(fullFromHTML) > MaxIndexedHTMLTextBytes &&
+		trimmedText == truncatePlainTextUTF8(fullFromHTML, MaxIndexedHTMLTextBytes) {
+		return fullFromHTML
+	}
+	return trimmedText
+}
+
+func truncatePlainTextUTF8(plain string, maxBytes int) string {
+	if maxBytes <= 0 || len(plain) <= maxBytes {
 		return plain
 	}
 	cut := maxBytes
@@ -143,9 +171,18 @@ func HTMLToIndexedPlainText(rawHTML string, maxBytes int) string {
 	return strings.TrimSpace(plain[:cut])
 }
 
-func isVoidHTMLTag(tag string) bool {
+func isSkippedHTMLSubtree(tag string) bool {
 	switch tag {
-	case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr":
+	case "head", "script", "style", "noscript", "title", "template":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHTMLBlockBreakTag(tag string) bool {
+	switch tag {
+	case "pre", "p", "div", "tr", "li", "blockquote", "section", "article", "header", "footer", "table", "ul", "ol", "dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6":
 		return true
 	default:
 		return false

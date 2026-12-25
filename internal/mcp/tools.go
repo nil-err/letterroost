@@ -1237,10 +1237,7 @@ func (s *Server) toolGetMessage(ctx context.Context, tc *TokenContext, rawArgs j
 	folders, _ := db.ListFoldersForMessage(ctx, s.store.DB(), msg.ID)
 	threadMsgs, _ := db.ListMessagesByThread(ctx, s.store.DB(), msg.ThreadID)
 
-	plainBody := strings.TrimSpace(msg.TextBody)
-	if plainBody == "" && strings.TrimSpace(msg.HTMLBody) != "" {
-		plainBody = mimeparse.HTMLToPlainText(msg.HTMLBody)
-	}
+	plainBody := mimeparse.ResolveFullPlainText(msg.TextBody, msg.HTMLBody)
 	truncated := false
 	if utf8.RuneCountInString(plainBody) > maxChars {
 		plainBody = string([]rune(plainBody)[:maxChars])
