@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,9 +55,9 @@ type navAccountDTO struct {
 
 func (s *Server) handleNavTree(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	unified, err := db.GetUnifiedNavCounts(ctx, s.store.DB())
+	agg, err := db.GetNavMessageAggregates(ctx, s.store.DB())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load unified counts")
+		writeError(w, http.StatusInternalServerError, "failed to load navigation counts")
 		return
 	}
 	folders, err := db.ListFoldersWithCounts(ctx, s.store.DB())
@@ -68,16 +70,9 @@ func (s *Server) handleNavTree(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load accounts")
 		return
 	}
-	acctCounts, err := db.ListAccountCounts(ctx, s.store.DB())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load account counts")
-		return
-	}
-	monthCounts, err := db.ListAccountMonthCounts(ctx, s.store.DB())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load monthly archive tree")
-		return
-	}
+	unified := agg.Unified
+	acctCounts := agg.AccountCounts
+	monthCounts := agg.MonthCounts
 
 	monthsByAccount := make(map[string][]navAccountMonthDTO)
 	for _, mc := range monthCounts {
@@ -430,6 +425,15 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	rawHTML := s.loadMessageHTML(msg)
+	sanitizedHTML := RewriteInlineCIDImages(SanitizeEmailHTML(rawHTML), msg.ID, atts)
+	textBody := msg.TextBody
+	if (msg.TextBodyDerived || strings.TrimSpace(textBody) == "") && strings.TrimSpace(rawHTML) != "" {
+		if fullText := mimeparse.HTMLToPlainText(rawHTML); strings.TrimSpace(fullText) != "" {
+			textBody = fullText
+		}
+	}
+
 	detail := messageDetailDTO{
 		ID:                msg.ID,
 		AccountID:         msg.AccountID,
@@ -443,8 +447,8 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 		CC:                parseAddressesJSON(msg.CCJSON),
 		Subject:           msg.Subject,
 		Snippet:           msg.Snippet,
-		TextBody:          msg.TextBody,
-		SanitizedHTML:     SanitizeEmailHTML(msg.HTMLBody),
+		TextBody:          textBody,
+		SanitizedHTML:     sanitizedHTML,
 		DateUTC:           msg.DateUTC,
 		ReceivedAt:        msg.ReceivedAt,
 		IsSent:            msg.IsSent,
@@ -472,6 +476,47 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"message": detail})
 }
 
+// loadMessageHTML resolves the raw HTML body on demand from the immutable .eml archive using a
+// bounded LRU cache, falling back gracefully to legacy stored msg.HTMLBody or empty string.
+func (s *Server) loadMessageHTML(msg *db.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if s.storage != nil && strings.TrimSpace(msg.ArchiveRelPath) != "" {
+		cacheKey := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
+		htmlStr, err := s.htmlCache.GetOrLoad(cacheKey, func() (string, error) {
+			f, oerr := s.storage.OpenArchive(msg.ArchiveRelPath)
+			if oerr != nil {
+				return "", oerr
+			}
+			defer f.Close()
+			return mimeparse.ParseHTMLBody(f), nil
+		})
+		if err == nil {
+			return htmlStr
+		}
+	}
+	return msg.HTMLBody
+}
+
+func matchesIfNoneMatch(headerVal, etag string) bool {
+	if strings.TrimSpace(headerVal) == "" || etag == "" {
+		return false
+	}
+	for _, candidate := range strings.Split(headerVal, ",") {
+		c := strings.TrimSpace(candidate)
+		if c == "*" || c == etag || strings.TrimPrefix(c, "W/") == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func attachmentETag(msgSHA256, attID, partID string) string {
+	h := sha256.Sum256([]byte(msgSHA256 + ":" + attID + ":" + partID))
+	return `"` + hex.EncodeToString(h[:16]) + `"`
+}
+
 func (s *Server) handleGetMessageRaw(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	msg, err := db.GetMessageByID(r.Context(), s.store.DB(), id)
@@ -482,6 +527,17 @@ func (s *Server) handleGetMessageRaw(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "failed to load message")
 		return
+	}
+
+	etag := ""
+	if strings.TrimSpace(msg.ContentSHA256) != "" {
+		etag = `"` + strings.TrimSpace(msg.ContentSHA256) + `"`
+		if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", "private, no-cache")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 
 	f, err := s.storage.OpenArchive(msg.ArchiveRelPath)
@@ -495,6 +551,10 @@ func (s *Server) handleGetMessageRaw(w http.ResponseWriter, r *http.Request) {
 	if filename == "" || filename == "." || filename == "/" {
 		filename = msg.ID + ".eml"
 	}
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("Content-Type", "message/rfc822")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": sanitizeHeaderFilename(filename)}))
 	w.Header().Set("Content-Security-Policy", "sandbox")
@@ -527,6 +587,14 @@ func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	etag := attachmentETag(msg.ContentSHA256, att.ID, att.PartID)
+	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
 	f, err := s.storage.OpenArchive(msg.ArchiveRelPath)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "archive eml file not found")
@@ -548,6 +616,9 @@ func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Stream on-demand directly from .eml MIME part into HTTP response.
+	// private, no-cache ensures every request revalidates auth while honoring ETag -> 304.
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": filename}))
 	w.Header().Set("Content-Security-Policy", "sandbox")

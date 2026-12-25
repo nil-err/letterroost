@@ -108,7 +108,7 @@ describe('Sidebar Sent tree navigation helpers', () => {
     assert.match(selectionSubtitle({ kind: 'view', view: 'legacy_temp', label: '历史临时归档' }), /历史迁移/)
     assert.equal(selectionSubtitle({ kind: 'view', view: 'starred', label: '星标邮件' }), '')
     assert.equal(selectionSubtitle({ kind: 'view', view: 'drafts', label: '草稿箱' }), '')
-    assert.match(selectionSubtitle({ kind: 'folder', folderPath: 'Collect', label: 'Collect' }), /处理夹/)
+    assert.match(selectionSubtitle({ kind: 'folder', folderPath: 'Collect', label: 'Collect' }), /文件夹/)
     assert.match(
       selectionSubtitle({
         kind: 'account',

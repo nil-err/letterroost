@@ -13,7 +13,6 @@ import (
 
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/auth"
-	"github.com/nil-err/letterroost/internal/clientapi"
 	"github.com/nil-err/letterroost/internal/crypto"
 	"github.com/nil-err/letterroost/internal/db"
 	"github.com/nil-err/letterroost/internal/storage"
@@ -104,23 +103,6 @@ func TestSecurityEnrollment(t *testing.T) {
 	page(303, nil)
 	cookie = login(200, "")
 	other := login(200, "")
-	// Mount a synthetic client in the same process, with no additional credentials.
-	cfg.ClientV1 = &clientapi.Config{Instance: "fixture", ClientName: "fixture", ClientID: "test", RedirectURI: "https://client.example.invalid/return", Accounts: []string{"a"}}
-	s, err = open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	devices := func(want int) {
-		t.Helper()
-		req := httptest.NewRequest("GET", "https://web.invalid/client-web/devices", nil)
-		req.AddCookie(cookie)
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, req)
-		if w.Code != want {
-			t.Fatalf("device access got %d want %d", w.Code, want)
-		}
-	}
-	devices(403)
 	csrf := extract(page(200, nil), `name="csrf" value="([^"]+)"`)
 	start := url.Values{"action": {"start"}, "csrf": {csrf}, "password": {"wrong"}}
 	for _, o := range []string{"", "https://other.invalid"} {
@@ -170,7 +152,6 @@ func TestSecurityEnrollment(t *testing.T) {
 		t.Fatal("no success")
 	}
 	page(401, f)
-	devices(401)
 	call(401, "me", "", "", "")
 	login(401, "")
 	login(401, code(secret))
@@ -181,7 +162,7 @@ func TestSecurityEnrollment(t *testing.T) {
 	login(401, code(secret))
 	now = now.Add(time.Minute)
 	cookie = login(200, code(secret))
-	devices(200)
+	call(200, "me", "", "", "")
 	b := page(200, nil)
 	if strings.Contains(b, secret) {
 		t.Fatal("current secret exposed")
@@ -247,7 +228,7 @@ func TestSecurityEnrollment(t *testing.T) {
 	f, next = begin()
 	f.Set("new_code", code(next))
 	page(200, f)
-	devices(401)
+	call(401, "me", "", "", "")
 	s, err = open()
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +236,7 @@ func TestSecurityEnrollment(t *testing.T) {
 	now = now.Add(time.Minute)
 	login(401, code(secret))
 	cookie = login(200, code(next))
-	devices(200)
+	call(200, "me", "", "", "")
 	originalCipher := cipher
 	cipher, _ = crypto.New([]byte(strings.Repeat("x", 32)))
 	if _, err := open(); err == nil {

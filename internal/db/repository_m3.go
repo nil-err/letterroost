@@ -553,19 +553,6 @@ INSERT INTO mcp_tokens (
 	return nil
 }
 
-func GetMCPTokenByID(ctx context.Context, q DBTX, id string) (*MCPToken, error) {
-	row := q.QueryRowContext(ctx, `SELECT `+mcpTokenSelectCols+` FROM mcp_tokens WHERE id = ?`, id)
-	return scanMCPToken(row)
-}
-
-func GetMCPTokenByHash(ctx context.Context, q DBTX, tokenHash string) (*MCPToken, error) {
-	if strings.TrimSpace(tokenHash) == "" {
-		return nil, ErrNotFound
-	}
-	row := q.QueryRowContext(ctx, `SELECT `+mcpTokenSelectCols+` FROM mcp_tokens WHERE token_hash = ?`, tokenHash)
-	return scanMCPToken(row)
-}
-
 // ListMCPTokensByPrefix fetches candidate PAT rows matching the non-secret token_prefix
 // (plus any legacy v3 rows with empty token_prefix). Callers MUST compare full SHA-256 hashes
 // in constant time using crypto/subtle.ConstantTimeCompare.
@@ -744,21 +731,6 @@ func CountMCPAuditLogs(ctx context.Context, q DBTX, f MCPAuditLogFilter) (int, e
 		return 0, fmt.Errorf("count mcp audit logs: %w", err)
 	}
 	return total, nil
-}
-
-// CountMCPToolSuccessSince counts successful invocations of toolName by tokenID since the given UTC timestamp.
-func CountMCPToolSuccessSince(ctx context.Context, q DBTX, tokenID, toolName string, since time.Time) (int, error) {
-	var cnt int
-	err := q.QueryRowContext(ctx, `
-SELECT COUNT(*)
-FROM mcp_audit_logs
-WHERE token_id = ? AND tool_name = ? AND outcome = 'succeeded' AND created_at >= ?`,
-		tokenID, toolName, FormatTime(since.UTC()),
-	).Scan(&cnt)
-	if err != nil {
-		return 0, fmt.Errorf("count mcp tool successes: %w", err)
-	}
-	return cnt, nil
 }
 
 // ---------- MCP Persistent Send Quota Events (Decoupled from Audit Logs) ----------
@@ -990,6 +962,174 @@ ORDER BY account_id ASC, ym DESC`, args...)
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// WebhookDeliveryExistsByEventID reports whether subscriptionID already has a delivery record
+// for eventID, enabling idempotent historical replay without duplicate deliveries.
+func WebhookDeliveryExistsByEventID(ctx context.Context, q DBTX, subscriptionID, eventID string) (bool, error) {
+	if strings.TrimSpace(subscriptionID) == "" || strings.TrimSpace(eventID) == "" {
+		return false, nil
+	}
+	var one int
+	err := q.QueryRowContext(ctx, `
+SELECT 1 FROM webhook_deliveries
+WHERE subscription_id = ? AND event_id = ?
+LIMIT 1`, subscriptionID, eventID).Scan(&one)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("check webhook delivery event_id: %w", err)
+	}
+	return true, nil
+}
+
+// ListRecentMessagesWindow returns up to limit non-sent messages with date_utc >= since,
+// optionally scoped to accountID, ordered newest first.
+func ListRecentMessagesWindow(ctx context.Context, q DBTX, accountID string, since time.Time, limit int) ([]*Message, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	sinceStr := FormatTime(since.UTC())
+	if acc := strings.TrimSpace(accountID); acc != "" {
+		rows, err = q.QueryContext(ctx, `
+SELECT `+messageSelectCols+`
+FROM messages m
+WHERE m.account_id = ? AND m.date_utc >= ? AND m.is_sent = 0
+ORDER BY m.date_utc DESC, m.id DESC
+LIMIT ?`, acc, sinceStr, limit)
+	} else {
+		rows, err = q.QueryContext(ctx, `
+SELECT `+messageSelectCols+`
+FROM messages m
+WHERE m.date_utc >= ? AND m.is_sent = 0
+ORDER BY m.date_utc DESC, m.id DESC
+LIMIT ?`, sinceStr, limit)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list recent messages window: %w", err)
+	}
+	defer rows.Close()
+
+	var out []*Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// MessageFolderMembership records a folder path, kind, and copied_at timestamp for a message.
+type MessageFolderMembership struct {
+	FolderID   string
+	FolderPath string
+	Kind       string
+	CopiedAt   time.Time
+}
+
+// ListFolderMembershipsForMessage returns all folder memberships (with copied_at) for messageID.
+func ListFolderMembershipsForMessage(ctx context.Context, q DBTX, messageID string) ([]MessageFolderMembership, error) {
+	rows, err := q.QueryContext(ctx, `
+SELECT fl.id, fl.path, fl.kind, fi.copied_at
+FROM folder_items fi
+INNER JOIN folders fl ON fl.id = fi.folder_id
+WHERE fi.message_id = ?
+ORDER BY fl.path ASC`, messageID)
+	if err != nil {
+		return nil, fmt.Errorf("list folder memberships for %q: %w", messageID, err)
+	}
+	defer rows.Close()
+
+	var out []MessageFolderMembership
+	for rows.Next() {
+		var item MessageFolderMembership
+		var copiedAt string
+		if err := rows.Scan(&item.FolderID, &item.FolderPath, &item.Kind, &copiedAt); err != nil {
+			return nil, err
+		}
+		if item.CopiedAt, err = ParseTime(copiedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ListRecentMessagesForWebhookReplay queries messages matching the real domain fact and timestamp
+// window of eventType ("mail.received", "mail.archived", or "mail.collected"), returning each
+// message at most once ordered newest event first.
+func ListRecentMessagesForWebhookReplay(ctx context.Context, q DBTX, eventType string, since time.Time, limit int) ([]*Message, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	sinceStr := FormatTime(since.UTC())
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	switch strings.TrimSpace(eventType) {
+	case "mail.received":
+		rows, err = q.QueryContext(ctx, `
+SELECT `+messageSelectCols+`
+FROM messages m
+WHERE m.is_sent = 0
+  AND m.received_at >= ?
+ORDER BY m.received_at DESC, m.id DESC
+LIMIT ?`, sinceStr, limit)
+	case "mail.archived":
+		rows, err = q.QueryContext(ctx, `
+SELECT `+messageSelectCols+`
+FROM messages m
+WHERE m.is_sent = 0
+  AND m.state = ?
+  AND m.remote_removed_at IS NOT NULL
+  AND m.remote_removed_at >= ?
+ORDER BY m.remote_removed_at DESC, m.id DESC
+LIMIT ?`, StateRemoteRemoved, sinceStr, limit)
+	case "mail.collected":
+		rows, err = q.QueryContext(ctx, `
+SELECT `+messageSelectCols+`
+FROM messages m
+INNER JOIN (
+	SELECT fi.message_id, MAX(fi.copied_at) AS latest_copied_at
+	FROM folder_items fi
+	INNER JOIN folders fl ON fl.id = fi.folder_id
+	WHERE fl.kind = ? AND fi.copied_at >= ?
+	GROUP BY fi.message_id
+) c ON c.message_id = m.id
+WHERE m.is_sent = 0
+ORDER BY c.latest_copied_at DESC, m.id DESC
+LIMIT ?`, FolderKindCollection, sinceStr, limit)
+	default:
+		return nil, fmt.Errorf("unsupported replay event_type %q", eventType)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list replay messages for %q: %w", eventType, err)
+	}
+	defer rows.Close()
+
+	var out []*Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
 	}
 	return out, rows.Err()
 }

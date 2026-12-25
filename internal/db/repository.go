@@ -267,18 +267,6 @@ ORDER BY is_default DESC, email ASC`, accountID)
 	return out, rows.Err()
 }
 
-func DeleteIdentity(ctx context.Context, q DBTX, id string) error {
-	res, err := q.ExecContext(ctx, `DELETE FROM account_identities WHERE id = ?`, id)
-	if err != nil {
-		return fmt.Errorf("delete identity %q: %w", id, err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
 // ---------- Messages & Attachments ----------
 
 // messageSummarySelectCols omits large text_body and html_body overflow columns
@@ -472,9 +460,9 @@ func InsertAttachments(ctx context.Context, q DBTX, messageID string, atts []*At
 			att.ContentType = "application/octet-stream"
 		}
 		_, err := q.ExecContext(ctx, `
-INSERT INTO attachments (id, message_id, part_id, filename, content_type, size, content_id, is_inline)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			att.ID, att.MessageID, att.PartID, att.Filename, att.ContentType, att.Size, att.ContentID, boolToInt(att.IsInline),
+INSERT INTO attachments (id, message_id, part_id, filename, content_type, size, content_id, is_inline, content_sha256)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			att.ID, att.MessageID, att.PartID, att.Filename, att.ContentType, att.Size, att.ContentID, boolToInt(att.IsInline), att.ContentSHA256,
 		)
 		if err != nil {
 			return fmt.Errorf("insert attachment %q: %w", att.Filename, err)
@@ -485,7 +473,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 
 func ListAttachmentsByMessage(ctx context.Context, q DBTX, messageID string) ([]*Attachment, error) {
 	rows, err := q.QueryContext(ctx, `
-SELECT id, message_id, part_id, filename, content_type, size, content_id, is_inline
+SELECT id, message_id, part_id, filename, content_type, size, content_id, is_inline, content_sha256
 FROM attachments
 WHERE message_id = ?
 ORDER BY part_id ASC, id ASC`, messageID)
@@ -498,7 +486,7 @@ ORDER BY part_id ASC, id ASC`, messageID)
 	for rows.Next() {
 		var a Attachment
 		var isInline int
-		if err := rows.Scan(&a.ID, &a.MessageID, &a.PartID, &a.Filename, &a.ContentType, &a.Size, &a.ContentID, &isInline); err != nil {
+		if err := rows.Scan(&a.ID, &a.MessageID, &a.PartID, &a.Filename, &a.ContentType, &a.Size, &a.ContentID, &isInline, &a.ContentSHA256); err != nil {
 			return nil, err
 		}
 		a.IsInline = isInline != 0
@@ -607,21 +595,6 @@ UPDATE messages SET is_read = ?, is_starred = ?, updated_at = ? WHERE id = ?`,
 	return nil
 }
 
-func UpdateMessageContent(ctx context.Context, q DBTX, id, subject, textBody string) error {
-	res, err := q.ExecContext(ctx, `
-UPDATE messages SET subject = ?, text_body = ?, updated_at = ? WHERE id = ?`,
-		subject, textBody, FormatTime(time.Now()), id,
-	)
-	if err != nil {
-		return fmt.Errorf("update message content: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
 // ListDateReparseCandidates returns archived messages whose parse_warning contains "unparseable Date header".
 func ListDateReparseCandidates(ctx context.Context, q DBTX) ([]DateReparseCandidate, error) {
 	rows, err := q.QueryContext(ctx, `
@@ -653,12 +626,12 @@ ORDER BY id ASC`)
 }
 
 // ListHTMLOnlyBackfillCandidates returns historical messages whose text_body is empty
-// while html_body is non-empty, ordered deterministically by id.
+// and have an immutable archive .eml available for plain-text extraction, ordered by id.
 func ListHTMLOnlyBackfillCandidates(ctx context.Context, q DBTX) ([]FTSBackfillCandidate, error) {
 	rows, err := q.QueryContext(ctx, `
 SELECT id, archive_rel_path, content_sha256, raw_size, snippet
 FROM messages
-WHERE text_body = '' AND html_body != ''
+WHERE text_body = '' AND archive_rel_path != ''
 ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list html-only backfill candidates: %w", err)
@@ -724,18 +697,6 @@ WHERE id = ?`,
 	)
 	if err != nil {
 		return fmt.Errorf("update message date and warning %q: %w", id, err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-func DeleteMessage(ctx context.Context, q DBTX, id string) error {
-	res, err := q.ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, id)
-	if err != nil {
-		return fmt.Errorf("delete message: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
@@ -1004,29 +965,6 @@ func GetFolderByPath(ctx context.Context, q DBTX, rawPath string) (*Folder, erro
 		return nil, err
 	}
 	return &f, nil
-}
-
-func ListFolders(ctx context.Context, q DBTX) ([]*Folder, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, path, kind, parent_path, created_at FROM folders ORDER BY path ASC`)
-	if err != nil {
-		return nil, fmt.Errorf("list folders: %w", err)
-	}
-	defer rows.Close()
-
-	var out []*Folder
-	for rows.Next() {
-		var f Folder
-		var ts string
-		if err := rows.Scan(&f.ID, &f.Path, &f.Kind, &f.ParentPath, &ts); err != nil {
-			return nil, err
-		}
-		var err error
-		if f.CreatedAt, err = ParseTime(ts); err != nil {
-			return nil, err
-		}
-		out = append(out, &f)
-	}
-	return out, rows.Err()
 }
 
 func UpsertFolderItem(ctx context.Context, q DBTX, item *FolderItem) error {
@@ -1359,30 +1297,4 @@ INSERT INTO webhook_deliveries (
 		return fmt.Errorf("insert webhook delivery: %w", err)
 	}
 	return nil
-}
-
-func ListWebhookDeliveries(ctx context.Context, q DBTX, eventType string) ([]*WebhookDelivery, error) {
-	query := `SELECT ` + webhookDeliverySelectCols + ` FROM webhook_deliveries`
-	var args []any
-	if eventType != "" {
-		query += ` WHERE event_type = ?`
-		args = append(args, eventType)
-	}
-	query += ` ORDER BY created_at ASC, rowid ASC`
-
-	rows, err := q.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list webhook deliveries: %w", err)
-	}
-	defer rows.Close()
-
-	var out []*WebhookDelivery
-	for rows.Next() {
-		d, err := scanWebhookDelivery(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return out, rows.Err()
 }

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/db"
 	"github.com/nil-err/letterroost/internal/webhook"
 )
@@ -568,5 +570,185 @@ func (s *Server) handleReplayWebhookDelivery(w http.ResponseWriter, r *http.Requ
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"delivery": toWebhookDeliveryDTO(del, subName, accName),
+	})
+}
+
+type webhookHistoryReplayRequest struct {
+	Days      int    `json:"days"`
+	EventType string `json:"event_type"`
+	Limit     int    `json:"limit"`
+}
+
+// handleReplayWebhookHistory enqueues replay=true Envelope v2 webhook deliveries for historical
+// messages matching subscription {id} within a bounded time window, deduplicated by deterministic event_id.
+func (s *Server) handleReplayWebhookHistory(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	subID := strings.TrimSpace(r.PathValue("id"))
+	sub, err := db.GetWebhookSubscriptionByID(ctx, s.store.DB(), subID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "webhook subscription not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load webhook subscription")
+		return
+	}
+	if !sub.Enabled {
+		writeError(w, http.StatusConflict, "webhook subscription is disabled")
+		return
+	}
+
+	var req webhookHistoryReplayRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+	}
+
+	days := req.Days
+	if days <= 0 {
+		days = 30
+	}
+	if days > 365 {
+		days = 365
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	eventType := strings.TrimSpace(req.EventType)
+	if eventType == "" {
+		eventType = archive.EventMailReceived
+	}
+	if eventType != archive.EventMailReceived && eventType != archive.EventMailCollected && eventType != archive.EventMailArchived {
+		writeError(w, http.StatusBadRequest, "event_type must be mail.received, mail.collected, or mail.archived")
+		return
+	}
+	if !archive.SubscriptionMatchesEvent(sub, eventType) {
+		writeError(w, http.StatusBadRequest, "subscription does not subscribe to event_type "+eventType)
+		return
+	}
+
+	since := s.now().UTC().AddDate(0, 0, -days)
+	msgs, err := db.ListRecentMessagesForWebhookReplay(ctx, s.store.DB(), eventType, since, 2000)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to scan historical messages")
+		return
+	}
+
+	accounts, err := db.ListAccounts(ctx, s.store.DB())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load accounts")
+		return
+	}
+	accMap := make(map[string]*db.Account, len(accounts))
+	for _, a := range accounts {
+		accMap[a.ID] = a
+	}
+
+	now := s.now().UTC()
+	matched := 0
+	enqueued := 0
+	dedupSkipped := 0
+	seenKeys := make(map[string]struct{}, len(msgs))
+
+	err = s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		for _, m := range msgs {
+			if enqueued >= limit {
+				break
+			}
+			// Deduplicate replay batch strictly by (message_id, event_type).
+			dedupKey := m.ID + "|" + eventType
+			if _, dup := seenKeys[dedupKey]; dup {
+				continue
+			}
+			seenKeys[dedupKey] = struct{}{}
+
+			// Double-check domain fact invariants inside the transaction.
+			switch eventType {
+			case archive.EventMailReceived:
+				if m.IsSent || m.ReceivedAt.Before(since) {
+					continue
+				}
+			case archive.EventMailArchived:
+				if m.IsSent || m.State != db.StateRemoteRemoved || m.RemoteRemovedAt == nil || m.RemoteRemovedAt.Before(since) {
+					continue
+				}
+			}
+
+			acc := accMap[m.AccountID]
+			if acc == nil {
+				continue
+			}
+			okAcc, explicit := archive.SubscriptionMatchesAccount(sub, acc)
+			if !okAcc {
+				continue
+			}
+			if _, allowed := archive.EffectiveWebhookBodyMode(sub, acc, explicit); !allowed {
+				continue
+			}
+			if !archive.SubscriptionMatchesKeywordFields(sub, m.Subject, m.FromText, m.ToText) {
+				continue
+			}
+
+			memberships, ferr := db.ListFolderMembershipsForMessage(ctx, tx, m.ID)
+			if ferr != nil {
+				return ferr
+			}
+			folderPaths := make([]string, 0, len(memberships))
+			recentCollectionPaths := make([]string, 0, len(memberships))
+			for _, mem := range memberships {
+				folderPaths = append(folderPaths, mem.FolderPath)
+				if mem.Kind == db.FolderKindCollection && !mem.CopiedAt.Before(since) {
+					recentCollectionPaths = append(recentCollectionPaths, mem.FolderPath)
+				}
+			}
+
+			if eventType == archive.EventMailCollected {
+				// Must actually have been copied into at least one matching collection folder within the window.
+				if len(recentCollectionPaths) == 0 || !archive.SubscriptionMatchesFolders(sub, recentCollectionPaths) {
+					continue
+				}
+			} else if !archive.SubscriptionMatchesFolders(sub, folderPaths) {
+				continue
+			}
+
+			matched++
+			atts, aerr := db.ListAttachmentsByMessage(ctx, tx, m.ID)
+			if aerr != nil {
+				return aerr
+			}
+			added, eerr := archive.EnqueueReplayWebhookEventTx(ctx, tx, sub, eventType, acc, m, folderPaths, atts, now)
+			if eerr != nil {
+				return eerr
+			}
+			if added {
+				enqueued++
+			} else {
+				dedupSkipped++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to enqueue replay deliveries")
+		return
+	}
+	if enqueued > 0 && s.webhookWorker != nil {
+		s.webhookWorker.Trigger()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"subscription_id": sub.ID,
+		"event_type":      eventType,
+		"days":            days,
+		"total_scanned":   len(msgs),
+		"matched_count":   matched,
+		"enqueued_count":  enqueued,
+		"dedup_skipped":   dedupSkipped,
 	})
 }

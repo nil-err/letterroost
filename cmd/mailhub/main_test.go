@@ -191,24 +191,21 @@ func TestCLIImportSameMessageIDDifferentContentPreservesBothOriginals(t *testing
 
 func TestServePositionalArguments(t *testing.T) {
 	// Stop even a regressed ordinary server at configuration validation.
+	t.Setenv("LETTERROOST_MASTER_KEY", "")
 	t.Setenv("MAILHUB_MASTER_KEY", "")
 	root := t.TempDir()
-	data, state := filepath.Join(root, "archive"), filepath.Join(root, "pilot")
+	data := filepath.Join(root, "archive")
 	t.Setenv("MAILHUB_DATA_DIR", data)
-	pilot := []string{"--client-personal", "a", "--client-state", state, "--client-self-send"}
 	for _, tc := range []struct {
 		name string
 		args []string
 		want int
 	}{
-		{"stray-before-pilot", append([]string{"stray"}, pilot...), 2},
-		{"terminator-before-pilot", append([]string{"--"}, pilot...), 2},
 		{"ordinary-extra", []string{"--disable-sync", "stray"}, 2},
-		{"lab-extra", []string{"--client-lab", "stray"}, 2},
-		{"pilot-extra", append(pilot, "stray"), 2},
+		{"terminator-extra", []string{"--", "stray"}, 2},
+		{"removed-client-lab", []string{"--client-lab"}, 2},
+		{"removed-client-personal", []string{"--client-personal", "a"}, 2},
 		{"ordinary", nil, 1},
-		{"lab", []string{"--client-lab"}, 1},
-		{"personal", pilot, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stderr bytes.Buffer
@@ -217,9 +214,29 @@ func TestServePositionalArguments(t *testing.T) {
 				t.Errorf("serve exit=%d want %d, stderr=%s", code, tc.want, stderr.String())
 			}
 			if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
-				t.Fatalf("unexpected data or state directory activity: %v, %v", entries, err)
+				t.Fatalf("unexpected data directory activity: %v, %v", entries, err)
 			}
 		})
+	}
+}
+
+func TestLetterRoostEnvFallback(t *testing.T) {
+	t.Setenv("MAILHUB_LISTEN_ADDR", "127.0.0.1:9001")
+	t.Setenv("LETTERROOST_LISTEN_ADDR", "")
+	t.Setenv("MAILHUB_ADMIN_USER", "legacy-admin")
+	t.Setenv("LETTERROOST_ADMIN_USER", "lr-admin")
+	t.Setenv("MAILHUB_WEBHOOK_ALLOW_PRIVATE", "false")
+	t.Setenv("LETTERROOST_WEBHOOK_ALLOW_PRIVATE", "true")
+
+	opts := loadServeOptionsFromEnv()
+	if opts.ListenAddr != "127.0.0.1:9001" {
+		t.Fatalf("expected MAILHUB fallback listen addr, got %q", opts.ListenAddr)
+	}
+	if opts.AdminUser != "lr-admin" {
+		t.Fatalf("expected LETTERROOST_ADMIN_USER to override MAILHUB_ADMIN_USER, got %q", opts.AdminUser)
+	}
+	if !opts.WebhookAllowPrivate {
+		t.Fatalf("expected LETTERROOST_WEBHOOK_ALLOW_PRIVATE=true to override MAILHUB_WEBHOOK_ALLOW_PRIVATE=false")
 	}
 }
 

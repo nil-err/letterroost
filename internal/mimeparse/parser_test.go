@@ -3,7 +3,10 @@ package mimeparse
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -555,5 +558,258 @@ func TestParseBytesTextBodyDerivedFlag(t *testing.T) {
 	}
 	if parsedAlt.TextBody != exact64KPrefix {
 		t.Fatalf("expected genuine text/plain preserved verbatim, got len=%d want len=%d", len(parsedAlt.TextBody), len(exact64KPrefix))
+	}
+}
+
+func TestAttachmentSHA256AndHTMLBodyCache(t *testing.T) {
+	raw := strings.Join([]string{
+		"From: alice@example.com",
+		"To: bob@example.com",
+		"Subject: Inline & Attachment",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/mixed; boundary="M1"`,
+		"",
+		"--M1",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		`<p>Hello <img src="cid:logo@example.com"></p>`,
+		"--M1",
+		"Content-Type: application/pdf; name=\"doc.pdf\"",
+		"Content-Disposition: attachment; filename=\"doc.pdf\"",
+		"Content-Transfer-Encoding: base64",
+		"",
+		base64.StdEncoding.EncodeToString([]byte("PDF-BYTES-123")),
+		"--M1--",
+	}, "\r\n")
+
+	parsed := ParseBytes([]byte(raw))
+	if len(parsed.Attachments) != 1 {
+		t.Fatalf("expected 1 attachment, got %d", len(parsed.Attachments))
+	}
+	if len(parsed.Attachments[0].SHA256) != 64 {
+		t.Fatalf("expected 64-hex SHA256 on attachment, got %q", parsed.Attachments[0].SHA256)
+	}
+	htmlBody := ParseHTMLBody(strings.NewReader(raw))
+	if !strings.Contains(htmlBody, "cid:logo@example.com") {
+		t.Fatalf("ParseHTMLBody got %q", htmlBody)
+	}
+
+	cache := NewHTMLBodyCache(2)
+	loads := 0
+	loader := func(val string) func() (string, error) {
+		return func() (string, error) {
+			loads++
+			return val, nil
+		}
+	}
+	v1, err := cache.GetOrLoad("k1", loader("<p>one</p>"))
+	if err != nil || v1 != "<p>one</p>" || loads != 1 {
+		t.Fatalf("first load: v=%q loads=%d err=%v", v1, loads, err)
+	}
+	// Cache hit should not call loader.
+	v1Hit, err := cache.GetOrLoad("k1", loader("<p>should-not-run</p>"))
+	if err != nil || v1Hit != "<p>one</p>" || loads != 1 {
+		t.Fatalf("cache hit failed: v=%q loads=%d err=%v", v1Hit, loads, err)
+	}
+	// Load k2 and k3 to evict k1 (LRU capacity = 2).
+	if _, err := cache.GetOrLoad("k2", loader("<p>two</p>")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.GetOrLoad("k3", loader("<p>three</p>")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.GetOrLoad("k1", loader("<p>one-reloaded</p>")); err != nil {
+		t.Fatal(err)
+	}
+	if loads != 4 {
+		t.Fatalf("expected k1 evicted and reloaded (loads=4), got %d", loads)
+	}
+}
+
+func TestParseTotalBodyByteBudget(t *testing.T) {
+	// 6 x 1 MiB text/html parts + 6 x 1 MiB text/plain parts MUST be bounded by the
+	// message-wide 4 MiB total output budget per body type without exceeding memory limits.
+	oneMiBHTML := "<p>" + strings.Repeat("A", 1024*1024-7) + "</p>"
+	oneMiBText := strings.Repeat("B", 1024*1024)
+
+	var buf bytes.Buffer
+	buf.WriteString("Message-ID: <multipart-budget@example.com>\r\n")
+	buf.WriteString("From: sender@example.com\r\n")
+	buf.WriteString("To: receiver@example.com\r\n")
+	buf.WriteString("Subject: Multi-Part Body Budget\r\n")
+	buf.WriteString("MIME-Version: 1.0\r\n")
+	buf.WriteString("Content-Type: multipart/mixed; boundary=\"BUDGETB\"\r\n\r\n")
+	for i := 0; i < 6; i++ {
+		buf.WriteString("--BUDGETB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
+		buf.WriteString(oneMiBHTML)
+		buf.WriteString("\r\n")
+		buf.WriteString("--BUDGETB\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+		buf.WriteString(oneMiBText)
+		buf.WriteString("\r\n")
+	}
+	buf.WriteString("--BUDGETB--\r\n")
+
+	parsed := ParseBytes(buf.Bytes())
+	if len(parsed.HTMLBody) == 0 || len(parsed.HTMLBody) > maxTotalHTMLBodyBytes {
+		t.Fatalf("HTMLBody len=%d exceeded total budget %d", len(parsed.HTMLBody), maxTotalHTMLBodyBytes)
+	}
+	if len(parsed.TextBody) == 0 || len(parsed.TextBody) > maxTotalTextBodyBytes {
+		t.Fatalf("TextBody len=%d exceeded total budget %d", len(parsed.TextBody), maxTotalTextBodyBytes)
+	}
+	if !utf8.ValidString(parsed.HTMLBody) || !utf8.ValidString(parsed.TextBody) {
+		t.Fatal("budget-truncated bodies must remain valid UTF-8")
+	}
+	if !strings.Contains(parsed.ParseWarning, "budget") {
+		t.Fatalf("expected budget truncation warning, got %q", parsed.ParseWarning)
+	}
+}
+
+func TestHTMLBodyCacheSingleflightAndBoundedConcurrency(t *testing.T) {
+	// 1. Same-key concurrent misses coalesce via singleflight so loader runs strictly once.
+	sfCache := NewHTMLBodyCacheWithConcurrency(16, 4)
+	var sameKeyLoads atomic.Int32
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	const callers = 16
+	results := make([]string, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-gate
+			v, err := sfCache.GetOrLoad("shared-big-eml", func() (string, error) {
+				sameKeyLoads.Add(1)
+				time.Sleep(25 * time.Millisecond)
+				return "<p>parsed-once</p>", nil
+			})
+			if err != nil {
+				t.Errorf("caller %d err: %v", idx, err)
+				return
+			}
+			results[idx] = v
+		}(i)
+	}
+	close(gate)
+	wg.Wait()
+
+	if got := sameKeyLoads.Load(); got != 1 {
+		t.Fatalf("expected singleflight loader count=1 for %d concurrent callers, got %d", callers, got)
+	}
+	for i, r := range results {
+		if r != "<p>parsed-once</p>" {
+			t.Fatalf("caller %d got unexpected result %q", i, r)
+		}
+	}
+
+	// 2. Distinct-key concurrent parses are bounded by the cache concurrency semaphore (limit=2).
+	semCache := NewHTMLBodyCacheWithConcurrency(32, 2)
+	var active atomic.Int32
+	var maxObserved atomic.Int32
+	var wg2 sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg2.Add(1)
+		go func(idx int) {
+			defer wg2.Done()
+			key := fmt.Sprintf("distinct-key-%d", idx)
+			val, err := semCache.GetOrLoad(key, func() (string, error) {
+				cur := active.Add(1)
+				for {
+					prev := maxObserved.Load()
+					if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+				active.Add(-1)
+				return "<p>" + key + "</p>", nil
+			})
+			if err != nil || val != "<p>"+key+"</p>" {
+				t.Errorf("distinct key %s failed: val=%q err=%v", key, val, err)
+			}
+		}(i)
+	}
+	wg2.Wait()
+
+	if peak := maxObserved.Load(); peak > 2 {
+		t.Fatalf("concurrency limit exceeded: max concurrent parses = %d, want <= 2", peak)
+	}
+}
+
+func TestParseUTF8MultibyteBudgetBoundaryNoGB18030Mojibake(t *testing.T) {
+	// Test all 3 cut alignments (0, 1, 2 dangling bytes of a 3-byte Chinese UTF-8 char) across
+	// the 4 MiB message-wide budget boundary, plus 4-byte emoji cut, for both text/plain and text/html.
+	// Without trimming incomplete trailing UTF-8 bytes before ensureUTF8, utf8.Valid returns false
+	// and GB18030 fallback corrupts the entire Chinese body into mojibake.
+	const cnPhrase = "电子发票明细确认" // 8 chars * 3 bytes = 24 bytes
+	for _, padLen := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("utf8_chinese_cut_pad_%d", padLen), func(t *testing.T) {
+			part1ASCII := strings.Repeat("A", maxTotalTextBodyBytes-100-padLen)
+			// Part 2 has 100+ bytes of pure Chinese UTF-8 so readLimit cuts right inside a 3-byte rune
+			// for padLen=1 and padLen=2 (100+1=101 -> 101%3=2 dangling bytes; 100+2=102 -> 0; 100+0=100 -> 1 dangling byte).
+			part2Chinese := strings.Repeat(cnPhrase, 20) + "🎉尾部测试"
+
+			var buf bytes.Buffer
+			buf.WriteString("Message-ID: <cn-budget-" + fmt.Sprintf("%d", padLen) + "@example.com>\r\n")
+			buf.WriteString("From: finance@example.com\r\n")
+			buf.WriteString("To: owner@example.com\r\n")
+			buf.WriteString("Subject: Chinese UTF-8 Budget Boundary\r\n")
+			buf.WriteString("MIME-Version: 1.0\r\n")
+			buf.WriteString("Content-Type: multipart/mixed; boundary=\"CNBND\"\r\n\r\n")
+			buf.WriteString("--CNBND\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+			buf.WriteString(part1ASCII)
+			buf.WriteString("\r\n--CNBND\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+			buf.WriteString(part2Chinese)
+			buf.WriteString("\r\n--CNBND\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
+			buf.WriteString("<p>" + strings.Repeat("B", maxTotalHTMLBodyBytes-103-padLen) + "</p>")
+			buf.WriteString("\r\n--CNBND\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
+			buf.WriteString("<p>" + part2Chinese + "</p>")
+			buf.WriteString("\r\n--CNBND--\r\n")
+
+			parsed := ParseBytes(buf.Bytes())
+			if len(parsed.TextBody) > maxTotalTextBodyBytes {
+				t.Fatalf("TextBody len=%d exceeded %d", len(parsed.TextBody), maxTotalTextBodyBytes)
+			}
+			if len(parsed.HTMLBody) > maxTotalHTMLBodyBytes {
+				t.Fatalf("HTMLBody len=%d exceeded %d", len(parsed.HTMLBody), maxTotalHTMLBodyBytes)
+			}
+			if !utf8.ValidString(parsed.TextBody) || !utf8.ValidString(parsed.HTMLBody) {
+				t.Fatal("truncated Chinese UTF-8 bodies must remain valid UTF-8")
+			}
+			if !strings.Contains(parsed.TextBody, cnPhrase) {
+				t.Fatalf("TextBody Chinese was corrupted (mojibake): tail=%q", parsed.TextBody[len(parsed.TextBody)-80:])
+			}
+			if !strings.Contains(parsed.HTMLBody, cnPhrase) {
+				t.Fatalf("HTMLBody Chinese was corrupted (mojibake): tail=%q", parsed.HTMLBody[len(parsed.HTMLBody)-80:])
+			}
+			if strings.ContainsRune(parsed.TextBody, '\uFFFD') || strings.ContainsRune(parsed.HTMLBody, '\uFFFD') {
+				t.Fatal("unexpected replacement character U+FFFD in truncated valid UTF-8 Chinese body")
+			}
+		})
+	}
+
+	// Single-part >4 MiB pure Chinese UTF-8 body (4194304 % 3 == 1 -> guaranteed 1 dangling UTF-8 byte).
+	singlePartCN := strings.Repeat(cnPhrase, (maxTotalTextBodyBytes/len(cnPhrase))+100)
+	rawSingle := "Message-ID: <cn-single-4m@example.com>\r\nFrom: a@example.com\r\nTo: b@example.com\r\nSubject: Single 4M CN\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + singlePartCN
+	parsedSingle := ParseBytes([]byte(rawSingle))
+	if len(parsedSingle.TextBody) > maxTotalTextBodyBytes || !utf8.ValidString(parsedSingle.TextBody) {
+		t.Fatalf("single 4MiB CN invalid: len=%d valid=%v", len(parsedSingle.TextBody), utf8.ValidString(parsedSingle.TextBody))
+	}
+	if !strings.HasPrefix(parsedSingle.TextBody, cnPhrase) || strings.ContainsRune(parsedSingle.TextBody, '\uFFFD') {
+		t.Fatalf("single 4MiB CN suffered GB18030 mojibake! prefix=%q", parsedSingle.TextBody[:60])
+	}
+
+	// Verify 4-byte UTF-8 emoji cut at 1, 2, and 3 dangling bytes trims cleanly without mojibake.
+	emojiBytes := []byte("前缀🎉")
+	for cut := len(emojiBytes) - 3; cut < len(emojiBytes); cut++ {
+		trimmed := trimIncompleteTrailingUTF8(emojiBytes[:cut])
+		if string(trimmed) != "前缀" {
+			t.Fatalf("cut=%d: trimIncompleteTrailingUTF8 got %q, want %q", cut, string(trimmed), "前缀")
+		}
+	}
+
+	// Verify genuine unlabelled GB18030 Chinese bytes are NOT broken by trimIncompleteTrailingUTF8.
+	gbkRaw := encodeGBK(t, "电子发票对账单")
+	if got := ensureUTF8(trimIncompleteTrailingUTF8(gbkRaw)); got != "电子发票对账单" {
+		t.Fatalf("GB18030 fallback regressed: got %q, want %q", got, "电子发票对账单")
 	}
 }

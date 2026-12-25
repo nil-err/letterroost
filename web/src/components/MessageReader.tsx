@@ -26,13 +26,16 @@ import {
 import { api } from '../api'
 import type { AttachmentMeta, MessageDetail, NavFolder } from '../types'
 import {
+  buildAllowedInlineImageSrcs,
   buildSandboxedEmailDoc,
+  extractAllowedInlineAttachmentSrcs,
   formatBytes,
   formatFullDateTime,
   formatRelativeDate,
   getAccountBadgeStyle,
   getMessageRemoteActionState,
   isPreviewableImage,
+  MAX_INLINE_IMAGE_BYTES,
   remoteRemoveModeLabel,
   stateBadgeInfo,
 } from '../utils'
@@ -70,6 +73,8 @@ export function MessageReader({
 }: MessageReaderProps) {
   const [allowRemoteImages, setAllowRemoteImages] = useState(false)
   const [viewMode, setViewMode] = useState<'html' | 'text'>('html')
+  const [showMetaDetails, setShowMetaDetails] = useState(false)
+  const [inlineImageMap, setInlineImageMap] = useState<Record<string, string>>({})
   const [folderPickerOpen, setFolderPickerOpen] = useState(false)
   const [customFolder, setCustomFolder] = useState('')
   const [collectRemovePickerOpen, setCollectRemovePickerOpen] = useState(false)
@@ -77,11 +82,19 @@ export function MessageReader({
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentMeta | null>(null)
 
   const messageId = message?.id ?? null
-  const hasHtml = Boolean(message?.sanitized_html)
+  const sanitizedHtml = message?.sanitized_html ?? ''
+  const hasHtml = Boolean(sanitizedHtml)
+  const messageAttachments = message?.attachments
+
+  const allowedInlineSrcs = useMemo(
+    () => buildAllowedInlineImageSrcs(messageId ?? '', messageAttachments),
+    [messageId, messageAttachments],
+  )
 
   // Reset per-message privacy & view toggles whenever switching message.
   useEffect(() => {
     setAllowRemoteImages(false)
+    setShowMetaDetails(false)
     setFolderPickerOpen(false)
     setCollectRemovePickerOpen(false)
     setPreviewAttachment(null)
@@ -89,6 +102,52 @@ export function MessageReader({
       setViewMode(hasHtml ? 'html' : 'text')
     }
   }, [messageId, hasHtml])
+
+  // Load ONLY allowlisted inline cid: attachment URLs belonging to the current message as data: URIs
+  // so <iframe sandbox=""> can display them safely without ever needing allow-same-origin.
+  useEffect(() => {
+    const srcs = extractAllowedInlineAttachmentSrcs(sanitizedHtml, allowedInlineSrcs)
+    if (srcs.length === 0) {
+      setInlineImageMap({})
+      return
+    }
+    let cancelled = false
+    const controller = new AbortController()
+
+    void (async () => {
+      const nextMap: Record<string, string> = {}
+      await Promise.all(
+        srcs.map(async (src) => {
+          try {
+            const res = await fetch(src, { credentials: 'same-origin', signal: controller.signal })
+            if (!res.ok) return
+            const blob = await res.blob()
+            if (blob.size === 0 || blob.size > MAX_INLINE_IMAGE_BYTES) return
+            if (!isPreviewableImage(blob.type)) return
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader()
+              reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+              reader.onerror = () => reject(new Error('read failed'))
+              reader.readAsDataURL(blob)
+            })
+            if (dataUrl) {
+              nextMap[src] = dataUrl
+            }
+          } catch {
+            // Best-effort inline image preview; keep sandbox clean on fetch error or abort.
+          }
+        }),
+      )
+      if (!cancelled) {
+        setInlineImageMap(nextMap)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [messageId, sanitizedHtml, allowedInlineSrcs])
 
   const collectRemoveFolders = useMemo(() => {
     const collectExisting = folders.find((fl) => fl.path === 'Collect')
@@ -105,11 +164,11 @@ export function MessageReader({
   }, [folders])
 
   const sandboxDoc = useMemo(() => {
-    if (!message?.sanitized_html) {
+    if (!sanitizedHtml) {
       return { srcDoc: '', blockedRemoteImages: 0 }
     }
-    return buildSandboxedEmailDoc(message.sanitized_html, allowRemoteImages)
-  }, [message?.sanitized_html, allowRemoteImages])
+    return buildSandboxedEmailDoc(sanitizedHtml, allowRemoteImages, inlineImageMap, allowedInlineSrcs)
+  }, [sanitizedHtml, allowRemoteImages, inlineImageMap, allowedInlineSrcs])
 
   const submitCustomFolder = async (e: FormEvent) => {
     e.preventDefault()
@@ -211,11 +270,11 @@ export function MessageReader({
           <button
             type="button"
             onClick={() => onCopyToFolder(message.id, 'Collect')}
-            title="仅加入 Collect 处理夹（保留线上状态与本地归档原件，快捷键 c）"
+            title="复制到 Collect 文件夹（保留线上状态与本地归档原件，快捷键 c）"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
           >
             <Bookmark className="w-3.5 h-3.5 text-[#1D4ED8]" />
-            加入 Collect
+            复制到 Collect
           </button>
 
           <div className="relative">
@@ -225,17 +284,17 @@ export function MessageReader({
                 setCollectRemovePickerOpen(false)
                 setFolderPickerOpen((v) => !v)
               }}
-              title="仅加入处理文件夹（保留线上状态与本地归档原件）"
+              title="复制到指定文件夹（保留线上状态与本地归档原件）"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
             >
               <FolderInput className="w-3.5 h-3.5" />
-              加入处理夹
+              复制到
             </button>
 
             {folderPickerOpen && (
               <div className="absolute left-0 mt-1.5 w-64 bg-white border border-[#D0D5DD] rounded-xl shadow-lg p-2.5 z-30">
                 <div className="text-[11px] font-semibold text-[#667085] px-1 pb-1.5">
-                  加入处理文件夹（保留线上与本地归档）
+                  复制到文件夹（保留线上与本地原件）
                 </div>
                 <div className="max-h-44 overflow-y-auto space-y-0.5 mb-2">
                   {folders.map((fl) => (
@@ -257,14 +316,14 @@ export function MessageReader({
                     type="text"
                     value={customFolder}
                     onChange={(e) => setCustomFolder(e.target.value)}
-                    placeholder="新建夹路径..."
+                    placeholder="新建文件夹路径..."
                     className="flex-1 min-w-0 px-2 py-1 text-xs border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1D4ED8]"
                   />
                   <button
                     type="submit"
                     className="px-2 py-1 text-xs font-medium bg-[#1D4ED8] text-white rounded hover:bg-blue-800 cursor-pointer"
                   >
-                    加入
+                    复制
                   </button>
                 </form>
               </div>
@@ -431,17 +490,6 @@ export function MessageReader({
             >
               {stateInfo.label}
             </span>
-            <span className="text-[11px] text-[#667085]">{stateInfo.description}</span>
-            {!message.is_sent && message.remote_remove_mode && (
-              <span className="text-[11px] text-[#667085] font-mono">
-                移出方式: {remoteRemoveModeLabel(message.remote_remove_mode)}
-              </span>
-            )}
-            {!message.is_sent && message.state === 'REMOTE_REMOVED' && message.remote_removed_at && (
-              <span className="text-[11px] text-[#667085] tabular-nums">
-                移出时间: {formatFullDateTime(message.remote_removed_at)}
-              </span>
-            )}
           </div>
 
           <h1 className="text-lg font-semibold text-[#101828] leading-snug">
@@ -470,16 +518,42 @@ export function MessageReader({
                 <span className="text-[#98A2B3] w-12 shrink-0">时间</span>
                 <span className="tabular-nums">{formatFullDateTime(message.date_utc)}</span>
               </div>
-              <span className="text-[11px] text-[#98A2B3] font-mono truncate" title={message.archive_rel_path}>
-                {message.archive_rel_path} ({formatBytes(message.raw_size)})
-              </span>
+              <button
+                type="button"
+                onClick={() => setShowMetaDetails((v) => !v)}
+                aria-expanded={showMetaDetails}
+                className="inline-flex items-center gap-0.5 text-[11px] text-[#667085] hover:text-[#1D4ED8] cursor-pointer"
+              >
+                <span>{showMetaDetails ? '收起详情' : '详情 ▾'}</span>
+              </button>
             </div>
+
+            {showMetaDetails && (
+              <div className="mt-2 pt-2 border-t border-[#F2F4F7] text-[11px] text-[#667085] space-y-1">
+                <div>状态说明：{stateInfo.description}</div>
+                {!message.is_sent && message.remote_remove_mode && (
+                  <div>移出方式：{remoteRemoveModeLabel(message.remote_remove_mode)}</div>
+                )}
+                {!message.is_sent && message.state === 'REMOTE_REMOVED' && message.remote_removed_at && (
+                  <div className="tabular-nums">移出时间：{formatFullDateTime(message.remote_removed_at)}</div>
+                )}
+                {message.delivered_to && (
+                  <div className="break-all">投递地址：{message.delivered_to}</div>
+                )}
+                {message.message_id_header && (
+                  <div className="font-mono break-all">Message-ID：{message.message_id_header}</div>
+                )}
+                <div className="font-mono break-all">
+                  本地原件：{message.archive_rel_path}（{formatBytes(message.raw_size)}）
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* Assigned Processing Folders */}
+          {/* Assigned Folders */}
           {message.folders.length > 0 && (
             <div className="mt-3 flex items-center flex-wrap gap-1.5">
-              <span className="text-[11px] text-[#667085]">所属处理夹：</span>
+              <span className="text-[11px] text-[#667085]">所属文件夹：</span>
               {message.folders.map((fl) => (
                 <span
                   key={fl.id}
@@ -585,7 +659,7 @@ export function MessageReader({
                     viewMode === 'html' ? 'bg-[#1D4ED8] text-white font-medium' : 'text-[#475467]'
                   }`}
                 >
-                  HTML 沙箱
+                  排版视图
                 </button>
                 <button
                   type="button"
@@ -669,7 +743,7 @@ export function MessageReader({
         {message.thread.length > 1 && (
           <div className="px-6 py-4 border-t border-[#E4E7EC] bg-white shrink-0">
             <div className="text-xs font-semibold text-[#344054] mb-2">
-              同线索邮件 ({message.thread.length})
+              同一会话 ({message.thread.length})
             </div>
             <div className="space-y-1.5">
               {message.thread.map((tm) => (

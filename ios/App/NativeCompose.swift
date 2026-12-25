@@ -145,6 +145,7 @@ struct NativeCompose: View {
     @Environment(\.dismiss) private var dismiss
     private let session: WebSession
     private let preferredID: String
+    private let initialDraftID: String
     private let preferredFrom: String
     private let preferredFromName: String
     private let preferredReplyTo: String
@@ -167,6 +168,7 @@ struct NativeCompose: View {
     init(session: WebSession, seed: MailDraftSeed) {
         self.session = session
         preferredID = seed.account
+        initialDraftID = seed.initialDraftId.trimmingCharacters(in: .whitespacesAndNewlines)
         preferredFrom = seed.from.trimmingCharacters(in: .whitespacesAndNewlines)
         preferredFromName = seed.fromName.trimmingCharacters(in: .whitespacesAndNewlines)
         preferredReplyTo = seed.replyTo.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -428,7 +430,7 @@ struct NativeCompose: View {
             } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.title2)
             }
-            .tint(isWorkAccount ? .red : .accentColor)
+            .tint(isWorkAccount ? .red : Color.brandBlue)
             .accessibilityLabel(isWorkAccount ? "以工作邮箱发送" : "发送")
             .disabled(!canSave || busy)
         }
@@ -549,7 +551,7 @@ struct NativeCompose: View {
         Task { @MainActor in
             defer { progress = nil }
             do { try await action() }
-            catch WebError.response(409) {
+            catch WebError.response(409, _) {
                 problem = "草稿或附件已在其他位置变更。请先复制未保存的文字，再从草稿箱重新打开核对。"
             }
             catch { problem = error.localizedDescription }
@@ -568,6 +570,15 @@ struct NativeCompose: View {
         do {
             accounts = try await fetchAccounts()
             guard !accounts.isEmpty else { throw ComposeProblem("暂无发件账号，请先在网页端添加邮箱。") }
+            if !initialDraftID.isEmpty && draft == nil {
+                let data = try await session.request("/api/drafts/\(try path(initialDraftID))")
+                let loaded = try JSONDecoder().decode(DraftResponse.self, from: data).draft
+                if !loaded.html_body.isEmpty {
+                    throw ComposeProblem("该草稿包含富文本 HTML 正文，请在完整网页版中编辑。")
+                }
+                open(loaded)
+                return
+            }
             let selected = accounts.first { $0.id == preferredID }
                 ?? (preferredID.isEmpty ? accounts.first { $0.has_credentials && $0.sync_status != "disabled" } ?? accounts.first : nil)
             if let selected {

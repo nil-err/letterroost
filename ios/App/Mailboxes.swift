@@ -16,6 +16,14 @@ struct Mailboxes: View {
         (store.nav?.accounts ?? []).filter(\.hasSyncError)
     }
 
+    private var primaryBoxes: [MailBox] {
+        var list: [MailBox] = [.inbox, .starred, .drafts, .sent, .all]
+        if (store.nav?.unified["legacy_temp"] ?? 0) > 0 || store.filter.box == .legacy {
+            list.append(.legacy)
+        }
+        return list
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -53,7 +61,7 @@ struct Mailboxes: View {
                     ForEach(store.nav?.accounts ?? []) { account in accountRow(account) }
                 }
                 Section("邮件") {
-                    ForEach([MailBox.inbox, .starred, .sent, .all, .legacy], id: \.self) { box in
+                    ForEach(primaryBoxes, id: \.self) { box in
                         boxRow(box, count: store.nav?.unified[box.attributes.key])
                     }
                 }
@@ -119,7 +127,7 @@ struct Mailboxes: View {
         } label: {
             HStack {
                 Image(systemName: account == nil ? "tray.2.fill" : (account?.hasSyncError == true ? "exclamationmark.triangle.fill" : "envelope.fill"))
-                    .foregroundStyle(account?.hasSyncError == true ? Color.red : Color.accentColor)
+                    .foregroundStyle(account?.hasSyncError == true ? Color.red : Color.brandBlue)
                     .frame(width: 26)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(account?.label ?? "全部邮箱")
@@ -137,7 +145,7 @@ struct Mailboxes: View {
                 if let unread = account?.unreadCount ?? store.nav?.unified["inbox_unread"], unread > 0 {
                     Text("\(unread)").font(.caption.bold()).foregroundStyle(.secondary)
                 }
-                if key == store.filter.account { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                if key == store.filter.account { Image(systemName: "checkmark").foregroundStyle(Color.brandBlue) }
             }.contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
@@ -148,11 +156,11 @@ struct Mailboxes: View {
             dismiss()
         } label: {
             HStack {
-                Image(systemName: box.attributes.icon).frame(width: 26).foregroundStyle(Color.accentColor)
+                Image(systemName: box.attributes.icon).frame(width: 26).foregroundStyle(Color.brandBlue)
                 Text(box.attributes.title)
                 Spacer()
                 if store.filter.account.isEmpty, let count { Text("\(count)").foregroundStyle(.secondary) }
-                if store.filter.box == box { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                if store.filter.box == box { Image(systemName: "checkmark").foregroundStyle(Color.brandBlue) }
             }.contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
@@ -184,7 +192,7 @@ struct Mailboxes: View {
                 try await store.session.mailWrite("/api/accounts/" + mailSegment(account.id) + "/sync", [:])
                 syncQueued = true
                 await store.load()
-            } catch { errorText = "无法请求同步，请检查网络连接或前往网页版设置查看。" }
+            } catch { errorText = error.localizedDescription }
         }
     }
 
@@ -195,7 +203,7 @@ struct Mailboxes: View {
             do {
                 try await operation()
                 await store.load()
-            } catch { errorText = "请检查文件夹名称和连接，刷新后重试。" }
+            } catch { errorText = error.localizedDescription }
         }
     }
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/db"
 	"github.com/nil-err/letterroost/internal/storage"
 )
@@ -383,6 +384,232 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+type ruleDryRunRequest struct {
+	RuleID       string `json:"rule_id"`
+	AccountID    string `json:"account_id"`
+	MatchFrom    string `json:"match_from"`
+	MatchTo      string `json:"match_to"`
+	MatchSubject string `json:"match_subject"`
+	Days         int    `json:"days"`
+	SampleLimit  int    `json:"sample_limit"`
+}
+
+type ruleDryRunSampleDTO struct {
+	ID          string    `json:"id"`
+	AccountID   string    `json:"account_id"`
+	AccountName string    `json:"account_name,omitempty"`
+	FromText    string    `json:"from_text"`
+	Subject     string    `json:"subject"`
+	DateUTC     time.Time `json:"date_utc"`
+}
+
+// handleDryRunRule previews historical matches for an existing rule (path {id} or rule_id)
+// or inline unsaved rule match fields over the past N days (read-only).
+func (s *Server) handleDryRunRule(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req ruleDryRunRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+	}
+
+	ruleID := strings.TrimSpace(r.PathValue("id"))
+	if ruleID == "" {
+		ruleID = strings.TrimSpace(req.RuleID)
+	}
+
+	var rule *db.TriageRule
+	if ruleID != "" {
+		var err error
+		rule, err = db.GetTriageRuleByID(ctx, s.store.DB(), ruleID)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "triage rule not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "failed to load triage rule")
+			return
+		}
+	} else {
+		rule = &db.TriageRule{
+			AccountID:    strings.TrimSpace(req.AccountID),
+			MatchFrom:    strings.TrimSpace(req.MatchFrom),
+			MatchTo:      strings.TrimSpace(req.MatchTo),
+			MatchSubject: strings.TrimSpace(req.MatchSubject),
+		}
+	}
+
+	if strings.TrimSpace(rule.MatchFrom) == "" && strings.TrimSpace(rule.MatchTo) == "" && strings.TrimSpace(rule.MatchSubject) == "" {
+		writeError(w, http.StatusBadRequest, "at least one match condition is required")
+		return
+	}
+
+	days := req.Days
+	if days <= 0 {
+		days = 30
+	}
+	if days > 365 {
+		days = 365
+	}
+	sampleLimit := req.SampleLimit
+	if sampleLimit <= 0 {
+		sampleLimit = 10
+	}
+	if sampleLimit > 50 {
+		sampleLimit = 50
+	}
+
+	since := s.now().UTC().AddDate(0, 0, -days)
+	msgs, err := db.ListRecentMessagesWindow(ctx, s.store.DB(), rule.AccountID, since, 5000)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to scan messages for dry-run")
+		return
+	}
+
+	accounts, _ := db.ListAccounts(ctx, s.store.DB())
+	accNames := make(map[string]string, len(accounts))
+	for _, a := range accounts {
+		accNames[a.ID] = a.Name
+	}
+
+	matchedCount := 0
+	samples := make([]ruleDryRunSampleDTO, 0, sampleLimit)
+	for _, m := range msgs {
+		if !archive.MatchesTriageRuleMessage(rule, m) {
+			continue
+		}
+		matchedCount++
+		if len(samples) < sampleLimit {
+			samples = append(samples, ruleDryRunSampleDTO{
+				ID:          m.ID,
+				AccountID:   m.AccountID,
+				AccountName: accNames[m.AccountID],
+				FromText:    m.FromText,
+				Subject:     m.Subject,
+				DateUTC:     m.DateUTC,
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"days":          days,
+		"total_scanned": len(msgs),
+		"matched_count": matchedCount,
+		"samples":       samples,
+	})
+}
+
+type ruleReplayRequest struct {
+	Days             int   `json:"days"`
+	Limit            int   `json:"limit"`
+	ApplyAutoArchive bool  `json:"apply_auto_archive"`
+	EmitWebhooks     *bool `json:"emit_webhooks"`
+}
+
+// handleReplayRule applies a saved triage rule to matching messages from the past N days
+// (bounded window, idempotent folder linking, optional replay=true mail.collected webhooks).
+func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	ruleID := strings.TrimSpace(r.PathValue("id"))
+	rule, err := db.GetTriageRuleByID(ctx, s.store.DB(), ruleID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "triage rule not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load triage rule")
+		return
+	}
+
+	var req ruleReplayRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+	}
+
+	days := req.Days
+	if days <= 0 {
+		days = 30
+	}
+	if days > 365 {
+		days = 365
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	emitWebhooks := true
+	if req.EmitWebhooks != nil {
+		emitWebhooks = *req.EmitWebhooks
+	}
+
+	since := s.now().UTC().AddDate(0, 0, -days)
+	msgs, err := db.ListRecentMessagesWindow(ctx, s.store.DB(), rule.AccountID, since, 5000)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to scan messages for rule replay")
+		return
+	}
+
+	matched := 0
+	copied := 0
+	alreadyLinked := 0
+	archived := 0
+	webhooksEnqueued := 0
+	skippedLimit := 0
+
+	for _, m := range msgs {
+		if !archive.MatchesTriageRuleMessage(rule, m) {
+			continue
+		}
+		matched++
+		if matched > limit {
+			skippedLimit++
+			continue
+		}
+		if fp := strings.TrimSpace(rule.ActionCopyFolderPath); fp != "" {
+			newlyCopied, enq, cerr := s.archive.ReplayCopyToFolder(ctx, m.ID, fp, "triage-replay:"+rule.Name, emitWebhooks)
+			if cerr != nil {
+				writeError(w, http.StatusInternalServerError, "rule replay copy failed: "+cerr.Error())
+				return
+			}
+			if newlyCopied {
+				copied++
+			} else {
+				alreadyLinked++
+			}
+			webhooksEnqueued += enq
+		}
+		if req.ApplyAutoArchive && rule.ActionAutoArchive && m.InboxActive && m.State == db.StateArchivedLocal {
+			if _, aerr := s.archive.RequestArchive(ctx, archive.ArchiveRequest{MessageID: m.ID}); aerr == nil {
+				archived++
+			}
+		}
+	}
+
+	if archived > 0 && s.syncMgr != nil {
+		s.syncMgr.TriggerRemoteRemoval()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rule_id":           rule.ID,
+		"days":              days,
+		"total_scanned":     len(msgs),
+		"matched_count":     matched,
+		"copied_count":      copied,
+		"already_linked":    alreadyLinked,
+		"archived_count":    archived,
+		"webhooks_enqueued": webhooksEnqueued,
+		"truncated_count":   skippedLimit,
+	})
 }
 
 func lastPathSegment(p string) string {

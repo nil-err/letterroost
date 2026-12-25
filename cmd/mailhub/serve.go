@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/auth"
 	"github.com/nil-err/letterroost/internal/crypto"
@@ -26,12 +27,22 @@ import (
 	"github.com/nil-err/letterroost/internal/httpapi"
 	"github.com/nil-err/letterroost/internal/imapsync"
 	"github.com/nil-err/letterroost/internal/mcp"
+	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/oauth"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
 	"github.com/nil-err/letterroost/internal/webhook"
 	"github.com/nil-err/letterroost/web"
 )
+
+// envWithFallback reads LETTERROOST_<suffix> first, falling back to legacy MAILHUB_<suffix>
+// for 100% backward compatibility with existing deployments.
+func envWithFallback(suffix string) string {
+	if v := strings.TrimSpace(os.Getenv("LETTERROOST_" + suffix)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv("MAILHUB_" + suffix))
+}
 
 func runHashPassword(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("hash-password", flag.ContinueOnError)
@@ -70,72 +81,69 @@ func runHashPassword(args []string, stdin io.Reader, stdout, stderr io.Writer) i
 }
 
 type serveOptions struct {
-	ListenAddr                   string
-	DataDir                      string
-	MasterKey                    string
-	AdminUser                    string
-	AdminPasswordHash            string
-	SessionSecret                string
-	AdminTOTPSecret              string
-	PublicBaseURL                string
-	TrustedProxies               string
-	GoogleClientID               string
-	GoogleClientSecret           string
-	MicrosoftClientID            string
-	MicrosoftClientSecret        string
-	SyncPollInterval             time.Duration
-	WALCheckpointInterval        time.Duration
-	DisableSync                  bool
-	ClientLab                    bool
-	PersonalAccount, PersonalDir string
-	PersonalSend                 bool
-	WebhookAllowPrivate          bool
+	ListenAddr            string
+	DataDir               string
+	MasterKey             string
+	AdminUser             string
+	AdminPasswordHash     string
+	SessionSecret         string
+	AdminTOTPSecret       string
+	PublicBaseURL         string
+	TrustedProxies        string
+	GoogleClientID        string
+	GoogleClientSecret    string
+	MicrosoftClientID     string
+	MicrosoftClientSecret string
+	SyncPollInterval      time.Duration
+	WALCheckpointInterval time.Duration
+	DisableSync           bool
+	WebhookAllowPrivate   bool
 }
 
 const defaultWALCheckpointInterval = 6 * time.Hour
 
 func loadServeOptionsFromEnv() serveOptions {
 	poll := imapsync.DefaultPollInterval
-	if raw := strings.TrimSpace(os.Getenv("MAILHUB_SYNC_POLL_INTERVAL")); raw != "" {
+	if raw := envWithFallback("SYNC_POLL_INTERVAL"); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 			poll = d
 		}
 	}
 	walInterval := defaultWALCheckpointInterval
-	if raw := strings.TrimSpace(os.Getenv("MAILHUB_WAL_CHECKPOINT_INTERVAL")); raw != "" {
+	if raw := envWithFallback("WAL_CHECKPOINT_INTERVAL"); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 			walInterval = d
 		}
 	}
-	listen := strings.TrimSpace(os.Getenv("MAILHUB_LISTEN_ADDR"))
+	listen := envWithFallback("LISTEN_ADDR")
 	if listen == "" {
 		listen = "127.0.0.1:8080"
 	}
-	adminUser := strings.TrimSpace(os.Getenv("MAILHUB_ADMIN_USER"))
+	adminUser := envWithFallback("ADMIN_USER")
 	if adminUser == "" {
 		adminUser = "admin"
 	}
-	disableSync := strings.EqualFold(strings.TrimSpace(os.Getenv("MAILHUB_DISABLE_SYNC")), "true") ||
-		strings.TrimSpace(os.Getenv("MAILHUB_DISABLE_SYNC")) == "1"
+	disableSyncRaw := envWithFallback("DISABLE_SYNC")
+	disableSync := strings.EqualFold(disableSyncRaw, "true") || disableSyncRaw == "1"
 	webhookAllowPrivate := false
-	if raw := strings.TrimSpace(os.Getenv("MAILHUB_WEBHOOK_ALLOW_PRIVATE")); raw != "" {
+	if raw := envWithFallback("WEBHOOK_ALLOW_PRIVATE"); raw != "" {
 		webhookAllowPrivate = strings.EqualFold(raw, "true") || raw == "1"
 	}
 
 	return serveOptions{
 		ListenAddr:            listen,
-		DataDir:               strings.TrimSpace(os.Getenv("MAILHUB_DATA_DIR")),
-		MasterKey:             strings.TrimSpace(os.Getenv("MAILHUB_MASTER_KEY")),
+		DataDir:               envWithFallback("DATA_DIR"),
+		MasterKey:             envWithFallback("MASTER_KEY"),
 		AdminUser:             adminUser,
-		AdminPasswordHash:     strings.TrimSpace(os.Getenv("MAILHUB_ADMIN_PASSWORD_HASH")),
-		SessionSecret:         strings.TrimSpace(os.Getenv("MAILHUB_SESSION_SECRET")),
-		AdminTOTPSecret:       strings.TrimSpace(os.Getenv("MAILHUB_ADMIN_TOTP_SECRET")),
-		PublicBaseURL:         strings.TrimSpace(os.Getenv("MAILHUB_PUBLIC_BASE_URL")),
-		TrustedProxies:        strings.TrimSpace(os.Getenv("MAILHUB_TRUSTED_PROXIES")),
-		GoogleClientID:        strings.TrimSpace(os.Getenv("MAILHUB_GOOGLE_CLIENT_ID")),
-		GoogleClientSecret:    strings.TrimSpace(os.Getenv("MAILHUB_GOOGLE_CLIENT_SECRET")),
-		MicrosoftClientID:     strings.TrimSpace(os.Getenv("MAILHUB_MICROSOFT_CLIENT_ID")),
-		MicrosoftClientSecret: strings.TrimSpace(os.Getenv("MAILHUB_MICROSOFT_CLIENT_SECRET")),
+		AdminPasswordHash:     envWithFallback("ADMIN_PASSWORD_HASH"),
+		SessionSecret:         envWithFallback("SESSION_SECRET"),
+		AdminTOTPSecret:       envWithFallback("ADMIN_TOTP_SECRET"),
+		PublicBaseURL:         envWithFallback("PUBLIC_BASE_URL"),
+		TrustedProxies:        envWithFallback("TRUSTED_PROXIES"),
+		GoogleClientID:        envWithFallback("GOOGLE_CLIENT_ID"),
+		GoogleClientSecret:    envWithFallback("GOOGLE_CLIENT_SECRET"),
+		MicrosoftClientID:     envWithFallback("MICROSOFT_CLIENT_ID"),
+		MicrosoftClientSecret: envWithFallback("MICROSOFT_CLIENT_SECRET"),
 		SyncPollInterval:      poll,
 		WALCheckpointInterval: walInterval,
 		DisableSync:           disableSync,
@@ -148,35 +156,19 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	fs.StringVar(&opts.ListenAddr, "listen", opts.ListenAddr, "HTTP listen address (env MAILHUB_LISTEN_ADDR)")
-	fs.StringVar(&opts.DataDir, "data-dir", opts.DataDir, "Path to LetterRoost data directory (env MAILHUB_DATA_DIR)")
-	fs.DurationVar(&opts.SyncPollInterval, "poll-interval", opts.SyncPollInterval, "IMAP fallback poll interval (env MAILHUB_SYNC_POLL_INTERVAL)")
-	fs.StringVar(&opts.PersonalAccount, "client-personal", "", "Isolated iOS pilot for one personal Gmail account ID (read-only by default)")
-	fs.StringVar(&opts.PersonalDir, "client-state", "", "Private pilot state directory outside data-dir, with client.crt and client.key")
-	fs.BoolVar(&opts.PersonalSend, "client-self-send", false, "Permit individually Web-approved Gmail delivery to self in the personal pilot")
-	fs.BoolVar(&opts.ClientLab, "client-lab", false, "Serve only the synthetic client lab on loopback HTTPS (requires client-lab.crt and client-lab.key in data-dir)")
-	fs.BoolVar(&opts.DisableSync, "disable-sync", opts.DisableSync, "Disable background IMAP sync loops (env MAILHUB_DISABLE_SYNC)")
+	fs.StringVar(&opts.ListenAddr, "listen", opts.ListenAddr, "HTTP listen address (env LETTERROOST_LISTEN_ADDR / MAILHUB_LISTEN_ADDR)")
+	fs.StringVar(&opts.DataDir, "data-dir", opts.DataDir, "Path to LetterRoost data directory (env LETTERROOST_DATA_DIR / MAILHUB_DATA_DIR)")
+	fs.DurationVar(&opts.SyncPollInterval, "poll-interval", opts.SyncPollInterval, "IMAP fallback poll interval (env LETTERROOST_SYNC_POLL_INTERVAL / MAILHUB_SYNC_POLL_INTERVAL)")
+	fs.BoolVar(&opts.DisableSync, "disable-sync", opts.DisableSync, "Disable background IMAP sync loops (env LETTERROOST_DISABLE_SYNC / MAILHUB_DISABLE_SYNC)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	// A positional argument or -- can hide all following pilot flags from Visit.
 	if fs.NArg() != 0 {
 		fmt.Fprintln(stderr, "serve does not accept positional arguments")
 		return 2
 	}
 
-	// An empty pilot option must not accidentally start ordinary workers.
-	pilotFlag := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "client-personal" || f.Name == "client-state" || f.Name == "client-self-send" {
-			pilotFlag = true
-		}
-	})
-	if pilotFlag && (opts.PersonalAccount == "" || opts.PersonalDir == "" || opts.ClientLab) {
-		fmt.Fprintln(stderr, "personal pilot requires --client-personal and --client-state without --client-lab")
-		return 2
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -249,13 +241,6 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 	}
 
 	cfg.StaticFS = distFS
-	// Branch before opening the regular data directory or starting any workers.
-	if opts.PersonalAccount != "" || opts.PersonalDir != "" || opts.PersonalSend {
-		return servePersonal(ctx, opts, stdout, onReady, cipher, sessionSecret, limiter, cfg)
-	}
-	if opts.ClientLab {
-		return serveClientLab(ctx, opts, stdout, onReady, sessions, limiter, cfg)
-	}
 
 	storageMgr, err := storage.NewManager(opts.DataDir)
 	if err != nil {
@@ -334,6 +319,7 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 
 	dialer := imapsync.NewGoIMAPDialer()
 	dialer.TempDir = filepath.Join(storageMgr.DataDir(), "tmp")
+	dialer.ClientID = &imap.IDData{Version: version}
 	resolver := imapsync.NewCredentialResolver(cipher, oauthMgr)
 	cleaner := imapsync.NewRemoteCleaner(dialer, resolver, imapsync.WithMessageDB(store.DB()))
 	engine := archive.NewEngine(store, storageMgr,
@@ -359,8 +345,11 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 		smtpsend.WithSentAppender(syncMgr),
 	)
 
+	sharedHTMLCache := mimeparse.NewHTMLBodyCache(mimeparse.DefaultHTMLCacheCapacity)
 	mcpSrv := mcp.NewServer(store, storageMgr, engine, smtpSvc, syncMgr, mcp.Config{
 		PublicBaseURL: opts.PublicBaseURL,
+		ServerVersion: version,
+		HTMLCache:     sharedHTMLCache,
 		Logger:        logger,
 	})
 
@@ -368,6 +357,9 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 	cfg.Sender = smtpSvc
 	cfg.WebhookWorker = webhookWorker
 	cfg.MCPServer = mcpSrv
+	cfg.HTMLCache = sharedHTMLCache
+	cfg.IMAPDialer = dialer
+	cfg.SMTPDialer = smtpDialer
 	apiServer, err := httpapi.NewServer(store, storageMgr, cipher, engine, oauthMgr, syncMgr, sessions, limiter, cfg)
 	if err != nil {
 		return fmt.Errorf("init http api server: %w", err)

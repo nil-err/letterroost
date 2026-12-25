@@ -171,6 +171,11 @@ func offlineSnapshot(t *testing.T, version int) (dir string, cipher *crypto.Ciph
 	}
 	// Older releases recorded fewer migrations. Remove the ones they did not
 	// have, along with the objects only they created.
+	if version < 11 {
+		if _, err := store.DB().ExecContext(t.Context(), "ALTER TABLE attachments DROP COLUMN content_sha256"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if version < 10 {
 		if _, err := store.DB().ExecContext(t.Context(), "ALTER TABLE messages DROP COLUMN text_body_derived"); err != nil {
 			t.Fatal(err)
@@ -316,7 +321,7 @@ func TestRevokeSessionsRefusesUninitializedSnapshot(t *testing.T) {
 // A successful run rotates the epoch and nothing else: the snapshot keeps its
 // schema version and stays a standalone file that still verifies read-only.
 func TestRevokeSessionsKeepsSnapshotVerifiable(t *testing.T) {
-	for _, version := range []int{7, 8, 9} {
+	for _, version := range []int{7, 8, 9, 10} {
 		dir, cipher, sessions, cookie := offlineSnapshot(t, version)
 		path := filepath.Join(dir, "db", "mailhub.sqlite")
 		if err := revokeOfflineSessions(t.Context(), dir, cipher, "admin"); err != nil {

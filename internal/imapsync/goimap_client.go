@@ -31,7 +31,7 @@ const (
 	DefaultLogoutTimeout  = 3 * time.Second
 
 	DefaultIMAPIDName       = "MailHub"
-	DefaultIMAPIDVersion    = "1.0"
+	DefaultIMAPIDVersion    = "dev"
 	DefaultIMAPIDVendor     = "LetterRoost"
 	DefaultIMAPIDSupportURL = "https://github.com/nil-err/letterroost"
 	DefaultIMAPIDAddress    = "support@example.org"

@@ -233,10 +233,23 @@ func TestRestoreSnapshotThenRevokeSessions(t *testing.T) {
 	// Without the revocation step the restored snapshot revives the old token.
 	s = open()
 	f.call(s, "GET", "/api/auth/me", web, "", 200)
-	// The documented recovery step: revoke offline, then start.
-	if err := db.RevokeSessions(t.Context(), store, f.cipher, "admin"); err != nil {
+	_ = store.Close()
+
+	// Restore a clean quiescent snapshot copy (no WAL/SHM sidecars), revoke offline, then start.
+	restoredDB := filepath.Join(restored, "db", "mailhub.sqlite")
+	_ = os.Remove(restoredDB + "-wal")
+	_ = os.Remove(restoredDB + "-shm")
+	if err := os.WriteFile(restoredDB, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.RevokeOfflineSessions(t.Context(), restoredDB, f.cipher, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	store, err = db.Open(t.Context(), restoredDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
 	s = open()
 	f.call(s, "GET", "/api/auth/me", web, "", 401)
 	f.call(s, "GET", "/api/auth/me", ios, "", 401)

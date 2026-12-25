@@ -3,7 +3,6 @@ package httpapi
 import (
 	"crypto/subtle"
 	"net/http"
-	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -38,15 +37,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req loginRequest
-	form := r.URL.Path == "/oauth/authorize" || r.URL.Path == "/client-web/devices" || r.URL.Path == "/client-web/send"
-	if form {
-		r.Body = http.MaxBytesReader(w, r.Body, 16384)
-		if r.ParseForm() != nil || len(r.PostForm) != 3 || r.Header.Get("Origin") == "" || !auth.CheckCSRFWithProxies(r, nil, s.cfg.TrustedProxies) {
-			writeError(w, 403, "invalid login")
-			return
-		}
-		req = loginRequest{Username: r.PostForm.Get("username"), Password: r.PostForm.Get("password"), TOTPCode: r.PostForm.Get("totp_code")}
-	} else if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json request body")
 		return
 	}
@@ -119,12 +110,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.factor.attempts.Reset("login")
 	}
 	s.sessions.SetCookie(w, r, token)
-	if form {
-		// Only a local relative URL can resume the original browser request.
-		w.Header().Set("Location", path.Base(r.URL.Path)+"?"+r.URL.Query().Encode())
-		w.WriteHeader(http.StatusSeeOther)
-		return
-	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
@@ -147,9 +132,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		// including after a restart. A token that is already invalid has
 		// nothing left to revoke.
 		if s.store != nil {
-			if err := db.RevokeSession(r.Context(), s.store.DB(), c.Nonce, time.Unix(c.ExpiresAt, 0)); err != nil {
+			exp := time.Unix(c.ExpiresAt, 0)
+			if err := db.RevokeSession(r.Context(), s.store.DB(), c.Nonce, exp); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to revoke session")
 				return
+			}
+			if s.factor != nil {
+				s.factor.recordRevoked(c.Nonce, exp)
 			}
 		}
 	}
@@ -174,33 +163,4 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"totp_enabled":  totpEnabled,
 		"expires_at":    time.Unix(claims.ExpiresAt, 0).UTC().Format(time.RFC3339),
 	})
-}
-
-// personalLogin keeps the authorization request in the browser. No client
-// supplied return URL, provider login or script is needed.
-func (s *Server) personalLogin(w http.ResponseWriter, r *http.Request) bool {
-	switch r.URL.Path {
-	case "/oauth/authorize", "/client-web/devices", "/client-web/send":
-	default:
-		return false
-	}
-	if _, err := s.sessions.AuthenticateRequest(r); err == nil {
-		return false
-	}
-	if r.Method == "POST" && (r.URL.Path != "/client-web/send" || r.URL.Query().Has("draft_id")) {
-		s.handleLogin(w, r)
-		return true
-	}
-	if r.Method != "GET" || r.URL.Query().Has("pairing_ref") || !strings.Contains(r.Header.Get("Accept"), "text/html") {
-		return false
-	}
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
-	w.Header().Set("Referrer-Policy", "strict-origin")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(`<!doctype html><meta charset=utf-8><title>信巢</title><a download href="../source.tar.gz">源码 / Source · AGPL-3.0-only</a><h1>信巢 · 个人内测</h1>
- <form method="post"><label>用户名 <input name="username" required></label>
- <label>密码 <input type="password" name="password" required></label>
- <label>动态码 <input name="totp_code" inputmode="numeric" required></label>
- <button>登录并继续核对</button></form>`))
-	return true
 }

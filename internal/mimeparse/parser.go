@@ -2,6 +2,8 @@ package mimeparse
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +48,7 @@ type AttachmentMeta struct {
 	Size        int64
 	ContentID   string
 	IsInline    bool
+	SHA256      string
 }
 
 // ParsedMessage holds extracted metadata, bodies, and non-fatal parse warnings for an RFC 5322 email.
@@ -201,10 +204,14 @@ func Parse(r io.Reader) *ParsedMessage {
 
 	var textParts []string
 	var htmlParts []string
-	walkEntity(entity, "1", res, &textParts, &htmlParts, addWarn, 0)
+	budget := &bodyBudget{
+		textRemain: maxTotalTextBodyBytes,
+		htmlRemain: maxTotalHTMLBodyBytes,
+	}
+	walkEntity(entity, "1", res, &textParts, &htmlParts, budget, addWarn, 0)
 
-	res.TextBody = strings.TrimSpace(strings.Join(textParts, "\n\n"))
-	res.HTMLBody = strings.TrimSpace(strings.Join(htmlParts, "\n"))
+	res.TextBody = truncateUTF8Bytes(strings.TrimSpace(strings.Join(textParts, "\n\n")), maxTotalTextBodyBytes)
+	res.HTMLBody = truncateUTF8Bytes(strings.TrimSpace(strings.Join(htmlParts, "\n")), maxTotalHTMLBodyBytes)
 	finalizeParsedMessage(res, warnings)
 	return res
 }
@@ -266,11 +273,20 @@ func extractHeaders(h *message.Header, res *ParsedMessage, addWarn func(string))
 }
 
 const (
-	maxMIMEWalkDepth = 16
-	maxTextBodyBytes = 4 * 1024 * 1024 // cap indexed text/html per part at 4 MiB to keep DB bounded
+	maxMIMEWalkDepth      = 16
+	maxTextBodyBytes      = 4 * 1024 * 1024 // cap indexed text/html per part at 4 MiB to keep DB bounded
+	maxTotalTextBodyBytes = 4 * 1024 * 1024 // cap total accumulated text/plain output across all parts
+	maxTotalHTMLBodyBytes = 4 * 1024 * 1024 // cap total accumulated text/html output across all parts
 )
 
-func walkEntity(e *message.Entity, partID string, res *ParsedMessage, textParts, htmlParts *[]string, addWarn func(string), depth int) {
+type bodyBudget struct {
+	textRemain int
+	htmlRemain int
+	textWarned bool
+	htmlWarned bool
+}
+
+func walkEntity(e *message.Entity, partID string, res *ParsedMessage, textParts, htmlParts *[]string, budget *bodyBudget, addWarn func(string), depth int) {
 	if e == nil || depth > maxMIMEWalkDepth {
 		if depth > maxMIMEWalkDepth {
 			addWarn("max MIME nesting depth exceeded")
@@ -312,7 +328,7 @@ func walkEntity(e *message.Entity, partID string, res *ParsedMessage, textParts,
 				}
 			}
 			if part != nil {
-				walkEntity(part, childID, res, textParts, htmlParts, addWarn, depth+1)
+				walkEntity(part, childID, res, textParts, htmlParts, budget, addWarn, depth+1)
 			}
 		}
 		return
@@ -337,8 +353,9 @@ func walkEntity(e *message.Entity, partID string, res *ParsedMessage, textParts,
 	isAttachment := disp == "attachment" || filename != "" || (mediaType != "text/plain" && mediaType != "text/html")
 
 	if isAttachment {
-		// Stream attachment bytes directly into io.Discard so large attachments never blow up RAM.
-		n, err := io.Copy(io.Discard, e.Body)
+		// Stream attachment bytes directly through SHA-256 without buffering in RAM.
+		h := sha256.New()
+		n, err := io.Copy(h, e.Body)
 		if err != nil {
 			addWarn(fmt.Sprintf("attachment %s read error: %v", partID, err))
 		}
@@ -349,28 +366,127 @@ func walkEntity(e *message.Entity, partID string, res *ParsedMessage, textParts,
 			Size:        n,
 			ContentID:   contentID,
 			IsInline:    isInline && disp != "attachment",
+			SHA256:      hex.EncodeToString(h.Sum(nil)),
 		})
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(e.Body, maxTextBodyBytes))
+	var remainPtr *int
+	var warnedPtr *bool
+	var budgetLabel string
+	switch mediaType {
+	case "text/plain":
+		remainPtr = &budget.textRemain
+		warnedPtr = &budget.textWarned
+		budgetLabel = "text"
+	case "text/html":
+		remainPtr = &budget.htmlRemain
+		warnedPtr = &budget.htmlWarned
+		budgetLabel = "html"
+	}
+
+	readLimit := int64(maxTextBodyBytes)
+	if remainPtr != nil {
+		if *remainPtr <= 0 {
+			if !*warnedPtr {
+				*warnedPtr = true
+				addWarn("total " + budgetLabel + " body budget exceeded; truncated")
+			}
+			_, _ = io.Copy(io.Discard, e.Body)
+			return
+		}
+		if int64(*remainPtr) < readLimit {
+			readLimit = int64(*remainPtr)
+		}
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(e.Body, readLimit+1))
 	if err != nil {
 		addWarn(fmt.Sprintf("body part %s read error: %v", partID, err))
 	}
-	// Drain any excess past maxTextBodyBytes cleanly.
+	truncated := int64(len(rawBody)) > readLimit
+	if truncated {
+		rawBody = trimIncompleteTrailingUTF8(rawBody[:readLimit])
+		if warnedPtr != nil && !*warnedPtr {
+			*warnedPtr = true
+			addWarn("total " + budgetLabel + " body budget exceeded; truncated")
+		}
+	}
+	// Drain any excess past readLimit cleanly.
 	_, _ = io.Copy(io.Discard, e.Body)
 
 	bodyStr := ensureUTF8(rawBody)
+	if strings.TrimSpace(bodyStr) == "" {
+		return
+	}
+	if remainPtr != nil {
+		sepLen := 0
+		if mediaType == "text/plain" && len(*textParts) > 0 {
+			sepLen = 2 // "\n\n"
+		} else if mediaType == "text/html" && len(*htmlParts) > 0 {
+			sepLen = 1 // "\n"
+		}
+		avail := *remainPtr - sepLen
+		if avail <= 0 {
+			if !*warnedPtr {
+				*warnedPtr = true
+				addWarn("total " + budgetLabel + " body budget exceeded; truncated")
+			}
+			*remainPtr = 0
+			return
+		}
+		if len(bodyStr) > avail {
+			// Ensure UTF-8 replacement expansion and part separators cannot breach message-wide budget.
+			bodyStr = truncateUTF8Bytes(bodyStr, avail)
+			if !*warnedPtr {
+				*warnedPtr = true
+				addWarn("total " + budgetLabel + " body budget exceeded; truncated")
+			}
+		}
+		*remainPtr -= sepLen + len(bodyStr)
+	}
 	switch mediaType {
 	case "text/plain":
-		if strings.TrimSpace(bodyStr) != "" {
-			*textParts = append(*textParts, bodyStr)
-		}
+		*textParts = append(*textParts, bodyStr)
 	case "text/html":
-		if strings.TrimSpace(bodyStr) != "" {
-			*htmlParts = append(*htmlParts, bodyStr)
-		}
+		*htmlParts = append(*htmlParts, bodyStr)
 	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// trimIncompleteTrailingUTF8 drops an incomplete trailing multi-byte UTF-8 sequence (1–3 bytes)
+// introduced by slicing a stream at a hard byte budget, ONLY when the prefix before that sequence
+// is valid UTF-8. Genuine non-UTF-8 encodings (e.g. GB18030) are preserved intact for fallback.
+func trimIncompleteTrailingUTF8(raw []byte) []byte {
+	if len(raw) == 0 || utf8.Valid(raw) {
+		return raw
+	}
+	// Walk back at most 3 bytes over UTF-8 continuation bytes (10xxxxxx) to locate the lead byte.
+	i := len(raw) - 1
+	minIdx := len(raw) - 4
+	if minIdx < 0 {
+		minIdx = 0
+	}
+	for i > minIdx && (raw[i]&0xC0) == 0x80 {
+		i--
+	}
+	if !utf8.FullRune(raw[i:]) && utf8.Valid(raw[:i]) {
+		return raw[:i]
+	}
+	return raw
 }
 
 func fallbackParseFromBytes(raw []byte, res *ParsedMessage, addWarn func(string)) {
@@ -386,7 +502,10 @@ func fallbackParseFromBytes(raw []byte, res *ParsedMessage, addWarn func(string)
 			}
 		}
 		extractHeaders(&h, res, addWarn)
-		b, _ := io.ReadAll(io.LimitReader(m.Body, maxTextBodyBytes))
+		b, _ := io.ReadAll(io.LimitReader(m.Body, maxTextBodyBytes+1))
+		if len(b) > maxTextBodyBytes {
+			b = trimIncompleteTrailingUTF8(b[:maxTextBodyBytes])
+		}
 		res.TextBody = strings.TrimSpace(ensureUTF8(b))
 		return
 	}

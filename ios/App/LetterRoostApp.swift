@@ -1,5 +1,10 @@
 import SwiftUI
 
+extension Color {
+    // Unified LetterRoost brand blue (#1D4ED8), matching the Web client.
+    static let brandBlue = Color(red: 29.0 / 255.0, green: 78.0 / 255.0, blue: 216.0 / 255.0)
+}
+
 @main
 @MainActor
 struct LetterRoostApp: App {
@@ -16,11 +21,11 @@ struct LetterRoostApp: App {
                 }
                 if phase != .active {
                     Color(uiColor: .systemBackground).ignoresSafeArea()
-                        .overlay { Image(systemName: "envelope.fill").font(.largeTitle).foregroundStyle(.teal) }
+                        .overlay { Image(systemName: "envelope.fill").font(.largeTitle).foregroundStyle(Color.brandBlue) }
                         .allowsHitTesting(false)
                 }
             }
-            .tint(.accentColor)
+            .tint(Color.brandBlue)
         }
     }
 }
@@ -39,11 +44,10 @@ private struct LoginView: View {
                     .font(.system(size: 40))
                     .foregroundStyle(.white)
                     .frame(width: 80, height: 80)
-                    .background(LinearGradient(colors: [.teal, .blue], startPoint: .topLeading,
-                                               endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 23))
+                    .background(Color.brandBlue, in: RoundedRectangle(cornerRadius: 23))
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("信巢").font(.largeTitle.bold())
-                    Text("LetterRoost").font(.title3.weight(.medium)).foregroundStyle(.secondary)
+                    Text("LetterRoost（信巢）").font(.title.bold())
+                    Text("统一邮件归档与安全工作台").font(.subheadline).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text("服务器地址").font(.headline)

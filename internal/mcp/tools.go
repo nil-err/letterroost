@@ -144,7 +144,7 @@ var toolCatalog = []toolSpec{
 				"required": []string{"message_id", "folder_path"},
 				"properties": map[string]any{
 					"message_id":  map[string]any{"type": "string"},
-					"folder_path": map[string]any{"type": "string", "description": "Target processing folder path (e.g. Collect or QQMail 分类/财务)."},
+					"folder_path": map[string]any{"type": "string", "description": "Target processing folder path (e.g. Collect or Finance/Invoices)."},
 					"note":        map[string]any{"type": "string"},
 				},
 				"additionalProperties": false,
@@ -1238,9 +1238,13 @@ func (s *Server) toolGetMessage(ctx context.Context, tc *TokenContext, rawArgs j
 	threadMsgs, _ := db.ListMessagesByThread(ctx, s.store.DB(), msg.ThreadID)
 
 	var plainBody string
-	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(msg.HTMLBody) != "" {
-		plainBody = mimeparse.HTMLToPlainText(msg.HTMLBody)
-	} else {
+	if msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "" {
+		rawHTML := s.loadMessageHTML(msg)
+		if strings.TrimSpace(rawHTML) != "" {
+			plainBody = mimeparse.HTMLToPlainText(rawHTML)
+		}
+	}
+	if plainBody == "" {
 		plainBody = strings.TrimSpace(msg.TextBody)
 	}
 	truncated := false
@@ -1736,7 +1740,7 @@ func (s *Server) toolCreateDraft(ctx context.Context, tc *TokenContext, rawArgs 
 			ctxMode = db.DraftModeReply
 		}
 		var err error
-		composeCtx, err = smtpsend.BuildComposeContext(ctx, s.store, s.storage, srcMsg.ID, ctxMode)
+		composeCtx, err = smtpsend.BuildComposeContextWithHTMLCache(ctx, s.store, s.storage, srcMsg.ID, ctxMode, s.htmlCache)
 		if err != nil {
 			return nil, auditMeta{AccountID: accountID, MessageID: srcMsg.ID}, execErr("reply_context_failed", err.Error())
 		}
@@ -1962,7 +1966,7 @@ func (s *Server) toolUpdateDraft(ctx context.Context, tc *TokenContext, rawArgs 
 			if terr != nil {
 				return nil, meta, terr
 			}
-			cc, cerr := smtpsend.BuildComposeContext(ctx, s.store, s.storage, srcMsg.ID, db.DraftModeReply)
+			cc, cerr := smtpsend.BuildComposeContextWithHTMLCache(ctx, s.store, s.storage, srcMsg.ID, db.DraftModeReply, s.htmlCache)
 			if cerr != nil {
 				return nil, meta, execErr("reply_context_failed", cerr.Error())
 			}
@@ -2402,6 +2406,54 @@ func (s *Server) recoverExistingMCPSend(
 	}, meta, true, nil
 }
 
+// loadMessageHTML resolves the raw HTML body on demand from the immutable .eml archive using
+// a bounded LRU cache, falling back gracefully to legacy stored msg.HTMLBody or empty string.
+func (s *Server) loadMessageHTML(msg *db.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if s.storage != nil && strings.TrimSpace(msg.ArchiveRelPath) != "" {
+		cacheKey := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
+		htmlStr, err := s.htmlCache.GetOrLoad(cacheKey, func() (string, error) {
+			f, oerr := s.storage.OpenArchive(msg.ArchiveRelPath)
+			if oerr != nil {
+				return "", oerr
+			}
+			defer f.Close()
+			return mimeparse.ParseHTMLBody(f), nil
+		})
+		if err == nil {
+			return htmlStr
+		}
+	}
+	return msg.HTMLBody
+}
+
+func draftAttachmentsSnapshotMatch(a, b []*db.DraftAttachment) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] == nil || b[i] == nil {
+			if a[i] != b[i] {
+				return false
+			}
+			continue
+		}
+		if a[i].ID != b[i].ID ||
+			a[i].Filename != b[i].Filename ||
+			a[i].ContentType != b[i].ContentType ||
+			a[i].Size != b[i].Size ||
+			a[i].StorageRelPath != b[i].StorageRelPath ||
+			a[i].SourceMessageID != b[i].SourceMessageID ||
+			a[i].SourceAttachmentID != b[i].SourceAttachmentID ||
+			a[i].ContentSHA256 != b[i].ContentSHA256 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) toolSendDraft(ctx context.Context, tc *TokenContext, rawArgs json.RawMessage) (any, auditMeta, *toolError) {
 	var args struct {
 		DraftID        string `json:"draft_id"`
@@ -2444,9 +2496,52 @@ func (s *Server) toolSendDraft(ctx context.Context, tc *TokenContext, rawArgs js
 		)
 	}
 
-	// P0-1 + P0-5 + P1-1: Validate every security gate, pre-read & lock attachments, atomically reserve
-	// persistent hourly/daily quota, atomically consume the one-time approval token, and freeze an
-	// ImmutableSendSnapshot all inside a SINGLE serialized SQLite transaction!
+	// LR-07: Pre-read and SHA-256 verify all draft attachments from disk BEFORE opening the SQLite
+	// write transaction so holding the single DB connection never blocks on up to 25 MiB of disk I/O.
+	preDraft, err := db.GetDraftByID(ctx, s.store.DB(), draftID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, meta, deniedErr("not_found_or_denied", "draft not found or access denied", nil)
+		}
+		return nil, meta, execErr("internal_error", "failed to load draft")
+	}
+	if !tc.AllowsAccount(preDraft.AccountID) {
+		return nil, meta, deniedErr("not_found_or_denied", "draft not found or access denied", nil)
+	}
+	meta.AccountID = preDraft.AccountID
+
+	preAccount, err := db.GetAccountByID(ctx, s.store.DB(), preDraft.AccountID)
+	if err != nil {
+		return nil, meta, execErr("internal_error", "failed to load account")
+	}
+	if s.workAccountsBlockMCPSend && preAccount.Sensitivity == db.SensitivityWork {
+		return nil, meta, deniedErr(
+			"work_account_mcp_send_blocked",
+			ErrWorkAccountMCPSendBlocked.Error(),
+			map[string]any{
+				"account_id":   preAccount.ID,
+				"account_name": preAccount.Name,
+				"review_url":   s.DraftReviewURL(preDraft.ID),
+			},
+		)
+	}
+	if strings.EqualFold(strings.TrimSpace(preAccount.SyncStatus), "disabled") {
+		return nil, meta, execErr("account_disabled", "sending account is disabled")
+	}
+
+	preDraftAtts, err := db.ListDraftAttachments(ctx, s.store.DB(), preDraft.ID)
+	if err != nil {
+		return nil, meta, execErr("internal_error", "failed to load draft attachments")
+	}
+	preDigest := db.ComputeDraftContentDigest(preDraft, preDraftAtts)
+	preloadedAtts, attErr := s.validateAndLoadDraftAttachments(ctx, s.store.DB(), tc, preDraft, preDraftAtts, true)
+	if attErr != nil {
+		return nil, meta, attErr
+	}
+
+	// P0-1 + P0-5 + P1-1: Validate every security gate, verify pre-loaded content digest matches
+	// current DB state (zero disk I/O inside tx), atomically reserve persistent hourly/daily quota,
+	// atomically consume the one-time approval token, and freeze an ImmutableSendSnapshot inside ONE tx.
 	var (
 		snapshot        smtpsend.ImmutableSendSnapshot
 		totalRecipients int
@@ -2533,15 +2628,14 @@ func (s *Server) toolSendDraft(ctx context.Context, tc *TokenContext, rawArgs js
 			return errors.New("tx aborted")
 		}
 
-		// ===== P0-5 + P0-1: Load draft attachments, enforce forwarded-attachment 2D auth, and pre-read immutable bytes =====
+		// ===== P0-5 + LR-07: Re-verify forwarded-attachment 2D auth metadata (NO disk I/O in tx) =====
 		draftAtts, err := db.ListDraftAttachments(ctx, tx, draft.ID)
 		if err != nil {
 			txToolErr = execErr("internal_error", "failed to load draft attachments")
 			return errors.New("tx aborted")
 		}
-		immutableAtts, attErr := s.validateAndLoadDraftAttachments(ctx, tx, tc, draft, draftAtts, true)
-		if attErr != nil {
-			txToolErr = attErr
+		if _, attMetaErr := s.validateAndLoadDraftAttachments(ctx, tx, tc, draft, draftAtts, false); attMetaErr != nil {
+			txToolErr = attMetaErr
 			return errors.New("tx aborted")
 		}
 
@@ -2575,7 +2669,9 @@ func (s *Server) toolSendDraft(ctx context.Context, tc *TokenContext, rawArgs js
 
 		currentDigest := db.ComputeDraftContentDigest(draft, draftAtts)
 		if strings.TrimSpace(draft.ApprovalContentDigest) == "" ||
-			subtle.ConstantTimeCompare([]byte(currentDigest), []byte(draft.ApprovalContentDigest)) != 1 {
+			subtle.ConstantTimeCompare([]byte(currentDigest), []byte(draft.ApprovalContentDigest)) != 1 ||
+			subtle.ConstantTimeCompare([]byte(currentDigest), []byte(preDigest)) != 1 ||
+			!draftAttachmentsSnapshotMatch(preDraftAtts, draftAtts) {
 			txToolErr = deniedErr(
 				"approval_content_mismatch",
 				"draft content changed after approval; approval_token is no longer valid and owner must re-review in Web UI",
@@ -2645,7 +2741,7 @@ func (s *Server) toolSendDraft(ctx context.Context, tc *TokenContext, rawArgs js
 			ReplyToMessageID: draft.ReplyToMessageID,
 			InReplyTo:        draft.InReplyTo,
 			References:       parseStrSliceJSON(draft.ReferencesJSON),
-			Attachments:      immutableAtts,
+			Attachments:      preloadedAtts,
 			IdempotencyKey:   scopedIdemKey,
 		}
 		return nil

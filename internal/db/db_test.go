@@ -141,8 +141,8 @@ func TestAccountsIdentitiesFoldersAndDedupCRUD(t *testing.T) {
 	if err != nil || len(identities) != 2 || !identities[0].IsDefault {
 		t.Fatalf("unexpected identities: %+v, err=%v", identities, err)
 	}
-	if err := DeleteIdentity(ctx, store.DB(), idn2.ID); err != nil {
-		t.Fatalf("DeleteIdentity: %v", err)
+	if err := DeleteIdentityForAccount(ctx, store.DB(), acc.ID, idn2.ID); err != nil {
+		t.Fatalf("DeleteIdentityForAccount: %v", err)
 	}
 
 	// Nested folders & folder_items CRUD.
@@ -321,8 +321,9 @@ func TestFTS5TrigramAndShortQueryFallback(t *testing.T) {
 	}
 
 	// Verify UPDATE trigger keeps FTS5 index in sync.
-	if err := UpdateMessageContent(ctx, store.DB(), msgs[1].ID, "Updated PostgreSQL Migration Notes", "Now discussing SQLite WAL mode."); err != nil {
-		t.Fatalf("UpdateMessageContent: %v", err)
+	if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET subject = ?, text_body = ? WHERE id = ?`,
+		"Updated PostgreSQL Migration Notes", "Now discussing SQLite WAL mode.", msgs[1].ID); err != nil {
+		t.Fatalf("update message content: %v", err)
 	}
 	res, err = SearchMessages(ctx, store.DB(), SearchFilter{Query: "Kubernetes"})
 	if err != nil || len(res) != 0 {
@@ -334,8 +335,8 @@ func TestFTS5TrigramAndShortQueryFallback(t *testing.T) {
 	}
 
 	// Verify DELETE trigger removes entry from FTS5 index.
-	if err := DeleteMessage(ctx, store.DB(), msgs[0].ID); err != nil {
-		t.Fatalf("DeleteMessage: %v", err)
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, msgs[0].ID); err != nil {
+		t.Fatalf("delete message: %v", err)
 	}
 	res, err = SearchMessages(ctx, store.DB(), SearchFilter{Query: "报销审批"})
 	if err != nil || len(res) != 0 {
@@ -517,14 +518,6 @@ VALUES ('msg_v1', 'acc_v1', 'Legacy V1 Subject', 'Preserved across migration', ?
 	// Second consume must fail with ErrNotFound (single-use).
 	if _, err := ConsumeOAuthState(ctx, store, "state_xyz_123"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on replay of oauth state, got %v", err)
-	}
-
-	// App settings upsert & read.
-	if err := SetAppSetting(ctx, store.DB(), "ui.theme", "light"); err != nil {
-		t.Fatalf("SetAppSetting: %v", err)
-	}
-	if val, err := GetAppSetting(ctx, store.DB(), "ui.theme"); err != nil || val != "light" {
-		t.Fatalf("GetAppSetting got %q err=%v", val, err)
 	}
 }
 
@@ -811,9 +804,9 @@ VALUES ('mcptok_v3', 'Legacy PAT', 'deadbeefv3hash', '["read"]', '[]', 1, ?)`, n
 	if err != nil || del.EventID != "evt_v3" || del.ClaimToken != "" || del.LastResponseBody != "" {
 		t.Fatalf("v3 webhook delivery unexpected after upgrade: %+v err=%v", del, err)
 	}
-	tok, err := GetMCPTokenByID(ctx, store.DB(), "mcptok_v3")
-	if err != nil || tok.MaxRecipientsPerMessage != 20 || tok.RevokedAt != nil {
-		t.Fatalf("v3 mcp token unexpected after upgrade: %+v err=%v", tok, err)
+	tokens, err := ListMCPTokens(ctx, store.DB())
+	if err != nil || len(tokens) != 1 || tokens[0].ID != "mcptok_v3" || tokens[0].MaxRecipientsPerMessage != 20 || tokens[0].RevokedAt != nil {
+		t.Fatalf("v3 mcp token unexpected after upgrade: %+v err=%v", tokens, err)
 	}
 
 	// 3) Verify Draft approval CAS & automatic invalidation on UpdateDraft and attachment change.
@@ -892,10 +885,6 @@ VALUES ('mcptok_v3', 'Legacy PAT', 'deadbeefv3hash', '["read"]', '[]', 1, ?)`, n
 	}); err != nil {
 		t.Fatalf("InsertMCPAuditLog: %v", err)
 	}
-	cnt, err := CountMCPToolSuccessSince(ctx, store.DB(), "mcptok_v3", "send_draft", baseNow.Add(-time.Hour))
-	if err != nil || cnt != 1 {
-		t.Fatalf("CountMCPToolSuccessSince: cnt=%d err=%v", cnt, err)
-	}
 	// Persistent mcp_send_quota_events: atomic reserve, exceed check, release frees slot, commit is irreversible.
 	if err := store.WithTx(ctx, func(tx *sql.Tx) error {
 		h, d, err := ReserveMCPSendQuotaTx(ctx, tx, "mcp:mcptok_v3:q1", "mcptok_v3", "drf_v3", "acc_v3", 1, 2, baseNow)
@@ -934,9 +923,9 @@ VALUES ('mcptok_v3', 'Legacy PAT', 'deadbeefv3hash', '["read"]', '[]', 1, ?)`, n
 	if err := RevokeMCPToken(ctx, store.DB(), "mcptok_v3", baseNow); err != nil {
 		t.Fatalf("RevokeMCPToken: %v", err)
 	}
-	tokRevoked, _ := GetMCPTokenByID(ctx, store.DB(), "mcptok_v3")
-	if tokRevoked.Enabled || tokRevoked.RevokedAt == nil {
-		t.Fatalf("expected token revoked, got %+v", tokRevoked)
+	tokensAfter, _ := ListMCPTokens(ctx, store.DB())
+	if len(tokensAfter) != 1 || tokensAfter[0].Enabled || tokensAfter[0].RevokedAt == nil {
+		t.Fatalf("expected token revoked, got %+v", tokensAfter)
 	}
 }
 
@@ -976,12 +965,125 @@ func TestMigrationV5ToV6ClientGrants(t *testing.T) {
 			t.Fatal(err)
 		}
 		var name string
-		var grants, triggers int
-		err = s.DB().QueryRow(`SELECT name,(SELECT count(*) FROM client_grants),
+		var legacyTables, triggers int
+		err = s.DB().QueryRow(`SELECT name,
+ (SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('client_grants','client_used_refresh','client_cursors','app_settings')),
  (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'client_%')
- FROM schema_migrations WHERE version=6 AND EXISTS(SELECT 1 FROM accounts WHERE id='legacy')`).Scan(&name, &grants, &triggers)
-		if err != nil || name != "client_device_grants" || grants != 0 || triggers != 0 {
-			t.Fatalf("v6 upgrade: %s grants=%d triggers=%d err=%v", name, grants, triggers, err)
+ FROM schema_migrations WHERE version=6 AND EXISTS(SELECT 1 FROM accounts WHERE id='legacy')`).Scan(&name, &legacyTables, &triggers)
+		if err != nil || name != "client_device_grants" || legacyTables != 0 || triggers != 0 {
+			t.Fatalf("v5->latest upgrade: %s legacyTables=%d triggers=%d err=%v", name, legacyTables, triggers, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMigrationV10ToV11SlimmingAndExternalFTS(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v10.sqlite")
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := legacy.Exec(query, args...); err != nil {
+			t.Fatalf("exec %q: %v", query, err)
+		}
+	}
+	exec("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL)")
+	stamp := FormatTime(time.Now().UTC())
+	for _, m := range migrations {
+		if m.Version > 10 {
+			break
+		}
+		exec(m.SQL)
+		exec("INSERT INTO schema_migrations VALUES(?,?,?)", m.Version, m.Name, stamp)
+	}
+	// Deliberately simulate an older DB whose messages_fts stored duplicate content
+	// (creating messages_fts_content) so v11 must convert it to external content.
+	exec("DROP TRIGGER IF EXISTS messages_ai; DROP TRIGGER IF EXISTS messages_ad; DROP TRIGGER IF EXISTS messages_au; DROP TABLE IF EXISTS messages_fts;")
+	exec("CREATE VIRTUAL TABLE messages_fts USING fts5(subject, from_text, to_text, text_body, tokenize='trigram')")
+	exec("INSERT INTO accounts(id,name,created_at,updated_at) VALUES('acc_v10','Legacy',?,?)", stamp, stamp)
+	exec(`INSERT INTO messages(id,account_id,subject,from_text,to_text,text_body,html_body,date_utc,received_at,archive_rel_path,content_sha256,raw_size,state,inbox_active,created_at,updated_at)
+		VALUES('msg_v10_1','acc_v10','Invoice V10','alice@example.com','bob@example.com','Invoice body 9988','<html><body>huge html payload</body></html>',?,?,'raw/2026/01/m1.eml','sha_v10_1',512,'ARCHIVED_LOCAL',1,?,?)`,
+		stamp, stamp, stamp, stamp)
+	exec(`INSERT INTO messages(id,account_id,subject,from_text,to_text,text_body,html_body,date_utc,received_at,archive_rel_path,content_sha256,raw_size,state,inbox_active,created_at,updated_at)
+		VALUES('msg_v10_htmlonly','acc_v10','HTML Only','alice@example.com','bob@example.com','','<p>only html</p>',?,?,'raw/2026/01/m2.eml','sha_v10_2',256,'ARCHIVED_LOCAL',1,?,?)`,
+		stamp, stamp, stamp, stamp)
+	exec(`INSERT INTO attachments(id,message_id,part_id,filename,content_type,size,content_id,is_inline)
+		VALUES('att_v10_1','msg_v10_1','1.2','invoice.pdf','application/pdf',1024,'',0)`)
+	exec("INSERT INTO app_settings(key,value,updated_at) VALUES('legacy_k','v',?)", stamp)
+
+	var contentShadowBefore int
+	if err := legacy.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='messages_fts_content'").Scan(&contentShadowBefore); err != nil {
+		t.Fatal(err)
+	}
+	if contentShadowBefore != 1 {
+		t.Fatalf("expected messages_fts_content before v11 migration, got %d", contentShadowBefore)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open twice to verify v10->v11 upgrade and idempotency.
+	for i := range 2 {
+		s, err := Open(ctx, path)
+		if err != nil {
+			t.Fatalf("open #%d: %v", i+1, err)
+		}
+		var droppedCount, contentShadowAfter int
+		if err := s.DB().QueryRow(`SELECT
+			(SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('client_grants','client_used_refresh','client_cursors','app_settings')),
+			(SELECT count(*) FROM sqlite_master WHERE type='table' AND name='messages_fts_content')`).Scan(&droppedCount, &contentShadowAfter); err != nil {
+			t.Fatal(err)
+		}
+		if droppedCount != 0 {
+			t.Fatalf("expected legacy tables dropped, found %d", droppedCount)
+		}
+		if contentShadowAfter != 0 {
+			t.Fatalf("expected external-content FTS5 without messages_fts_content shadow table, got %d", contentShadowAfter)
+		}
+		var htmlNonEmpty int
+		if err := s.DB().QueryRow(`SELECT count(*) FROM messages WHERE html_body != ''`).Scan(&htmlNonEmpty); err != nil {
+			t.Fatal(err)
+		}
+		if htmlNonEmpty != 0 {
+			t.Fatalf("expected all messages.html_body cleared, found %d non-empty", htmlNonEmpty)
+		}
+		atts, err := ListAttachmentsByMessage(ctx, s.DB(), "msg_v10_1")
+		wantSHA := ""
+		if i == 1 {
+			wantSHA = "deadbeef"
+		}
+		if err != nil || len(atts) != 1 || atts[0].ContentSHA256 != wantSHA {
+			t.Fatalf("ListAttachmentsByMessage after v11 (iter %d): atts=%+v err=%v", i, atts, err)
+		}
+		if err := UpdateAttachmentSHA256(ctx, s.DB(), "att_v10_1", "deadbeef"); err != nil {
+			t.Fatalf("UpdateAttachmentSHA256: %v", err)
+		}
+		// FTS5 search must find existing row rebuilt into external-content index.
+		items, err := SearchMessages(ctx, s.DB(), SearchFilter{Query: "9988"})
+		if err != nil || len(items) != 1 || items[0].ID != "msg_v10_1" {
+			t.Fatalf("FTS search after v11: items=%+v err=%v", items, err)
+		}
+		// HTML-only backfill candidates must still be discoverable via archive_rel_path even with html_body cleared.
+		cands, err := ListHTMLOnlyBackfillCandidates(ctx, s.DB())
+		if err != nil || len(cands) != 1 || cands[0].ID != "msg_v10_htmlonly" {
+			t.Fatalf("ListHTMLOnlyBackfillCandidates after v11: cands=%+v err=%v", cands, err)
+		}
+		if err := RebuildMessagesFTS(ctx, s.DB()); err != nil {
+			t.Fatalf("RebuildMessagesFTS: %v", err)
+		}
+		// Verify merged nav aggregates match individual queries.
+		agg, err := GetNavMessageAggregates(ctx, s.DB())
+		if err != nil {
+			t.Fatalf("GetNavMessageAggregates: %v", err)
+		}
+		if agg.Unified.Inbox != 2 || agg.AccountCounts["acc_v10"].TotalCount != 2 {
+			t.Fatalf("unexpected nav aggregates: %+v", agg)
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)

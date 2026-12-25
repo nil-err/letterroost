@@ -31,12 +31,12 @@ func runBackupDB(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("backup-db", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	dataDir := strings.TrimSpace(os.Getenv("MAILHUB_DATA_DIR"))
-	outDir := strings.TrimSpace(os.Getenv("MAILHUB_BACKUP_DIR"))
+	dataDir := envWithFallback("DATA_DIR")
+	outDir := envWithFallback("BACKUP_DIR")
 	var outputPath string
 	var overwrite bool
 	keep := db.DefaultSnapshotKeep
-	if rawKeep := strings.TrimSpace(os.Getenv("MAILHUB_BACKUP_KEEP")); rawKeep != "" {
+	if rawKeep := envWithFallback("BACKUP_KEEP"); rawKeep != "" {
 		parsedKeep, err := strconv.Atoi(rawKeep)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: invalid MAILHUB_BACKUP_KEEP=%q (must be integer >= 1)\n", rawKeep)
@@ -205,7 +205,7 @@ func runRebuildCollections(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("rebuild-collections", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	dataDir := strings.TrimSpace(os.Getenv("MAILHUB_DATA_DIR"))
+	dataDir := envWithFallback("DATA_DIR")
 	var dryRun bool
 	var verifyAllArchives bool
 
@@ -420,10 +420,10 @@ func runReparseDates(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("reparse-dates", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	dataDir := strings.TrimSpace(os.Getenv("MAILHUB_DATA_DIR"))
+	dataDir := envWithFallback("DATA_DIR")
 	var dryRun bool
 
-	fs.StringVar(&dataDir, "data-dir", dataDir, "Path to LetterRoost data directory (env MAILHUB_DATA_DIR)")
+	fs.StringVar(&dataDir, "data-dir", dataDir, "Path to LetterRoost data directory (env LETTERROOST_DATA_DIR / MAILHUB_DATA_DIR)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Verify archive .eml files and preview date repairs without modifying SQLite")
 
 	if err := fs.Parse(args); err != nil {
@@ -617,10 +617,10 @@ func runReindexFTS(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("reindex-fts", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	dataDir := strings.TrimSpace(os.Getenv("MAILHUB_DATA_DIR"))
+	dataDir := envWithFallback("DATA_DIR")
 	var dryRun bool
 
-	fs.StringVar(&dataDir, "data-dir", dataDir, "Path to LetterRoost data directory (env MAILHUB_DATA_DIR)")
+	fs.StringVar(&dataDir, "data-dir", dataDir, "Path to LetterRoost data directory (env LETTERROOST_DATA_DIR / MAILHUB_DATA_DIR)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Verify archive .eml files and preview HTML-only backfill count without modifying SQLite")
 
 	if err := fs.Parse(args); err != nil {

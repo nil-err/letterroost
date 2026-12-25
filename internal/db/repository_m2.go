@@ -336,14 +336,6 @@ func DeleteDraft(ctx context.Context, q DBTX, id string) error {
 	return nil
 }
 
-func CountDrafts(ctx context.Context, q DBTX) (int, error) {
-	var cnt int
-	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM drafts`).Scan(&cnt); err != nil {
-		return 0, fmt.Errorf("count drafts: %w", err)
-	}
-	return cnt, nil
-}
-
 // ---------- Draft Attachments CRUD (M2) ----------
 
 func InsertDraftAttachment(ctx context.Context, q DBTX, att *DraftAttachment) error {

@@ -2,6 +2,8 @@ package archive
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -18,6 +20,9 @@ const (
 	EventMailCollected    = "mail.collected"
 	EventMailSent         = "mail.sent"
 	EventAccountAuthError = "account.auth_error"
+
+	// WebhookSchemaVersion is the current backward-compatible Webhook Envelope version (v2).
+	WebhookSchemaVersion = 2
 
 	// DefaultAuthErrorAlertCooldown suppresses repeat account.auth_error Outbox alerts
 	// while an account remains continuously in auth_error.
@@ -67,11 +72,12 @@ func RecordAccountAuthErrorTx(
 }
 
 type webhookAccountEventPayload struct {
-	EventID    string                `json:"event_id"`
-	EventType  string                `json:"event_type"`
-	OccurredAt string                `json:"occurred_at"`
-	Account    webhookAccountPayload `json:"account"`
-	Error      string                `json:"error"`
+	SchemaVersion int                   `json:"schema_version"`
+	EventID       string                `json:"event_id"`
+	EventType     string                `json:"event_type"`
+	OccurredAt    string                `json:"occurred_at"`
+	Account       webhookAccountPayload `json:"account"`
+	Error         string                `json:"error"`
 }
 
 // EnqueueAccountAuthErrorTx fans out an account.auth_error Outbox event into webhook_deliveries
@@ -102,9 +108,10 @@ func EnqueueAccountAuthErrorTx(
 
 		eventID := "evt_" + uuid.NewString()
 		payload := webhookAccountEventPayload{
-			EventID:    eventID,
-			EventType:  EventAccountAuthError,
-			OccurredAt: now.UTC().Format(time.RFC3339),
+			SchemaVersion: WebhookSchemaVersion,
+			EventID:       eventID,
+			EventType:     EventAccountAuthError,
+			OccurredAt:    now.UTC().Format(time.RFC3339),
 			Account: webhookAccountPayload{
 				ID:          account.ID,
 				Name:        account.Name,
@@ -138,11 +145,13 @@ func EnqueueAccountAuthErrorTx(
 }
 
 type webhookEventPayload struct {
-	EventID    string                `json:"event_id"`
-	EventType  string                `json:"event_type"`
-	OccurredAt string                `json:"occurred_at"`
-	Account    webhookAccountPayload `json:"account"`
-	Message    webhookMessagePayload `json:"message"`
+	SchemaVersion int                   `json:"schema_version"`
+	EventID       string                `json:"event_id"`
+	EventType     string                `json:"event_type"`
+	OccurredAt    string                `json:"occurred_at"`
+	Replay        bool                  `json:"replay,omitempty"`
+	Account       webhookAccountPayload `json:"account"`
+	Message       webhookMessagePayload `json:"message"`
 }
 
 type webhookAccountPayload struct {
@@ -152,21 +161,192 @@ type webhookAccountPayload struct {
 	Sensitivity string `json:"sensitivity"`
 }
 
+type webhookAttachmentPayload struct {
+	ID          string `json:"id"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256,omitempty"`
+}
+
 type webhookMessagePayload struct {
-	ID          string   `json:"id"`
-	MessageID   string   `json:"message_id,omitempty"`
-	ThreadID    string   `json:"thread_id,omitempty"`
-	DeliveredTo string   `json:"delivered_to,omitempty"`
-	From        string   `json:"from"`
-	To          string   `json:"to"`
-	Subject     string   `json:"subject"`
-	Date        string   `json:"date"`
-	Snippet     string   `json:"snippet,omitempty"`
-	TextBody    string   `json:"text_body,omitempty"`
-	ArchivePath string   `json:"archive_path"`
-	Folders     []string `json:"folders"`
-	State       string   `json:"state"`
-	BodyMode    string   `json:"body_mode"`
+	SchemaVersion   int                        `json:"schema_version"`
+	ID              string                     `json:"id"`
+	MessageID       string                     `json:"message_id,omitempty"`
+	ThreadID        string                     `json:"thread_id,omitempty"`
+	DeliveredTo     string                     `json:"delivered_to,omitempty"`
+	From            string                     `json:"from"`
+	To              string                     `json:"to"`
+	Subject         string                     `json:"subject"`
+	Date            string                     `json:"date"`
+	Snippet         string                     `json:"snippet,omitempty"`
+	TextBody        string                     `json:"text_body,omitempty"`
+	ArchivePath     string                     `json:"archive_path"`
+	Folders         []string                   `json:"folders"`
+	State           string                     `json:"state"`
+	BodyMode        string                     `json:"body_mode"`
+	HasAttachments  bool                       `json:"has_attachments"`
+	AttachmentCount int                        `json:"attachment_count"`
+	Attachments     []webhookAttachmentPayload `json:"attachments,omitempty"`
+}
+
+func buildWebhookAttachmentPayloads(atts []*db.Attachment) []webhookAttachmentPayload {
+	if len(atts) == 0 {
+		return nil
+	}
+	out := make([]webhookAttachmentPayload, 0, len(atts))
+	for _, a := range atts {
+		if a == nil {
+			continue
+		}
+		out = append(out, webhookAttachmentPayload{
+			ID:          a.ID,
+			Filename:    a.Filename,
+			ContentType: a.ContentType,
+			Size:        a.Size,
+			SHA256:      a.ContentSHA256,
+		})
+	}
+	return out
+}
+
+func buildWebhookEventPayload(
+	eventID, eventType string,
+	replay bool,
+	account *db.Account,
+	msg *db.Message,
+	folders []string,
+	atts []*db.Attachment,
+	effectiveBodyMode string,
+	now time.Time,
+) webhookEventPayload {
+	if folders == nil {
+		folders = []string{}
+	}
+	payload := webhookEventPayload{
+		SchemaVersion: WebhookSchemaVersion,
+		EventID:       eventID,
+		EventType:     eventType,
+		OccurredAt:    now.UTC().Format(time.RFC3339),
+		Replay:        replay,
+		Account: webhookAccountPayload{
+			ID:          account.ID,
+			Name:        account.Name,
+			Address:     account.Email,
+			Sensitivity: account.Sensitivity,
+		},
+		Message: webhookMessagePayload{
+			SchemaVersion:   WebhookSchemaVersion,
+			ID:              msg.ID,
+			MessageID:       msg.MessageIDHeader,
+			ThreadID:        msg.ThreadID,
+			DeliveredTo:     msg.DeliveredTo,
+			From:            msg.FromText,
+			To:              msg.ToText,
+			Subject:         msg.Subject,
+			Date:            msg.DateUTC.UTC().Format(time.RFC3339),
+			ArchivePath:     msg.ArchiveRelPath,
+			Folders:         folders,
+			State:           msg.State,
+			BodyMode:        effectiveBodyMode,
+			HasAttachments:  len(atts) > 0,
+			AttachmentCount: len(atts),
+		},
+	}
+
+	// Work-account / metadata_only guardrail: NEVER leak attachment filenames when effectiveBodyMode is metadata_only.
+	includeAttachmentDetails := effectiveBodyMode != db.WebhookBodyModeMetadataOnly &&
+		!(account.Sensitivity == db.SensitivityWork && effectiveBodyMode == db.WebhookBodyModeMetadataOnly)
+	if includeAttachmentDetails && len(atts) > 0 {
+		payload.Message.Attachments = buildWebhookAttachmentPayloads(atts)
+	}
+
+	switch effectiveBodyMode {
+	case db.WebhookBodyModeFull:
+		payload.Message.Snippet = msg.Snippet
+		payload.Message.TextBody = msg.TextBody
+	case db.WebhookBodyModeSnippet200:
+		payload.Message.Snippet = TruncateRunes(msg.Snippet, 200)
+	case db.WebhookBodyModeMetadataOnly:
+		// Intentionally omit Snippet, TextBody, and Attachments for work/redacted subscriptions.
+	default:
+		payload.Message.Snippet = TruncateRunes(msg.Snippet, 200)
+	}
+	return payload
+}
+
+// DeterministicReplayEventID derives a stable idempotency event_id for historical replays so
+// repeated replay invocations never enqueue duplicate deliveries for the same (subscription, event, message).
+func DeterministicReplayEventID(subscriptionID, eventType, messageID string) string {
+	sum := sha256.Sum256([]byte("replay:v2|" + strings.TrimSpace(subscriptionID) + "|" + strings.TrimSpace(eventType) + "|" + strings.TrimSpace(messageID)))
+	return "evt_rpl_" + hex.EncodeToString(sum[:16])
+}
+
+// EnqueueReplayWebhookEventTx evaluates sub's full policy against (account, msg, folders) and enqueues a
+// single Envelope v2 delivery with replay=true and deterministic event_id if not already present.
+func EnqueueReplayWebhookEventTx(
+	ctx context.Context,
+	q db.DBTX,
+	sub *db.WebhookSubscription,
+	eventType string,
+	account *db.Account,
+	msg *db.Message,
+	folders []string,
+	atts []*db.Attachment,
+	now time.Time,
+) (bool, error) {
+	if sub == nil || !sub.Enabled || account == nil || msg == nil {
+		return false, nil
+	}
+	if !SubscriptionMatchesEvent(sub, eventType) {
+		return false, nil
+	}
+	matched, explicitAccountMatch := SubscriptionMatchesAccount(sub, account)
+	if !matched {
+		return false, nil
+	}
+	effectiveBodyMode, allowed := EffectiveWebhookBodyMode(sub, account, explicitAccountMatch)
+	if !allowed {
+		return false, nil
+	}
+	if !SubscriptionMatchesFolders(sub, folders) {
+		return false, nil
+	}
+	if !SubscriptionMatchesKeywordFields(sub, msg.Subject, msg.FromText, msg.ToText) {
+		return false, nil
+	}
+
+	eventID := DeterministicReplayEventID(sub.ID, eventType, msg.ID)
+	exists, err := db.WebhookDeliveryExistsByEventID(ctx, q, sub.ID, eventID)
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		return false, nil
+	}
+
+	payload := buildWebhookEventPayload(eventID, eventType, true, account, msg, folders, atts, effectiveBodyMode, now)
+	rawJSON, err := json.Marshal(payload)
+	if err != nil {
+		return false, fmt.Errorf("marshal replay webhook payload: %w", err)
+	}
+	retryAt := now.UTC()
+	delivery := &db.WebhookDelivery{
+		SubscriptionID: sub.ID,
+		EventID:        eventID,
+		EventType:      eventType,
+		MessageID:      msg.ID,
+		AccountID:      account.ID,
+		PayloadJSON:    string(rawJSON),
+		Status:         db.DeliveryStatusPending,
+		NextRetryAt:    &retryAt,
+		CreatedAt:      now.UTC(),
+		UpdatedAt:      now.UTC(),
+	}
+	if err := db.InsertWebhookDelivery(ctx, q, delivery); err != nil {
+		return false, fmt.Errorf("enqueue replay webhook delivery: %w", err)
+	}
+	return true, nil
 }
 
 // enqueueWebhookEventsTx fans out a domain event into webhook_deliveries inside the active DB transaction.
@@ -191,6 +371,10 @@ func enqueueWebhookEventsTx(
 	if folders == nil {
 		folders = []string{}
 	}
+	atts, err := db.ListAttachmentsByMessage(ctx, q, msg.ID)
+	if err != nil {
+		return fmt.Errorf("list attachments for webhook payload: %w", err)
+	}
 
 	for _, sub := range subs {
 		if !SubscriptionMatchesEvent(sub, eventType) {
@@ -205,7 +389,7 @@ func enqueueWebhookEventsTx(
 		//  - sensitivity=work accounts are excluded by default unless explicitly opted in (include_work_accounts=true)
 		//    or explicitly named in account_filter (in which case forced to metadata_only when include_work_accounts=false).
 		//  - Even when include_work_accounts=true, work_body_mode defaults to metadata_only so work email bodies
-		//    are never leaked unless the owner explicitly overrides work_body_mode to snippet_200 or full.
+		//    and attachment filenames are never leaked unless the owner explicitly overrides work_body_mode.
 		effectiveBodyMode, allowed := EffectiveWebhookBodyMode(sub, account, explicitAccountMatch)
 		if !allowed {
 			continue
@@ -219,43 +403,7 @@ func enqueueWebhookEventsTx(
 		}
 
 		eventID := "evt_" + uuid.NewString()
-		payload := webhookEventPayload{
-			EventID:    eventID,
-			EventType:  eventType,
-			OccurredAt: now.UTC().Format(time.RFC3339),
-			Account: webhookAccountPayload{
-				ID:          account.ID,
-				Name:        account.Name,
-				Address:     account.Email,
-				Sensitivity: account.Sensitivity,
-			},
-			Message: webhookMessagePayload{
-				ID:          msg.ID,
-				MessageID:   msg.MessageIDHeader,
-				ThreadID:    msg.ThreadID,
-				DeliveredTo: msg.DeliveredTo,
-				From:        msg.FromText,
-				To:          msg.ToText,
-				Subject:     msg.Subject,
-				Date:        msg.DateUTC.UTC().Format(time.RFC3339),
-				ArchivePath: msg.ArchiveRelPath,
-				Folders:     folders,
-				State:       msg.State,
-				BodyMode:    effectiveBodyMode,
-			},
-		}
-
-		switch effectiveBodyMode {
-		case db.WebhookBodyModeFull:
-			payload.Message.Snippet = msg.Snippet
-			payload.Message.TextBody = msg.TextBody
-		case db.WebhookBodyModeSnippet200:
-			payload.Message.Snippet = TruncateRunes(msg.Snippet, 200)
-		case db.WebhookBodyModeMetadataOnly:
-			// Intentionally omit Snippet and TextBody for work/redacted subscriptions.
-		default:
-			payload.Message.Snippet = TruncateRunes(msg.Snippet, 200)
-		}
+		payload := buildWebhookEventPayload(eventID, eventType, false, account, msg, folders, atts, effectiveBodyMode, now)
 
 		rawJSON, err := json.Marshal(payload)
 		if err != nil {

@@ -332,12 +332,28 @@ type ComposeContext struct {
 
 // BuildComposeContext computes reply, reply_all, or forward compose defaults for messageID,
 // including Smart Reply-From, RFC 5322 threading headers, self-excluded recipients, and quoted text.
+// Uses the process-wide shared HTMLBodyCache when no explicit cache is provided.
 func BuildComposeContext(
 	ctx context.Context,
 	store *db.Store,
 	storageMgr *storage.Manager,
 	messageID string,
 	mode string,
+) (*ComposeContext, error) {
+	return BuildComposeContextWithHTMLCache(ctx, store, storageMgr, messageID, mode, nil)
+}
+
+// BuildComposeContextWithHTMLCache computes reply, reply_all, or forward compose defaults using
+// the provided shared HTMLBodyCache (falling back to mimeparse.DefaultHTMLBodyCache when nil)
+// so on-demand .eml HTML parsing shares singleflight coalescing and bounded parse concurrency
+// with Web and MCP readers.
+func BuildComposeContextWithHTMLCache(
+	ctx context.Context,
+	store *db.Store,
+	storageMgr *storage.Manager,
+	messageID string,
+	mode string,
+	htmlCache *mimeparse.HTMLBodyCache,
 ) (*ComposeContext, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
@@ -460,7 +476,27 @@ func BuildComposeContext(
 		references = []string{}
 	}
 
-	textBody := buildQuotedComposeBody(mode, msg, suggested.Signature)
+	resolvedHTML := msg.HTMLBody
+	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(resolvedHTML) == "" &&
+		storageMgr != nil && strings.TrimSpace(msg.ArchiveRelPath) != "" {
+		cache := htmlCache
+		if cache == nil {
+			cache = mimeparse.DefaultHTMLBodyCache()
+		}
+		cacheKey := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
+		if htmlStr, herr := cache.GetOrLoad(cacheKey, func() (string, error) {
+			hf, oerr := storageMgr.OpenArchive(msg.ArchiveRelPath)
+			if oerr != nil {
+				return "", oerr
+			}
+			defer hf.Close()
+			return mimeparse.ParseHTMLBody(hf), nil
+		}); herr == nil {
+			resolvedHTML = htmlStr
+		}
+	}
+
+	textBody := buildQuotedComposeBody(mode, msg, resolvedHTML, suggested.Signature)
 	allowedDomains := ParseAllowedDomainsJSON(account.AllowedFromDomainsJSON)
 	if allowedDomains == nil {
 		allowedDomains = []string{}
@@ -621,7 +657,7 @@ func dedupAddresses(addrs []mimeparse.Address, exclude map[string]struct{}) []mi
 	return out
 }
 
-func buildQuotedComposeBody(mode string, msg *db.Message, signature string) string {
+func buildQuotedComposeBody(mode string, msg *db.Message, htmlBody string, signature string) string {
 	var b strings.Builder
 	if sig := strings.TrimSpace(signature); sig != "" {
 		b.WriteString("\n\n-- \n")
@@ -629,9 +665,10 @@ func buildQuotedComposeBody(mode string, msg *db.Message, signature string) stri
 	}
 
 	var origBody string
-	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(msg.HTMLBody) != "" {
-		origBody = mimeparse.HTMLToPlainText(msg.HTMLBody)
-	} else {
+	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(htmlBody) != "" {
+		origBody = mimeparse.HTMLToPlainText(htmlBody)
+	}
+	if origBody == "" {
 		origBody = strings.TrimSpace(msg.TextBody)
 	}
 	if origBody == "" && strings.TrimSpace(msg.Snippet) != "" {

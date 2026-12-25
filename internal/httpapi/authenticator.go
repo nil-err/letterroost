@@ -20,15 +20,29 @@ import (
 
 var errFactor = errors.New("Web authenticator state unavailable or incompatible")
 
+const sessionValidationCacheTTL = 5 * time.Second
+
 type authenticator struct {
 	db      *sql.DB
 	cipher  *crypto.Cipher
 	purpose []byte
+	now     func() time.Time
 
 	// Serialize password checks and attempts for the single administrator.
 	mu       sync.Mutex
 	attempts *auth.LoginLimiter
 	pending  *enrollment
+
+	// In-process cache for Web Session Epoch and short-TTL revoked JTI set (LR-10).
+	// Monotonic generation counters prevent stale DB snapshots read before a logout or
+	// epoch rotation from overwriting newer invalidation state.
+	cacheMu         sync.RWMutex
+	epochGen        uint64
+	cachedEpoch     string
+	cachedEpochAt   time.Time
+	revokedGen      uint64
+	revokedJTIs     map[string]int64
+	revokedLoadedAt time.Time
 }
 
 type factorState struct {
@@ -63,7 +77,7 @@ func randomBase32() string {
 }
 
 func (s *Server) initAuthenticator() error {
-	a := &authenticator{db: s.store.DB(), cipher: s.cipher, attempts: auth.NewLoginLimiter(5, 5*time.Minute, s.now)}
+	a := &authenticator{db: s.store.DB(), cipher: s.cipher, now: s.now, attempts: auth.NewLoginLimiter(5, 5*time.Minute, s.now)}
 	if s.cfg.AdminTOTPSecret != "" {
 		if _, err := auth.DecodeTOTPSecret(s.cfg.AdminTOTPSecret); err != nil {
 			return errFactor
@@ -118,19 +132,122 @@ func (s *Server) initAuthenticator() error {
 		s.logger.Warn("administrator password changed; all previous sessions revoked")
 	}
 	s.cfg.AdminTOTPSecret = ""
-	s.sessions = s.sessions.WithValidation(func(c *auth.SessionClaims) bool {
-		f, err := a.read()
-		if err != nil || c.Username != s.cfg.AdminUser || c.Epoch != f.Epoch {
-			return false
-		}
-		// A logged-out token stays invalid across restarts.
-		revoked, err := db.IsSessionRevoked(context.Background(), a.db, c.Nonce)
-		return err == nil && !revoked
-	})
 	if err := db.PruneRevokedSessions(context.Background(), a.db, s.now()); err != nil {
 		return errFactor
 	}
+	if err := a.refreshRevokedCache(); err != nil {
+		return errFactor
+	}
+	s.sessions = s.sessions.WithValidation(func(c *auth.SessionClaims) bool {
+		if c.Username != s.cfg.AdminUser {
+			return false
+		}
+		epoch, err := a.currentEpochCached()
+		if err != nil || c.Epoch != epoch {
+			return false
+		}
+		revoked, err := a.isRevokedCached(c.Nonce)
+		return err == nil && !revoked
+	})
 	return nil
+}
+
+func (a *authenticator) currentEpochCached() (string, error) {
+	now := a.now()
+	a.cacheMu.RLock()
+	startGen := a.epochGen
+	if a.cachedEpoch != "" && !a.cachedEpochAt.IsZero() && now.Sub(a.cachedEpochAt) < sessionValidationCacheTTL && !now.Before(a.cachedEpochAt) {
+		ep := a.cachedEpoch
+		a.cacheMu.RUnlock()
+		return ep, nil
+	}
+	a.cacheMu.RUnlock()
+
+	f, err := a.read()
+	if err != nil {
+		return "", err
+	}
+	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	if a.epochGen != startGen {
+		// An epoch rotation happened while our DB read was in flight; discard stale snapshot.
+		if a.cachedEpoch != "" {
+			return a.cachedEpoch, nil
+		}
+		return f.Epoch, nil
+	}
+	a.cachedEpoch = f.Epoch
+	a.cachedEpochAt = now
+	return f.Epoch, nil
+}
+
+func (a *authenticator) refreshRevokedCache() error {
+	now := a.now()
+	a.cacheMu.RLock()
+	startGen := a.revokedGen
+	a.cacheMu.RUnlock()
+
+	list, err := db.ListActiveRevokedSessions(context.Background(), a.db, now)
+	if err != nil {
+		return err
+	}
+	a.cacheMu.Lock()
+	if a.revokedGen == startGen {
+		a.revokedJTIs = list
+		a.revokedLoadedAt = now
+	}
+	a.cacheMu.Unlock()
+	return nil
+}
+
+func (a *authenticator) recordRevoked(jti string, expiresAt time.Time) {
+	if a == nil || jti == "" {
+		return
+	}
+	a.cacheMu.Lock()
+	a.revokedGen++
+	// Copy-on-write replacement ensures any published revokedJTIs map is immutable.
+	next := make(map[string]int64, len(a.revokedJTIs)+1)
+	for k, v := range a.revokedJTIs {
+		next[k] = v
+	}
+	next[jti] = expiresAt.UTC().Unix()
+	a.revokedJTIs = next
+	a.cacheMu.Unlock()
+}
+
+func (a *authenticator) isRevokedCached(jti string) (bool, error) {
+	now := a.now()
+	nowUnix := now.UTC().Unix()
+	a.cacheMu.RLock()
+	if a.revokedJTIs != nil && !a.revokedLoadedAt.IsZero() && now.Sub(a.revokedLoadedAt) < sessionValidationCacheTTL && !now.Before(a.revokedLoadedAt) {
+		exp, exists := a.revokedJTIs[jti]
+		a.cacheMu.RUnlock()
+		return exists && exp >= nowUnix, nil
+	}
+	startGen := a.revokedGen
+	a.cacheMu.RUnlock()
+
+	list, err := db.ListActiveRevokedSessions(context.Background(), a.db, now)
+	if err != nil {
+		return false, err
+	}
+	a.cacheMu.Lock()
+	defer a.cacheMu.Unlock()
+	if a.revokedGen == startGen {
+		a.revokedJTIs = list
+		a.revokedLoadedAt = now
+		exp, exists := a.revokedJTIs[jti]
+		return exists && exp >= nowUnix, nil
+	}
+	// A concurrent logout/revocation arrived during our DB read: discard the stale cache
+	// timestamp update, but evaluate both the newer in-memory map and the DB snapshot under
+	// the same lock so neither map is ever accessed without synchronization.
+	if expCached, inCached := a.revokedJTIs[jti]; inCached && expCached >= nowUnix {
+		return true, nil
+	}
+	expSnap, inSnap := list[jti]
+	return inSnap && expSnap >= nowUnix, nil
 }
 
 func (a *authenticator) read() (factorState, error) {
@@ -168,6 +285,11 @@ func (a *authenticator) save(f factorState) error {
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return errFactor
 	}
+	a.cacheMu.Lock()
+	a.epochGen++
+	a.cachedEpoch = f.Epoch
+	a.cachedEpochAt = a.now()
+	a.cacheMu.Unlock()
 	return nil
 }
 

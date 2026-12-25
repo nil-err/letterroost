@@ -107,11 +107,8 @@ for k in [
     "GO-NOTICES.txt",
     "web/public/WEB-NOTICES.txt",
     "web/dist/source.tar.gz",
-    "internal/clientapi/reset-after-restore.sql",
 ]:
-    files[doc + (k if k.startswith("internal/") else P(k).name)] = (
-        src / k
-    ).read_bytes()
+    files[doc + P(k).name] = (src / k).read_bytes()
 for k in ["doc/ca-certificates/copyright", "common-licenses/MPL-2.0"]:
     files["usr/share/" + k] = P("/usr/share", k).read_bytes()
 ca_version = sp.check_output(

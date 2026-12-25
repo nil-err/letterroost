@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/nil-err/letterroost/internal/crypto"
 )
@@ -105,7 +104,7 @@ func checkSnapshotKey(dir string, c *crypto.Cipher) (int, error) {
 			return 0, err
 		}
 		if sealed != "fresh" {
-			user := strings.TrimSpace(os.Getenv("MAILHUB_ADMIN_USER"))
+			user := envWithFallback("ADMIN_USER")
 			if user == "" {
 				user = "admin"
 			}

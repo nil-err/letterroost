@@ -352,7 +352,7 @@ func TestMicrosoftOAuthAutoRefreshAndFailureAuthErrorOutbox(t *testing.T) {
 		t.Fatalf("secret leaked into last_error: %q", updatedAcc.LastError)
 	}
 
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200})
 	if err != nil || len(deliveries) != 1 {
 		t.Fatalf("expected 1 account.auth_error Outbox event, got %d err=%v", len(deliveries), err)
 	}
@@ -365,7 +365,7 @@ func TestMicrosoftOAuthAutoRefreshAndFailureAuthErrorOutbox(t *testing.T) {
 	if _, _, err := mgr.EnsureAccessToken(ctx, acc.ID); !errors.Is(err, ErrRefreshFailed) {
 		t.Fatalf("expected repeat ErrRefreshFailed, got %v", err)
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 1 {
 		t.Fatalf("expected repeat auth_error within 24h to be deduplicated, got %d", len(dels))
 	}
 
@@ -374,7 +374,7 @@ func TestMicrosoftOAuthAutoRefreshAndFailureAuthErrorOutbox(t *testing.T) {
 	if _, _, err := mgr.EnsureAccessToken(ctx, acc.ID); !errors.Is(err, ErrRefreshFailed) {
 		t.Fatalf("expected ErrRefreshFailed after 24h, got %v", err)
 	}
-	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 2 {
+	if dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200}); len(dels) != 2 {
 		t.Fatalf("expected reminder alert after 24h cooldown, got %d", len(dels))
 	}
 }
@@ -458,7 +458,7 @@ func TestOAuthRefreshFailureNeverLeaksSecretsFromErrorDescriptionOrURL(t *testin
 	if gotAcc.SyncStatus != "auth_error" || !strings.Contains(gotAcc.LastError, "invalid_grant") {
 		t.Fatalf("expected controlled invalid_grant summary, got status=%q last_error=%q", gotAcc.SyncStatus, gotAcc.LastError)
 	}
-	dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	dels, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200})
 	if len(dels) != 1 {
 		t.Fatalf("expected 1 outbox alert, got %d", len(dels))
 	}
@@ -498,7 +498,7 @@ func TestOAuthRefreshFailureNeverLeaksSecretsFromErrorDescriptionOrURL(t *testin
 		t.Fatalf("expected ErrRefreshFailed on transport error, got %v", err)
 	}
 	gotAcc2, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
-	dels2, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	dels2, _ := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: archive.EventAccountAuthError, Limit: 200})
 	if len(dels2) != 2 {
 		t.Fatalf("expected 2nd outbox alert after ok->auth_error transition, got %d", len(dels2))
 	}

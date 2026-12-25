@@ -3,6 +3,7 @@ package archive
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -369,7 +370,7 @@ func (e *Engine) IngestLocal(ctx context.Context, req IngestRequest) (*IngestRes
 		Snippet:          parsed.Snippet,
 		TextBody:         parsed.TextBody,
 		TextBodyDerived:  parsed.TextBodyDerivedFromHTML,
-		HTMLBody:         parsed.HTMLBody,
+		HTMLBody:         "", // Migration v11: HTML is rendered on demand from immutable .eml.
 		DateUTC:          dateUTC,
 		ReceivedAt:       now,
 		IsSent:           isSent,
@@ -397,12 +398,13 @@ func (e *Engine) IngestLocal(ctx context.Context, req IngestRequest) (*IngestRes
 	atts := make([]*db.Attachment, 0, len(parsed.Attachments))
 	for _, a := range parsed.Attachments {
 		atts = append(atts, &db.Attachment{
-			PartID:      a.PartID,
-			Filename:    a.Filename,
-			ContentType: a.ContentType,
-			Size:        a.Size,
-			ContentID:   a.ContentID,
-			IsInline:    a.IsInline,
+			PartID:        a.PartID,
+			Filename:      a.Filename,
+			ContentType:   a.ContentType,
+			Size:          a.Size,
+			ContentID:     a.ContentID,
+			IsInline:      a.IsInline,
+			ContentSHA256: a.SHA256,
 		})
 	}
 
@@ -523,6 +525,100 @@ func (e *Engine) CopyToFolder(ctx context.Context, messageID, folderPath, note s
 		e.webhookTrigger()
 	}
 	return item, nil
+}
+
+// ReplayCopyToFolder idempotently links an existing archived message into folderPath for historical
+// triage rule replay, creating the physical collections/ hard link and optionally enqueuing replay=true
+// mail.collected webhooks with deterministic idempotent event_ids.
+func (e *Engine) ReplayCopyToFolder(ctx context.Context, messageID, folderPath, note string, emitWebhooks bool) (bool, int, error) {
+	cleanFP, err := db.CleanFolderPath(folderPath)
+	if err != nil {
+		return false, 0, err
+	}
+	msg, err := db.GetMessageByID(ctx, e.store.DB(), messageID)
+	if err != nil {
+		return false, 0, err
+	}
+	account, err := db.GetAccountByID(ctx, e.store.DB(), msg.AccountID)
+	if err != nil {
+		return false, 0, err
+	}
+
+	alreadyInFolder := false
+	if existingFolder, ferr := db.GetFolderByPath(ctx, e.store.DB(), cleanFP); ferr == nil {
+		if _, ierr := db.GetFolderItem(ctx, e.store.DB(), existingFolder.ID, msg.ID); ierr == nil {
+			alreadyInFolder = true
+		}
+	}
+
+	var colRel string
+	if !alreadyInFolder {
+		if err := e.storage.VerifyArchive(msg.ArchiveRelPath, msg.ContentSHA256, msg.RawSize); err != nil {
+			return false, 0, fmt.Errorf("verify archive before replay copy: %w", err)
+		}
+		linkName := storage.CollectionLinkFilename(account.Name, msg.ID, msg.ArchiveRelPath)
+		colRel, err = e.storage.EnsureCollectionLink(msg.ArchiveRelPath, cleanFP, linkName)
+		if err != nil {
+			return false, 0, fmt.Errorf("ensure collection link: %w", err)
+		}
+	}
+
+	now := e.now().UTC()
+	enqueuedCount := 0
+	err = e.store.WithTx(ctx, func(tx *sql.Tx) error {
+		if !alreadyInFolder {
+			folder, err := db.EnsureFolder(ctx, tx, cleanFP, db.FolderKindCollection)
+			if err != nil {
+				return err
+			}
+			item := &db.FolderItem{
+				FolderID:          folder.ID,
+				MessageID:         msg.ID,
+				CollectionRelPath: colRel,
+				CopiedAt:          now,
+				Note:              note,
+			}
+			if err := db.UpsertFolderItem(ctx, tx, item); err != nil {
+				return err
+			}
+		}
+		if !emitWebhooks {
+			return nil
+		}
+		folders, err := db.ListFoldersForMessage(ctx, tx, msg.ID)
+		if err != nil {
+			return err
+		}
+		folderPaths := make([]string, 0, len(folders))
+		for _, fl := range folders {
+			folderPaths = append(folderPaths, fl.Path)
+		}
+		atts, err := db.ListAttachmentsByMessage(ctx, tx, msg.ID)
+		if err != nil {
+			return err
+		}
+		subs, err := db.ListEnabledWebhookSubscriptions(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, sub := range subs {
+			ok, err := EnqueueReplayWebhookEventTx(ctx, tx, sub, EventMailCollected, account, msg, folderPaths, atts, now)
+			if err != nil {
+				return err
+			}
+			if ok {
+				enqueuedCount++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, 0, err
+	}
+	if enqueuedCount > 0 && e.webhookTrigger != nil {
+		e.webhookTrigger()
+	}
+	return !alreadyInFolder, enqueuedCount, nil
 }
 
 // RemoveFromFolder removes the folder_items record and deletes ONLY the collections/ link.
@@ -959,37 +1055,93 @@ func (e *Engine) backoffForAttempt(attempt int) time.Duration {
 	return e.retryBackoffs[idx]
 }
 
-func matchesTriageRule(r *db.TriageRule, p *mimeparse.ParsedMessage) bool {
-	if r.MatchFrom == "" && r.MatchTo == "" && r.MatchSubject == "" {
+func matchesTriageRuleFields(
+	r *db.TriageRule,
+	fromText string,
+	from []mimeparse.Address,
+	toText, deliveredTo, xOriginalTo, envelopeTo string,
+	to, cc []mimeparse.Address,
+	subject string,
+) bool {
+	if r == nil {
 		return false
 	}
-	if r.MatchFrom != "" {
-		haystack := strings.ToLower(p.FromText)
-		for _, a := range p.From {
+	mf := strings.TrimSpace(r.MatchFrom)
+	mt := strings.TrimSpace(r.MatchTo)
+	ms := strings.TrimSpace(r.MatchSubject)
+	if mf == "" && mt == "" && ms == "" {
+		return false
+	}
+	if mf != "" {
+		haystack := strings.ToLower(fromText)
+		for _, a := range from {
 			haystack += " " + strings.ToLower(a.Address) + " " + strings.ToLower(a.Name)
 		}
-		if !strings.Contains(haystack, strings.ToLower(r.MatchFrom)) {
+		if !strings.Contains(haystack, strings.ToLower(mf)) {
 			return false
 		}
 	}
-	if r.MatchTo != "" {
-		haystack := strings.ToLower(p.ToText + " " + p.DeliveredTo + " " + p.XOriginalTo + " " + p.EnvelopeTo)
-		for _, a := range p.To {
+	if mt != "" {
+		haystack := strings.ToLower(toText + " " + deliveredTo + " " + xOriginalTo + " " + envelopeTo)
+		for _, a := range to {
 			haystack += " " + strings.ToLower(a.Address) + " " + strings.ToLower(a.Name)
 		}
-		for _, a := range p.CC {
+		for _, a := range cc {
 			haystack += " " + strings.ToLower(a.Address)
 		}
-		if !strings.Contains(haystack, strings.ToLower(r.MatchTo)) {
+		if !strings.Contains(haystack, strings.ToLower(mt)) {
 			return false
 		}
 	}
-	if r.MatchSubject != "" {
-		if !strings.Contains(strings.ToLower(p.Subject), strings.ToLower(r.MatchSubject)) {
+	if ms != "" {
+		if !strings.Contains(strings.ToLower(subject), strings.ToLower(ms)) {
 			return false
 		}
 	}
 	return true
+}
+
+func matchesTriageRule(r *db.TriageRule, p *mimeparse.ParsedMessage) bool {
+	if p == nil {
+		return false
+	}
+	return matchesTriageRuleFields(
+		r,
+		p.FromText, p.From,
+		p.ToText, p.DeliveredTo, p.XOriginalTo, p.EnvelopeTo,
+		p.To, p.CC,
+		p.Subject,
+	)
+}
+
+func parseStoredAddresses(rawJSON string) []mimeparse.Address {
+	rawJSON = strings.TrimSpace(rawJSON)
+	if rawJSON == "" || rawJSON == "[]" {
+		return nil
+	}
+	var addrs []mimeparse.Address
+	if err := json.Unmarshal([]byte(rawJSON), &addrs); err != nil {
+		return nil
+	}
+	return addrs
+}
+
+// MatchesTriageRuleMessage evaluates a triage rule against a persisted db.Message by unmarshaling
+// structured address lists and delegating directly to the canonical live-ingest rule matcher.
+func MatchesTriageRuleMessage(r *db.TriageRule, m *db.Message) bool {
+	if r == nil || m == nil {
+		return false
+	}
+	if strings.TrimSpace(r.AccountID) != "" && r.AccountID != m.AccountID {
+		return false
+	}
+	return matchesTriageRuleFields(
+		r,
+		m.FromText, parseStoredAddresses(m.FromJSON),
+		m.ToText, m.DeliveredTo, m.XOriginalTo, m.EnvelopeTo,
+		parseStoredAddresses(m.ToJSON), parseStoredAddresses(m.CCJSON),
+		m.Subject,
+	)
 }
 
 func (e *Engine) resolveThreadID(ctx context.Context, accountID string, p *mimeparse.ParsedMessage) string {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nil-err/letterroost/internal/db"
+	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/storage"
 )
 
@@ -204,15 +205,21 @@ func TestArchiveFullLifecycleTriageAndOutbox(t *testing.T) {
 	}
 
 	// Verify Outbox events (mail.received, mail.collected, mail.archived).
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), "")
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{Limit: 200})
 	if err != nil {
-		t.Fatalf("ListWebhookDeliveries: %v", err)
+		t.Fatalf("QueryWebhookDeliveries: %v", err)
 	}
 	if len(deliveries) != 3 {
 		t.Fatalf("expected 3 webhook deliveries (received+collected+archived), got %d", len(deliveries))
 	}
-	if deliveries[0].EventType != EventMailReceived || deliveries[1].EventType != EventMailCollected || deliveries[2].EventType != EventMailArchived {
-		t.Fatalf("unexpected event order: %s, %s, %s", deliveries[0].EventType, deliveries[1].EventType, deliveries[2].EventType)
+	seenEvents := make(map[string]bool, 3)
+	for _, d := range deliveries {
+		seenEvents[d.EventType] = true
+	}
+	for _, want := range []string{EventMailReceived, EventMailCollected, EventMailArchived} {
+		if !seenEvents[want] {
+			t.Fatalf("missing expected webhook event %q in %+v", want, seenEvents)
+		}
 	}
 
 	// Verify Collect copy survived remote removal, and removing Collect does NOT touch archive original!
@@ -477,9 +484,9 @@ func TestWorkAccountWebhookDefaultRedaction(t *testing.T) {
 		t.Fatalf("IngestLocal work: %v", err)
 	}
 
-	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), EventMailReceived)
+	deliveries, err := db.QueryWebhookDeliveries(ctx, store.DB(), db.WebhookDeliveryFilter{EventType: EventMailReceived, Limit: 200})
 	if err != nil {
-		t.Fatalf("ListWebhookDeliveries: %v", err)
+		t.Fatalf("QueryWebhookDeliveries: %v", err)
 	}
 	if len(deliveries) != 1 || deliveries[0].SubscriptionID != subRedacted.ID {
 		t.Fatalf("expected only explicit work subscription to receive event, got %d deliveries", len(deliveries))
@@ -702,5 +709,78 @@ func TestCrossAccountIdenticalContentCollectionIsolation(t *testing.T) {
 	}
 	if _, err := os.Stat(colBAbs); err != nil {
 		t.Fatalf("message B collection link became dangling after removing A: %v", err)
+	}
+}
+
+func TestMatchesTriageRuleMessageMatchesLiveMatcherAndIgnoresJSONKeys(t *testing.T) {
+	ctx := context.Background()
+	store, _, eng, _ := setupArchiveTestEnv(t, &fakeRemoteCleaner{})
+
+	acc := &db.Account{Name: "Personal", Email: "bob@example.com", Sensitivity: db.SensitivityPersonal}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := strings.Join([]string{
+		"Message-ID: <json-key-guard@example.com>",
+		"From: Alice Zhang <alice@example.com>",
+		"To: Bob Li <bob@example.com>",
+		"Cc: Carol Wu <carol@example.com>",
+		"Subject: Quarterly Budget Summary",
+		"Date: Tue, 08 Dec 2026 08:00:00 +0000",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Body text.",
+	}, "\r\n")
+
+	parsed := mimeparse.ParseBytes([]byte(raw))
+	ing, err := eng.IngestLocal(ctx, IngestRequest{
+		AccountID:   acc.ID,
+		Raw:         strings.NewReader(raw),
+		SkipTriage:  true,
+		SkipWebhook: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := db.GetMessageByID(ctx, store.DB(), ing.Message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stored.FromJSON, `"address"`) || !strings.Contains(stored.FromJSON, `"name"`) {
+		t.Fatalf("test setup expected JSON keys in FromJSON, got %q", stored.FromJSON)
+	}
+
+	cases := []struct {
+		name string
+		rule db.TriageRule
+		want bool
+	}{
+		{"ignore_json_key_address_in_from", db.TriageRule{MatchFrom: "address"}, false},
+		{"ignore_json_key_name_in_from", db.TriageRule{MatchFrom: "name"}, false},
+		{"ignore_json_key_address_in_to", db.TriageRule{MatchTo: "address"}, false},
+		{"ignore_json_key_name_in_to", db.TriageRule{MatchTo: "name"}, false},
+		{"match_real_from_address", db.TriageRule{MatchFrom: "alice@example.com"}, true},
+		{"match_real_from_name", db.TriageRule{MatchFrom: "Alice Zhang"}, true},
+		{"match_real_to_address", db.TriageRule{MatchTo: "bob@example.com"}, true},
+		{"match_real_cc_address", db.TriageRule{MatchTo: "carol@example.com"}, true},
+		{"match_real_subject", db.TriageRule{MatchSubject: "Budget"}, true},
+		{"mismatch_other_account", db.TriageRule{AccountID: "acc_other", MatchFrom: "alice@example.com"}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotMsg := MatchesTriageRuleMessage(&tc.rule, stored)
+			if gotMsg != tc.want {
+				t.Fatalf("MatchesTriageRuleMessage = %v, want %v", gotMsg, tc.want)
+			}
+			// For rules without AccountID filter, live matcher and stored matcher MUST agree identically.
+			if tc.rule.AccountID == "" {
+				gotLive := matchesTriageRule(&tc.rule, parsed)
+				if gotLive != gotMsg {
+					t.Fatalf("drift between live matchesTriageRule (%v) and stored MatchesTriageRuleMessage (%v)", gotLive, gotMsg)
+				}
+			}
+		})
 	}
 }

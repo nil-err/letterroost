@@ -208,6 +208,15 @@ func (m *Manager) PublicBaseURL() string {
 	return m.publicBaseURL
 }
 
+// ProviderConfigured reports whether provider ("google" or "microsoft") has a non-empty OAuth2 ClientID configured.
+func (m *Manager) ProviderConfigured(provider string) bool {
+	if m == nil {
+		return false
+	}
+	cfg, ok := m.providers[strings.ToLower(strings.TrimSpace(provider))]
+	return ok && strings.TrimSpace(cfg.ClientID) != ""
+}
+
 // DefaultRedirectURI constructs the callback URI for provider using PublicBaseURL or fallbackBase.
 func (m *Manager) DefaultRedirectURI(provider, fallbackBase string) (string, error) {
 	base := m.publicBaseURL
@@ -291,7 +300,7 @@ func (m *Manager) StartAuth(ctx context.Context, accountID, provider, redirectUR
 
 	switch provider {
 	case ProviderGoogle:
-		// MANDATORY PersonalWork invariant: explicitly disable incremental scope grants.
+		// Security invariant: explicitly disable incremental scope grants.
 		q.Set("include_granted_scopes", "false")
 		q.Set("access_type", "offline")
 		q.Set("prompt", "consent")

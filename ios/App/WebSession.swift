@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 import WebKit
 
 enum WebError: LocalizedError {
-    case address, login, storage, expired, response(Int)
+    case address, login, storage, expired, response(Int, String?)
 
     var errorDescription: String? {
         switch self {
@@ -16,7 +16,9 @@ enum WebError: LocalizedError {
         case .login: return "网页登录未完成，请重试。"
         case .storage: return "无法保存登录信息，请解锁设备后重试。"
         case .expired: return "登录已失效，请重新登录。"
-        case .response(let status): return "服务器请求失败（HTTP \(status)）。"
+        case .response(let status, let detail):
+            if let detail, !detail.isEmpty { return "\(detail)（HTTP \(status)）" }
+            return "服务器请求失败（HTTP \(status)）。"
         }
     }
 }
@@ -272,6 +274,18 @@ final class WebSession: NSObject, ObservableObject, ASWebAuthenticationPresentat
                                contentType: contentType, draftDigest: draftDigest).0
     }
 
+    private static func parseServerError(_ data: Data) -> String? {
+        guard !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = json["error"] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count > 240 {
+            return String(trimmed.prefix(240)) + "…"
+        }
+        return trimmed
+    }
+
     fileprivate func fetch(_ url: URL, method: String = "GET", body: Data? = nil,
                            contentType: String = "application/json", draftDigest: String? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let login, login.expires > Date() else { invalidate(); throw WebError.expired }
@@ -280,7 +294,9 @@ final class WebSession: NSObject, ObservableObject, ASWebAuthenticationPresentat
                                               contentType: contentType, cookie: login, draftDigest: draftDigest)
         guard generation == current else { throw CancellationError() }
         if response.statusCode == 401 { invalidate(); throw WebError.expired }
-        guard (200..<300).contains(response.statusCode) else { throw WebError.response(response.statusCode) }
+        guard (200..<300).contains(response.statusCode) else {
+            throw WebError.response(response.statusCode, Self.parseServerError(data))
+        }
         return (data, response)
     }
 
