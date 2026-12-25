@@ -99,6 +99,10 @@ func newTestAPIHarnessWithWebhookConfig(t *testing.T, oauthSrv *httptest.Server,
 	}
 
 	webhookConfig.Clock = func() time.Time { return now }
+	if webhookConfig.AllowPrivateNetworks == nil {
+		allowPriv := true
+		webhookConfig.AllowPrivateNetworks = &allowPriv
+	}
 	apiSrv, err := NewServer(store, storageMgr, cipher, engine, oauthMgr, nil, sessions, limiter, Config{
 		WebhookWorker:     webhook.NewWorker(store, cipher, webhookConfig),
 		AdminUser:         "admin",

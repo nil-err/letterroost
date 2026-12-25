@@ -1,6 +1,6 @@
 # 安全与隐私
 
-本候选仅供隔离评估。仅绑定回环地址。跨机使用前需另行审查 HTTPS、可信代理与 `MAILHUB_PUBLIC_BASE_URL`。保持 Webhook 私网访问关闭。停用同步仅暂停后台 IMAP 同步，Webhook 工作者仍会启动，手动操作也可能访问网络。离线演练需要独立的出站限制。
+本候选仅供隔离评估。仅绑定回环地址。跨机使用前需另行审查 HTTPS、可信代理与 `MAILHUB_PUBLIC_BASE_URL`。反向代理头（`X-Forwarded-Host`、`X-Forwarded-Proto`、`X-Forwarded-For`）默认仅信任回环地址（`127.0.0.0/8`、`::1`）；部署在 Docker 网桥等非回环反代之后时，须显式设置 `MAILHUB_TRUSTED_PROXIES`（逗号分隔 IP/CIDR）。Webhook 私网访问默认关闭（`MAILHUB_WEBHOOK_ALLOW_PRIVATE=false`），仅在明确投递至受信任本地/内网 Webhook 时显式开启 `MAILHUB_WEBHOOK_ALLOW_PRIVATE=true`；云主机元数据地址（含 `169.254.169.254`、`100.100.100.200`、`fd00:ec2::254`）与链路本地地址始终永久封禁。停用同步仅暂停后台 IMAP 同步，Webhook 工作者仍会启动，手动操作也可能访问网络。离线演练需要独立的出站限制。
 
 主密钥保护账号凭据。邮件原件、索引、草稿、导入报告、诊断信息和备份都可能含敏感内容。使用独立低权限账户、私有目录和加密卷，限制日志及备份访问。不要把密码、会话、授权链接或令牌写入命令行、截图或问题单。使用最小范围的 MCP 令牌，明确标记工作账号，逐项审查 Webhook 订阅。发现泄露时隔离实例并撤销受影响的会话和上游凭据，保留恢复所需的主密钥。
 

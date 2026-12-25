@@ -50,26 +50,27 @@ type AttachmentMeta struct {
 
 // ParsedMessage holds extracted metadata, bodies, and non-fatal parse warnings for an RFC 5322 email.
 type ParsedMessage struct {
-	MessageID    string
-	InReplyTo    string
-	References   []string
-	DeliveredTo  string
-	XOriginalTo  string
-	EnvelopeTo   string
-	From         []Address
-	FromText     string
-	To           []Address
-	ToText       string
-	CC           []Address
-	BCC          []Address
-	Subject      string
-	DateUTC      time.Time
-	HasDate      bool
-	TextBody     string
-	HTMLBody     string
-	Snippet      string
-	Attachments  []AttachmentMeta
-	ParseWarning string
+	MessageID               string
+	InReplyTo               string
+	References              []string
+	DeliveredTo             string
+	XOriginalTo             string
+	EnvelopeTo              string
+	From                    []Address
+	FromText                string
+	To                      []Address
+	ToText                  string
+	CC                      []Address
+	BCC                     []Address
+	Subject                 string
+	DateUTC                 time.Time
+	HasDate                 bool
+	TextBody                string
+	TextBodyDerivedFromHTML bool
+	HTMLBody                string
+	Snippet                 string
+	Attachments             []AttachmentMeta
+	ParseWarning            string
 }
 
 // FormatAddressesJSON serializes an address slice to compact JSON ("[]" when empty).
@@ -433,10 +434,14 @@ func fallbackParseFromBytes(raw []byte, res *ParsedMessage, addWarn func(string)
 }
 
 func finalizeParsedMessage(res *ParsedMessage, warnings []string) {
+	if res.TextBody == "" && res.HTMLBody != "" {
+		res.TextBody = HTMLToIndexedPlainText(res.HTMLBody, MaxIndexedHTMLTextBytes)
+		if res.TextBody != "" {
+			res.TextBodyDerivedFromHTML = true
+		}
+	}
 	if res.TextBody != "" {
 		res.Snippet = buildSnippet(res.TextBody, 240)
-	} else if res.HTMLBody != "" {
-		res.Snippet = buildSnippet(stripHTMLTags(res.HTMLBody), 240)
 	}
 	if len(warnings) > 0 {
 		res.ParseWarning = strings.Join(warnings, "; ")
@@ -683,18 +688,6 @@ func parseFlexibleDate(raw string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
-}
-
-var blockTagRegex = regexp.MustCompile(`(?i)</?(?:p|div|br|li|tr|td|th|h[1-6]|section|article|header|footer|blockquote|hr)\b[^>]*>`)
-var htmlTagRegex = regexp.MustCompile(`<[^>]*>`)
-var styleScriptRegex = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
-
-func stripHTMLTags(htmlStr string) string {
-	s := styleScriptRegex.ReplaceAllString(htmlStr, " ")
-	s = blockTagRegex.ReplaceAllString(s, " ")
-	s = htmlTagRegex.ReplaceAllString(s, "")
-	s = strings.NewReplacer("&nbsp;", " ", "&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", `"`).Replace(s)
-	return s
 }
 
 func buildSnippet(s string, maxRunes int) string {

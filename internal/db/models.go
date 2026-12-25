@@ -181,6 +181,7 @@ type Message struct {
 	Subject                  string
 	Snippet                  string
 	TextBody                 string
+	TextBodyDerived          bool
 	HTMLBody                 string
 	DateUTC                  time.Time
 	ReceivedAt               time.Time
@@ -488,4 +489,14 @@ type DateReparseCandidate struct {
 	RawSize        int64
 	DateUTCRaw     string
 	ParseWarning   string
+}
+
+// FTSBackfillCandidate holds the fields required to verify an archived .eml and backfill
+// searchable plain text for historical HTML-only messages.
+type FTSBackfillCandidate struct {
+	ID             string
+	ArchiveRelPath string
+	ContentSHA256  string
+	RawSize        int64
+	Snippet        string
 }

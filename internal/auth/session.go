@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -36,12 +37,13 @@ type SessionClaims struct {
 
 // SessionManager issues and verifies HMAC-SHA256 signed session cookies.
 type SessionManager struct {
-	validate    func(*SessionClaims) bool
-	secret      []byte
-	cookieName  string
-	ttl         time.Duration
-	forceSecure bool
-	now         func() time.Time
+	validate       func(*SessionClaims) bool
+	secret         []byte
+	cookieName     string
+	ttl            time.Duration
+	forceSecure    bool
+	trustedProxies []netip.Prefix
+	now            func() time.Time
 }
 
 // SessionOption customizes a SessionManager.
@@ -65,6 +67,14 @@ func WithSessionTTL(ttl time.Duration) SessionOption {
 
 func WithForceSecureCookie(force bool) SessionOption {
 	return func(m *SessionManager) { m.forceSecure = force }
+}
+
+func WithTrustedProxies(prefixes []netip.Prefix) SessionOption {
+	return func(m *SessionManager) {
+		if len(prefixes) > 0 {
+			m.trustedProxies = append([]netip.Prefix(nil), prefixes...)
+		}
+	}
 }
 
 func WithSessionClock(fn func() time.Time) SessionOption {
@@ -206,7 +216,7 @@ func (m *SessionManager) setCookie(w http.ResponseWriter, r *http.Request, token
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   IsHTTPSRequest(r) || m.forceSecure,
+		Secure:   IsHTTPSRequestFrom(r, m.trustedProxies...) || m.forceSecure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   maxAge,
 	})
@@ -219,7 +229,7 @@ func (m *SessionManager) ClearCookie(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   IsHTTPSRequest(r) || m.forceSecure,
+		Secure:   IsHTTPSRequestFrom(r, m.trustedProxies...) || m.forceSecure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0).UTC(),
@@ -242,13 +252,22 @@ func (m *SessionManager) computeMAC(payloadEnc string) []byte {
 	return mac.Sum(nil)
 }
 
-// IsHTTPSRequest reports whether r arrived over direct TLS or via an HTTPS reverse proxy.
+// IsHTTPSRequest reports whether r arrived over direct TLS or via a trusted loopback HTTPS reverse proxy.
 func IsHTTPSRequest(r *http.Request) bool {
+	return IsHTTPSRequestFrom(r)
+}
+
+// IsHTTPSRequestFrom reports whether r arrived over direct TLS or via a trusted HTTPS reverse proxy.
+// X-Forwarded-Proto is honored only when r.RemoteAddr is loopback or listed in trusted.
+func IsHTTPSRequestFrom(r *http.Request, trusted ...netip.Prefix) bool {
 	if r == nil {
 		return false
 	}
 	if r.TLS != nil {
 		return true
+	}
+	if !IsTrustedProxy(r, trusted...) {
+		return false
 	}
 	xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 	if xfp != "" {

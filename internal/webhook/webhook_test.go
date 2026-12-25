@@ -71,7 +71,12 @@ func setupWebhookTestEnv(t *testing.T) (*db.Store, *storage.Manager, *crypto.Cip
 	return store, mgr, cipher, eng, clk
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 func TestSSRFPolicyAndRedirectBlocking(t *testing.T) {
+	if DefaultSSRFPolicy().AllowPrivateNetworks {
+		t.Fatal("DefaultSSRFPolicy must disable private network delivery by default")
+	}
 	homelabPolicy := SSRFPolicy{AllowPrivateNetworks: true}
 	strictPolicy := SSRFPolicy{AllowPrivateNetworks: false}
 
@@ -83,6 +88,8 @@ func TestSSRFPolicyAndRedirectBlocking(t *testing.T) {
 		"ftp://example.com/file",
 		"http://" + url.UserPassword("demo", "synthetic").String() + "@example.com/hook",
 		"http://169.254.169.254/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"https://100.100.100.200/latest/meta-data/",
 		"https://169.254.0.1/imds",
 		"http://metadata.google.internal/computeMetadata/v1/",
 		"http://metadata.goog/computeMetadata/v1/",
@@ -174,7 +181,7 @@ func TestSSRFPolicyAndRedirectBlocking(t *testing.T) {
 		t.Fatalf("CreateWebhookSubscription: %v", err)
 	}
 
-	w := NewWorker(store, cipher, Config{Clock: clk.Now})
+	w := NewWorker(store, cipher, Config{Clock: clk.Now, AllowPrivateNetworks: boolPtr(true)})
 	del, err := w.SendTestEvent(ctx, sub.ID)
 	if err != nil {
 		t.Fatalf("SendTestEvent: %v", err)
@@ -321,7 +328,7 @@ func TestWebhookDeliveryHMACSignatureWorkRedactionAndFilters(t *testing.T) {
 		t.Fatalf("CopyToFolder Collect: %v", err)
 	}
 
-	worker := NewWorker(store, cipher, Config{Clock: clk.Now})
+	worker := NewWorker(store, cipher, Config{Clock: clk.Now, AllowPrivateNetworks: boolPtr(true)})
 	rep, err := worker.ProcessDue(ctx, 50)
 	if err != nil {
 		t.Fatalf("ProcessDue: %v", err)
@@ -457,7 +464,7 @@ func TestWebhookExponentialBackoffDeadLetterAndReplay(t *testing.T) {
 		t.Fatalf("IngestLocal: %v", err)
 	}
 
-	worker := NewWorker(store, cipher, Config{Clock: clk.Now})
+	worker := NewWorker(store, cipher, Config{Clock: clk.Now, AllowPrivateNetworks: boolPtr(true)})
 	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventMailReceived)
 	if err != nil || len(deliveries) != 1 {
 		t.Fatalf("expected 1 queued delivery, got %d err=%v", len(deliveries), err)
@@ -575,7 +582,7 @@ func TestWebhookWorkerBackgroundTriggerAndGracefulStop(t *testing.T) {
 		t.Fatalf("CreateWebhookSubscription: %v", err)
 	}
 
-	worker := NewWorker(store, cipher, Config{PollInterval: 5 * time.Second})
+	worker := NewWorker(store, cipher, Config{PollInterval: 5 * time.Second, AllowPrivateNetworks: boolPtr(true)})
 	worker.Start(ctx)
 	t.Cleanup(worker.Stop)
 
@@ -739,7 +746,7 @@ func TestWebhookPreSignPolicyReenforcementLegacyBacklogAndReplay(t *testing.T) {
 		}
 	}
 
-	worker := NewWorker(store, cipher, Config{Clock: clk.Now, MaxRetries: newIntPtr(0)})
+	worker := NewWorker(store, cipher, Config{Clock: clk.Now, MaxRetries: newIntPtr(0), AllowPrivateNetworks: boolPtr(true)})
 	rep, err := worker.ProcessDue(ctx, 20)
 	if err != nil {
 		t.Fatalf("ProcessDue backlog: %v", err)

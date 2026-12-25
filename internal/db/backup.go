@@ -37,6 +37,7 @@ type BackupOptions struct {
 	Overwrite  bool
 	DataDir    string
 	OutputPath string
+	OutputDir  string
 	Keep       int
 	Now        func() time.Time
 }
@@ -155,7 +156,13 @@ func BackupDatabase(ctx context.Context, opts BackupOptions) (*BackupResult, err
 		return nil, err
 	}
 
-	managed := strings.TrimSpace(opts.OutputPath) == ""
+	hasOutputPath := strings.TrimSpace(opts.OutputPath) != ""
+	hasOutputDir := strings.TrimSpace(opts.OutputDir) != ""
+	if hasOutputPath && hasOutputDir {
+		return nil, fmt.Errorf("%w: cannot specify both output path and output directory", ErrUnsafeBackupPath)
+	}
+
+	managed := !hasOutputPath
 	keep := opts.Keep
 	if managed {
 		if keep <= 0 {
@@ -165,9 +172,17 @@ func BackupDatabase(ctx context.Context, opts BackupOptions) (*BackupResult, err
 
 	var finalPath, targetDir string
 	if managed {
-		snapshotsDir, err := ensureSnapshotsDir(absDataDir)
-		if err != nil {
-			return nil, err
+		var snapshotsDir string
+		if hasOutputDir {
+			snapshotsDir, err = resolveSafeOutputDir(absDataDir, srcDBPath, opts.OutputDir)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			snapshotsDir, err = ensureSnapshotsDir(absDataDir)
+			if err != nil {
+				return nil, err
+			}
 		}
 		targetDir = snapshotsDir
 		finalPath, err = nextManagedSnapshotPath(snapshotsDir, nowFn().UTC())
@@ -258,6 +273,10 @@ func BackupDatabase(ctx context.Context, opts BackupOptions) (*BackupResult, err
 			return nil, fmt.Errorf("prune old snapshots: %w", err)
 		}
 	}
+
+	// Best-effort WAL truncate checkpoint after verified snapshot publication so -wal
+	// does not remain bloated indefinitely on disk.
+	_, _ = CheckpointTruncatePath(ctx, srcDBPath)
 
 	return &BackupResult{
 		SnapshotPath: finalPath,
@@ -421,6 +440,63 @@ func nextManagedSnapshotPath(snapshotsDir string, nowUTC time.Time) (string, err
 		}
 	}
 	return "", fmt.Errorf("too many snapshots created in the same second %s", ts)
+}
+
+func resolveSafeOutputDir(absDataDir, srcDBPath, rawDir string) (string, error) {
+	raw := strings.TrimSpace(rawDir)
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: empty or NUL output dir", ErrUnsafeBackupPath)
+	}
+	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: path traversal segment '..' rejected in %q", ErrUnsafeBackupPath, rawDir)
+		}
+	}
+
+	absDir, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("resolve output dir: %w", err)
+	}
+
+	if fi, err := os.Lstat(absDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: output dir %q is a symlink", ErrUnsafeBackupPath, rawDir)
+		}
+		if !fi.IsDir() {
+			return "", fmt.Errorf("%w: output dir %q is not a directory", ErrUnsafeBackupPath, rawDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("lstat output dir %q: %w", rawDir, err)
+	}
+
+	if err := verifyResolvedDirNotProtected(absDataDir, srcDBPath, absDir); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(absDir, 0o750); err != nil {
+		return "", fmt.Errorf("create output dir: %w", err)
+	}
+	if fi, err := os.Lstat(absDir); err != nil {
+		return "", fmt.Errorf("lstat created output dir %q: %w", rawDir, err)
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return "", fmt.Errorf("%w: output dir %q must be a regular directory", ErrUnsafeBackupPath, rawDir)
+	}
+	if err := verifyResolvedDirNotProtected(absDataDir, srcDBPath, absDir); err != nil {
+		return "", err
+	}
+	return absDir, nil
+}
+
+func verifyResolvedDirNotProtected(absDataDir, srcDBPath, absDir string) error {
+	if err := verifyResolvedTargetNotProtected(absDataDir, srcDBPath, absDir); err != nil {
+		return err
+	}
+	canonDataDir := canonicalizeBestEffort(absDataDir)
+	canonDir := canonicalizeBestEffort(absDir)
+	canonDBDir := filepath.Join(canonDataDir, "db")
+	if canonDir == canonDataDir || canonDir == canonDBDir {
+		return fmt.Errorf("%w: output dir %q must not be data-dir or db root directly", ErrUnsafeBackupPath, absDir)
+	}
+	return nil
 }
 
 func resolveSafeOutputPath(absDataDir, srcDBPath, rawOutput string) (string, error) {

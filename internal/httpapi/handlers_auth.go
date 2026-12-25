@@ -23,7 +23,7 @@ type loginRequest struct {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ip := auth.ClientIP(r)
+	ip := auth.ClientIPFrom(r, s.cfg.TrustedProxies...)
 	if allowed, retryAfter := s.limiter.Allow(ip); !allowed {
 		secs := int(retryAfter.Round(time.Second).Seconds())
 		if secs < 1 {
@@ -41,7 +41,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	form := r.URL.Path == "/oauth/authorize" || r.URL.Path == "/client-web/devices" || r.URL.Path == "/client-web/send"
 	if form {
 		r.Body = http.MaxBytesReader(w, r.Body, 16384)
-		if r.ParseForm() != nil || len(r.PostForm) != 3 || r.Header.Get("Origin") == "" || !auth.CheckCSRF(r, nil) {
+		if r.ParseForm() != nil || len(r.PostForm) != 3 || r.Header.Get("Origin") == "" || !auth.CheckCSRFWithProxies(r, nil, s.cfg.TrustedProxies) {
 			writeError(w, 403, "invalid login")
 			return
 		}

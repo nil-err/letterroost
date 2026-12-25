@@ -42,14 +42,28 @@ func TestWebhookManagementRESTAPIAndReplay(t *testing.T) {
 	}))
 	defer receiver.Close()
 
-	// 1) SSRF rejection on cloud metadata URL & non-HTTP scheme.
-	for _, badURL := range []string{"http://169.254.169.254/latest/meta-data", "file:///etc/passwd"} {
+	// 1) SSRF rejection on cloud metadata URL (AWS & Alibaba Cloud IMDS) & non-HTTP scheme.
+	for _, badURL := range []string{"http://169.254.169.254/latest/meta-data", "http://100.100.100.200/latest/meta-data", "file:///etc/passwd"} {
 		resp, _ := doJSON(t, client, http.MethodPost, h.server.URL+"/api/webhooks", map[string]any{
 			"name": "Bad Hook",
 			"url":  badURL,
 		}, h.server.URL)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("expected 400 for blocked url %q, got %d", badURL, resp.StatusCode)
+		}
+	}
+
+	// Verify strict default policy (AllowPrivateNetworks=false) rejects private/loopback targets via API.
+	allowPrivFalse := false
+	strictH := newTestAPIHarnessWithWebhookConfig(t, nil, webhook.Config{AllowPrivateNetworks: &allowPrivFalse})
+	strictClient := newAuthedClient(t, strictH)
+	for _, privURL := range []string{"http://127.0.0.1:8080/hook", "http://192.168.1.5/hook", "http://100.100.100.200/latest/meta-data"} {
+		resp, _ := doJSON(t, strictClient, http.MethodPost, strictH.server.URL+"/api/webhooks", map[string]any{
+			"name": "Strict Blocked",
+			"url":  privURL,
+		}, strictH.server.URL)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected strict default policy to reject %q with 400, got %d", privURL, resp.StatusCode)
 		}
 	}
 

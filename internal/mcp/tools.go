@@ -24,7 +24,6 @@ import (
 	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
-	xhtml "golang.org/x/net/html"
 )
 
 const (
@@ -1238,9 +1237,11 @@ func (s *Server) toolGetMessage(ctx context.Context, tc *TokenContext, rawArgs j
 	folders, _ := db.ListFoldersForMessage(ctx, s.store.DB(), msg.ID)
 	threadMsgs, _ := db.ListMessagesByThread(ctx, s.store.DB(), msg.ThreadID)
 
-	plainBody := strings.TrimSpace(msg.TextBody)
-	if plainBody == "" && strings.TrimSpace(msg.HTMLBody) != "" {
-		plainBody = stripHTMLToPlainText(msg.HTMLBody)
+	var plainBody string
+	if (msg.TextBodyDerived || strings.TrimSpace(msg.TextBody) == "") && strings.TrimSpace(msg.HTMLBody) != "" {
+		plainBody = mimeparse.HTMLToPlainText(msg.HTMLBody)
+	} else {
+		plainBody = strings.TrimSpace(msg.TextBody)
 	}
 	truncated := false
 	if utf8.RuneCountInString(plainBody) > maxChars {
@@ -2813,66 +2814,4 @@ func isTextAttachment(contentType, filename string) bool {
 		}
 	}
 	return false
-}
-
-func stripHTMLToPlainText(rawHTML string) string {
-	if strings.TrimSpace(rawHTML) == "" {
-		return ""
-	}
-	z := xhtml.NewTokenizer(strings.NewReader(rawHTML))
-	var b strings.Builder
-	skipDepth := 0
-	for {
-		tt := z.Next()
-		switch tt {
-		case xhtml.ErrorToken:
-			lines := strings.Split(b.String(), "\n")
-			cleaned := make([]string, 0, len(lines))
-			prevBlank := false
-			for _, line := range lines {
-				l := strings.TrimSpace(line)
-				if l == "" {
-					if !prevBlank && len(cleaned) > 0 {
-						cleaned = append(cleaned, "")
-						prevBlank = true
-					}
-					continue
-				}
-				cleaned = append(cleaned, l)
-				prevBlank = false
-			}
-			return strings.TrimSpace(strings.Join(cleaned, "\n"))
-		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
-			nameBytes, _ := z.TagName()
-			tag := strings.ToLower(string(nameBytes))
-			switch tag {
-			case "script", "style", "head", "noscript", "title", "template":
-				if tt == xhtml.StartTagToken {
-					skipDepth++
-				}
-				continue
-			case "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote":
-				if skipDepth == 0 {
-					b.WriteByte('\n')
-				}
-			}
-		case xhtml.EndTagToken:
-			nameBytes, _ := z.TagName()
-			tag := strings.ToLower(string(nameBytes))
-			switch tag {
-			case "script", "style", "head", "noscript", "title", "template":
-				if skipDepth > 0 {
-					skipDepth--
-				}
-			case "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote":
-				if skipDepth == 0 {
-					b.WriteByte('\n')
-				}
-			}
-		case xhtml.TextToken:
-			if skipDepth == 0 {
-				b.WriteString(strings.ReplaceAll(z.Token().Data, "\u00a0", " "))
-			}
-		}
-	}
 }

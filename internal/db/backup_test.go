@@ -315,3 +315,136 @@ func TestVerifySnapshotReadOnlyRejectsCorruptAndWALFiles(t *testing.T) {
 		t.Fatal("expected VerifySnapshotReadOnly to fail on corrupted SQLite file")
 	}
 }
+
+func TestJournalSizeLimitAndCheckpointTruncate(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, acc := seedBackupTestStore(t, dataDir)
+	defer store.Close()
+
+	var limit int64
+	if err := store.DB().QueryRowContext(ctx, `PRAGMA journal_size_limit`).Scan(&limit); err != nil {
+		t.Fatalf("read journal_size_limit: %v", err)
+	}
+	if limit != DefaultJournalSizeLimitBytes {
+		t.Fatalf("journal_size_limit = %d, want %d", limit, DefaultJournalSizeLimitBytes)
+	}
+
+	// Write enough payload to grow -wal visibly before checkpointing.
+	payload := strings.Repeat("WAL-GROWTH-PAYLOAD-", 1024)
+	for i := 0; i < 20; i++ {
+		raw := fmt.Sprintf("wal-msg-%d-%s", i, payload)
+		sum := sha256.Sum256([]byte(raw))
+		if err := InsertMessage(ctx, store.DB(), &Message{
+			AccountID:      acc.ID,
+			Subject:        fmt.Sprintf("WAL Msg %d", i),
+			TextBody:       payload,
+			DateUTC:        time.Date(2026, 12, 25, 1, i, 0, 0, time.UTC),
+			ReceivedAt:     time.Date(2026, 12, 25, 1, i, 0, 0, time.UTC),
+			ArchiveRelPath: fmt.Sprintf("archive/QQMail/2026/2026-12/wal_%d.eml", i),
+			ContentSHA256:  hex.EncodeToString(sum[:]),
+			RawSize:        int64(len(raw)),
+			State:          StateArchivedLocal,
+			InboxActive:    true,
+		}); err != nil {
+			t.Fatalf("InsertMessage wal %d: %v", i, err)
+		}
+	}
+
+	walPath := filepath.Join(dataDir, "db", "mailhub.sqlite-wal")
+	fiBefore, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("stat wal before checkpoint: %v", err)
+	}
+	if fiBefore.Size() == 0 {
+		t.Fatalf("expected non-empty -wal before checkpoint")
+	}
+
+	res, err := store.CheckpointTruncate(ctx)
+	if err != nil {
+		t.Fatalf("CheckpointTruncate: %v", err)
+	}
+	if res.Busy != 0 {
+		t.Fatalf("expected non-busy checkpoint, got %+v", res)
+	}
+
+	fiAfter, err := os.Stat(walPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat wal after checkpoint: %v", err)
+	}
+	if err == nil && fiAfter.Size() != 0 {
+		t.Fatalf("expected -wal truncated to 0 bytes, got %d", fiAfter.Size())
+	}
+}
+
+func TestBackupDatabaseExternalOutputDirAndKeepOne(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, _ := seedBackupTestStore(t, dataDir)
+	defer store.Close()
+
+	externalDir := filepath.Join(t.TempDir(), "off-hot-disk", "snapshots")
+	t0 := time.Date(2026, 12, 25, 2, 0, 0, 0, time.UTC)
+
+	var lastSnap string
+	for i := 0; i < 3; i++ {
+		ts := t0.Add(time.Duration(i) * time.Minute)
+		res, err := BackupDatabase(ctx, BackupOptions{
+			DataDir:   dataDir,
+			OutputDir: externalDir,
+			Keep:      1,
+			Now:       func() time.Time { return ts },
+		})
+		if err != nil {
+			t.Fatalf("BackupDatabase external #%d: %v", i, err)
+		}
+		if filepath.Dir(res.SnapshotPath) != externalDir {
+			t.Fatalf("expected snapshot in %q, got %q", externalDir, res.SnapshotPath)
+		}
+		if err := VerifySnapshotReadOnly(ctx, res.SnapshotPath); err != nil {
+			t.Fatalf("VerifySnapshotReadOnly #%d: %v", i, err)
+		}
+		lastSnap = res.SnapshotPath
+	}
+
+	entries, err := os.ReadDir(externalDir)
+	if err != nil {
+		t.Fatalf("ReadDir externalDir: %v", err)
+	}
+	if len(entries) != 1 || filepath.Join(externalDir, entries[0].Name()) != lastSnap {
+		t.Fatalf("expected exactly 1 retained snapshot (%q), got %d entries", lastSnap, len(entries))
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "db", "snapshots")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected default db/snapshots not created when OutputDir is set, stat err=%v", err)
+	}
+
+	// Post-backup WAL checkpoint should have truncated -wal to 0 bytes.
+	walPath := filepath.Join(dataDir, "db", "mailhub.sqlite-wal")
+	if fi, err := os.Stat(walPath); err == nil && fi.Size() != 0 {
+		t.Fatalf("expected post-backup WAL truncated to 0 bytes, got %d", fi.Size())
+	}
+
+	// Reject unsafe OutputDir values and mutually exclusive OutputPath+OutputDir.
+	symlinkDir := filepath.Join(t.TempDir(), "sym-out")
+	if err := os.Symlink(externalDir, symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, badDir := range []string{
+		"../escape-dir",
+		dataDir,
+		filepath.Join(dataDir, "db"),
+		filepath.Join(dataDir, "archive"),
+		symlinkDir,
+	} {
+		if _, err := BackupDatabase(ctx, BackupOptions{DataDir: dataDir, OutputDir: badDir, Keep: 1}); !errors.Is(err, ErrUnsafeBackupPath) {
+			t.Errorf("expected ErrUnsafeBackupPath for OutputDir=%q, got %v", badDir, err)
+		}
+	}
+	if _, err := BackupDatabase(ctx, BackupOptions{
+		DataDir:    dataDir,
+		OutputPath: filepath.Join(t.TempDir(), "one.sqlite"),
+		OutputDir:  externalDir,
+	}); !errors.Is(err, ErrUnsafeBackupPath) {
+		t.Fatalf("expected ErrUnsafeBackupPath when both OutputPath and OutputDir are set, got %v", err)
+	}
+}

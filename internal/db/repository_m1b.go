@@ -82,6 +82,28 @@ WHERE id = ?`,
 	return nil
 }
 
+// UpdateAccountSyncCursor atomically advances IMAP UID cursors and last_sync_at without
+// altering sync_status or last_error (preserving auth_error state across partial progress).
+func UpdateAccountSyncCursor(ctx context.Context, q DBTX, id string, uidValidity, lastUID, sentUIDValidity, sentLastUID int64, lastSyncAt *time.Time) error {
+	res, err := q.ExecContext(ctx, `
+UPDATE accounts
+SET uidvalidity = ?, last_uid = ?, sent_uidvalidity = ?, sent_last_uid = ?,
+    last_sync_at = ?, updated_at = ?
+WHERE id = ?`,
+		uidValidity, lastUID, sentUIDValidity, sentLastUID,
+		nullableTimeString(lastSyncAt), FormatTime(time.Now()),
+		id,
+	)
+	if err != nil {
+		return fmt.Errorf("update account sync cursor %q: %w", id, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // UpdateAccountStatus atomically updates sync_status and last_error without touching credentials or UID cursors.
 func UpdateAccountStatus(ctx context.Context, q DBTX, id, status, lastError string) error {
 	res, err := q.ExecContext(ctx, `
@@ -214,7 +236,7 @@ func ListMessagesByThread(ctx context.Context, q DBTX, threadID string) ([]*Mess
 		return nil, nil
 	}
 	rows, err := q.QueryContext(ctx, `
-SELECT `+messageSelectCols+`
+SELECT `+messageSummarySelectCols+`
 FROM messages m
 WHERE m.thread_id = ?
 ORDER BY m.date_utc ASC, m.id ASC`, threadID)
@@ -225,7 +247,7 @@ ORDER BY m.date_utc ASC, m.id ASC`, threadID)
 
 	var out []*Message
 	for rows.Next() {
-		m, err := scanMessage(rows)
+		m, err := scanMessageSummary(rows)
 		if err != nil {
 			return nil, err
 		}

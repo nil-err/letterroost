@@ -49,8 +49,7 @@ struct MailReader: View {
             }
         }
         .sheet(item: $draft, onDismiss: { Task { await store.load() } }) { seed in
-            NativeCompose(session: store.session, accountID: seed.account, to: seed.to,
-                          subject: seed.subject, bodyText: seed.body)
+            NativeCompose(session: store.session, seed: seed)
         }
         .fileExporter(isPresented: $saving, document: export, contentType: .data, defaultFilename: fileName) { result in
             export = nil
@@ -266,9 +265,21 @@ struct MailReader: View {
             let path = mail.path + "/compose-context?mode=" + (forward ? "forward" : "reply")
             let context = try await store.session.mailGet(MailReply.self, path)
             guard context.accountId == mail.accountId else { throw URLError(.badServerResponse) }
-            draft = MailDraftSeed(account: context.accountId,
-                                  to: forward ? "" : (context.to ?? []).map(\.address).joined(separator: ", "),
-                                  subject: context.subject, body: context.textBody)
+            draft = MailDraftSeed(
+                account: context.accountId,
+                mode: context.mode ?? (forward ? "forward" : "reply"),
+                from: context.suggestedFrom?.address ?? "",
+                fromName: context.suggestedFrom?.displayName ?? "",
+                replyTo: context.suggestedFrom?.replyTo ?? "",
+                to: forward ? "" : (context.to ?? []).map(\.formatted).joined(separator: ", "),
+                cc: forward ? "" : (context.cc ?? []).map(\.formatted).joined(separator: ", "),
+                subject: context.subject,
+                body: context.textBody,
+                inReplyTo: forward ? "" : (context.inReplyTo ?? ""),
+                references: forward ? [] : (context.references ?? []),
+                replyToMessageId: forward ? "" : (context.replyToMessageId ?? ""),
+                forwardSourceMessageId: forward ? (context.forwardSourceMessageId ?? mail.id) : ""
+            )
         }
     }
 

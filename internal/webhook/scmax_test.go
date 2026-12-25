@@ -177,7 +177,8 @@ func TestSCMaxOutboxRetryAndPolicyReplay(t *testing.T) {
 	}))
 	defer receiver.Close()
 	worker := NewWorker(store, cipher, Config{
-		Clock: clock.Now, HTTPClient: receiver.Client(), SCMaxEndpointBuilder: func(uid string) string {
+		AllowPrivateNetworks: boolPtr(true),
+		Clock:                clock.Now, HTTPClient: receiver.Client(), SCMaxEndpointBuilder: func(uid string) string {
 			if uid != "12345" {
 				t.Errorf("incorrect SendKey UID: %q", uid)
 			}

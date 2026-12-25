@@ -78,11 +78,13 @@ type serveOptions struct {
 	SessionSecret                string
 	AdminTOTPSecret              string
 	PublicBaseURL                string
+	TrustedProxies               string
 	GoogleClientID               string
 	GoogleClientSecret           string
 	MicrosoftClientID            string
 	MicrosoftClientSecret        string
 	SyncPollInterval             time.Duration
+	WALCheckpointInterval        time.Duration
 	DisableSync                  bool
 	ClientLab                    bool
 	PersonalAccount, PersonalDir string
@@ -90,11 +92,19 @@ type serveOptions struct {
 	WebhookAllowPrivate          bool
 }
 
+const defaultWALCheckpointInterval = 6 * time.Hour
+
 func loadServeOptionsFromEnv() serveOptions {
 	poll := imapsync.DefaultPollInterval
 	if raw := strings.TrimSpace(os.Getenv("MAILHUB_SYNC_POLL_INTERVAL")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 			poll = d
+		}
+	}
+	walInterval := defaultWALCheckpointInterval
+	if raw := strings.TrimSpace(os.Getenv("MAILHUB_WAL_CHECKPOINT_INTERVAL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			walInterval = d
 		}
 	}
 	listen := strings.TrimSpace(os.Getenv("MAILHUB_LISTEN_ADDR"))
@@ -107,7 +117,7 @@ func loadServeOptionsFromEnv() serveOptions {
 	}
 	disableSync := strings.EqualFold(strings.TrimSpace(os.Getenv("MAILHUB_DISABLE_SYNC")), "true") ||
 		strings.TrimSpace(os.Getenv("MAILHUB_DISABLE_SYNC")) == "1"
-	webhookAllowPrivate := true
+	webhookAllowPrivate := false
 	if raw := strings.TrimSpace(os.Getenv("MAILHUB_WEBHOOK_ALLOW_PRIVATE")); raw != "" {
 		webhookAllowPrivate = strings.EqualFold(raw, "true") || raw == "1"
 	}
@@ -121,11 +131,13 @@ func loadServeOptionsFromEnv() serveOptions {
 		SessionSecret:         strings.TrimSpace(os.Getenv("MAILHUB_SESSION_SECRET")),
 		AdminTOTPSecret:       strings.TrimSpace(os.Getenv("MAILHUB_ADMIN_TOTP_SECRET")),
 		PublicBaseURL:         strings.TrimSpace(os.Getenv("MAILHUB_PUBLIC_BASE_URL")),
+		TrustedProxies:        strings.TrimSpace(os.Getenv("MAILHUB_TRUSTED_PROXIES")),
 		GoogleClientID:        strings.TrimSpace(os.Getenv("MAILHUB_GOOGLE_CLIENT_ID")),
 		GoogleClientSecret:    strings.TrimSpace(os.Getenv("MAILHUB_GOOGLE_CLIENT_SECRET")),
 		MicrosoftClientID:     strings.TrimSpace(os.Getenv("MAILHUB_MICROSOFT_CLIENT_ID")),
 		MicrosoftClientSecret: strings.TrimSpace(os.Getenv("MAILHUB_MICROSOFT_CLIENT_SECRET")),
 		SyncPollInterval:      poll,
+		WALCheckpointInterval: walInterval,
 		DisableSync:           disableSync,
 		WebhookAllowPrivate:   webhookAllowPrivate,
 	}
@@ -211,16 +223,25 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 		sessionSecret = mac.Sum(nil)
 	}
 
-	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	trustedProxies, err := auth.ParseTrustedProxies(opts.TrustedProxies)
+	if err != nil {
+		return fmt.Errorf("invalid MAILHUB_TRUSTED_PROXIES: %w", err)
+	}
 
-	sessions, err := auth.NewSessionManager(sessionSecret)
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger.Info("security policy initialized",
+		"webhook_allow_private", opts.WebhookAllowPrivate,
+		"trusted_proxy_cidrs", len(trustedProxies),
+	)
+
+	sessions, err := auth.NewSessionManager(sessionSecret, auth.WithTrustedProxies(trustedProxies))
 	if err != nil {
 		return fmt.Errorf("init session manager: %w", err)
 	}
 	limiter := auth.NewLoginLimiter(auth.DefaultMaxLoginFailures, auth.DefaultLoginWindow, nil)
 	cfg := httpapi.Config{
 		AdminUser: opts.AdminUser, AdminPasswordHash: opts.AdminPasswordHash,
-		AdminTOTPSecret: opts.AdminTOTPSecret, Logger: logger,
+		AdminTOTPSecret: opts.AdminTOTPSecret, TrustedProxies: trustedProxies, Logger: logger,
 	}
 	distFS, err := web.DistFS()
 	if err != nil {
@@ -247,6 +268,43 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 		return fmt.Errorf("open sqlite store: %w", err)
 	}
 	defer store.Close()
+
+	walStopCh := make(chan struct{})
+	walDoneCh := make(chan struct{})
+	walInterval := opts.WALCheckpointInterval
+	if walInterval <= 0 {
+		walInterval = defaultWALCheckpointInterval
+	}
+	go func() {
+		defer close(walDoneCh)
+		ticker := time.NewTicker(walInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-walStopCh:
+				return
+			case <-ticker.C:
+				res, cerr := store.CheckpointTruncate(ctx)
+				if cerr != nil {
+					if !errors.Is(cerr, context.Canceled) {
+						logger.Warn("periodic sqlite wal checkpoint failed", "error_type", fmt.Sprintf("%T", cerr))
+					}
+					continue
+				}
+				logger.Info("periodic sqlite wal checkpoint completed",
+					"busy", res.Busy,
+					"log_frames", res.LogFrames,
+					"checkpointed_frames", res.CheckpointedFrames,
+				)
+			}
+		}
+	}()
+	defer func() {
+		close(walStopCh)
+		<-walDoneCh
+	}()
 
 	// Ensure default Collect folder exists on first start.
 	if _, err := db.EnsureFolder(ctx, store.DB(), "Collect", db.FolderKindCollection); err != nil {

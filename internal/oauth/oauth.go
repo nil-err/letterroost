@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -458,29 +461,30 @@ func (m *Manager) EnsureAccessToken(ctx context.Context, accountID string) (acce
 	}
 
 	if strings.TrimSpace(creds.RefreshToken) == "" {
-		cause := ErrMissingRefreshToken
-		_ = m.recordAuthFailure(ctx, acc, cause.Error(), now)
-		return "", "", fmt.Errorf("%w: %v", ErrRefreshFailed, cause)
+		safeMsg := formatSafeOAuthError(ErrMissingRefreshToken)
+		_ = m.recordAuthFailure(ctx, acc, safeMsg, now)
+		return "", "", fmt.Errorf("%w: %s", ErrRefreshFailed, safeMsg)
 	}
 
 	provider := strings.ToLower(strings.TrimSpace(creds.Provider))
 	if provider == "" {
 		provider, err = ProviderForAccount(acc)
 		if err != nil {
-			_ = m.recordAuthFailure(ctx, acc, err.Error(), now)
-			return "", "", fmt.Errorf("%w: %v", ErrRefreshFailed, err)
+			safeMsg := "oauth_provider_unsupported: OAuth provider could not be determined"
+			_ = m.recordAuthFailure(ctx, acc, safeMsg, now)
+			return "", "", fmt.Errorf("%w: %s", ErrRefreshFailed, safeMsg)
 		}
 	}
 	pcfg, ok := m.providers[provider]
 	if !ok || strings.TrimSpace(pcfg.ClientID) == "" {
-		cause := fmt.Errorf("oauth provider %q not configured", provider)
-		_ = m.recordAuthFailure(ctx, acc, cause.Error(), now)
-		return "", "", fmt.Errorf("%w: %v", ErrRefreshFailed, cause)
+		safeMsg := "oauth_provider_unconfigured: OAuth provider is not configured"
+		_ = m.recordAuthFailure(ctx, acc, safeMsg, now)
+		return "", "", fmt.Errorf("%w: %s", ErrRefreshFailed, safeMsg)
 	}
 
 	tok, err := m.refreshToken(ctx, pcfg, creds.RefreshToken)
 	if err != nil {
-		safeMsg := sanitizeOAuthError(err, pcfg.ClientSecret, creds.RefreshToken)
+		safeMsg := formatSafeOAuthError(err)
 		_ = m.recordAuthFailure(ctx, acc, safeMsg, now)
 		return "", "", fmt.Errorf("%w: %s", ErrRefreshFailed, safeMsg)
 	}
@@ -509,22 +513,46 @@ func (m *Manager) EnsureAccessToken(ctx context.Context, accountID string) (acce
 	if err != nil {
 		return "", "", fmt.Errorf("encrypt refreshed oauth credentials: %w", err)
 	}
-	nextStatus := acc.SyncStatus
-	if nextStatus == "" || nextStatus == "auth_error" {
-		nextStatus = "ok"
-	}
-	if err := db.UpdateAccountCredentials(ctx, m.store.DB(), acc.ID, "", "oauth2", enc, nextStatus, ""); err != nil {
+	// Background token refresh must not clear a persistent IMAP auth_error (or other
+	// non-OAuth sync error); only recover sync_status when the account had no error or
+	// failed specifically during OAuth token refresh.
+	if err := m.store.WithTx(ctx, func(tx *sql.Tx) error {
+		latest, gerr := db.GetAccountByID(ctx, tx, acc.ID)
+		if gerr != nil {
+			return gerr
+		}
+		nextStatus := latest.SyncStatus
+		nextError := latest.LastError
+		if nextStatus == "" {
+			nextStatus = "ok"
+			nextError = ""
+		} else if strings.EqualFold(strings.TrimSpace(nextStatus), "auth_error") && isOAuthErrorReason(latest.LastError) {
+			nextStatus = "ok"
+			nextError = ""
+		}
+		return db.UpdateAccountCredentials(ctx, tx, acc.ID, "", "oauth2", enc, nextStatus, nextError)
+	}); err != nil {
 		return "", "", fmt.Errorf("persist refreshed oauth credentials: %w", err)
 	}
 	return creds.AccessToken, username, nil
 }
 
+func isOAuthErrorReason(lastError string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(lastError))
+	if trimmed == "" {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "oauth_") ||
+		strings.HasPrefix(trimmed, "oauth ") ||
+		strings.Contains(trimmed, "oauth_refresh_failed") ||
+		strings.Contains(trimmed, "oauth_missing_refresh_token") ||
+		strings.Contains(trimmed, "oauth_provider_")
+}
+
 func (m *Manager) recordAuthFailure(ctx context.Context, acc *db.Account, safeReason string, now time.Time) error {
 	return m.store.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := db.UpdateAccountStatus(ctx, tx, acc.ID, "auth_error", safeReason); err != nil {
-			return err
-		}
-		return archive.EnqueueAccountAuthErrorTx(ctx, tx, acc, safeReason, now)
+		_, err := archive.RecordAccountAuthErrorTx(ctx, tx, acc.ID, safeReason, now, archive.DefaultAuthErrorAlertCooldown)
+		return err
 	})
 }
 
@@ -588,13 +616,10 @@ func (m *Manager) postTokenForm(ctx context.Context, tokenURL string, form url.V
 	var tok tokenResponse
 	_ = json.Unmarshal(body, &tok)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || tok.Error != "" {
-		if tok.Error != "" {
-			if tok.ErrorDescription != "" {
-				return nil, fmt.Errorf("oauth error %s: %s (http %d)", tok.Error, tok.ErrorDescription, resp.StatusCode)
-			}
-			return nil, fmt.Errorf("oauth error %s (http %d)", tok.Error, resp.StatusCode)
+		return nil, &oauthTokenEndpointError{
+			code:       normalizeAllowlistedOAuthErrorCode(tok.Error),
+			statusCode: resp.StatusCode,
 		}
-		return nil, fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
 	}
 	if strings.TrimSpace(tok.AccessToken) == "" {
 		return nil, errors.New("token endpoint returned empty access_token")
@@ -703,14 +728,79 @@ func pkceChallengeS256(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-func sanitizeOAuthError(err error, secrets ...string) string {
-	msg := err.Error()
-	for _, s := range secrets {
-		if s != "" {
-			msg = strings.ReplaceAll(msg, s, "[REDACTED]")
-		}
+type oauthTokenEndpointError struct {
+	code       string
+	statusCode int
+}
+
+func (e *oauthTokenEndpointError) Error() string {
+	if e == nil {
+		return "oauth token endpoint error"
 	}
-	return msg
+	if e.code != "" {
+		return fmt.Sprintf("oauth error %s (http %d)", e.code, e.statusCode)
+	}
+	return fmt.Sprintf("token endpoint returned HTTP %d", e.statusCode)
+}
+
+func normalizeAllowlistedOAuthErrorCode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "invalid_grant", "invalid_client", "invalid_request", "unauthorized_client",
+		"access_denied", "invalid_scope", "unsupported_grant_type",
+		"temporarily_unavailable", "server_error",
+		"interaction_required", "login_required", "consent_required":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+// formatSafeOAuthError produces a controlled, fixed-vocabulary error summary that never
+// embeds raw upstream error descriptions, HTTP URLs/userinfo, Basic Auth headers, or JSON secrets.
+func formatSafeOAuthError(err error) string {
+	if err == nil {
+		return "oauth_refresh_failed: OAuth token refresh failed"
+	}
+	if errors.Is(err, ErrMissingRefreshToken) {
+		return "oauth_missing_refresh_token: refresh token is missing; re-authorize account"
+	}
+	var tokErr *oauthTokenEndpointError
+	if errors.As(err, &tokErr) {
+		if tokErr.code != "" {
+			return fmt.Sprintf("oauth_refresh_failed: %s (http %d)", tokErr.code, tokErr.statusCode)
+		}
+		if tokErr.statusCode > 0 {
+			return fmt.Sprintf("oauth_refresh_failed: token endpoint HTTP %d", tokErr.statusCode)
+		}
+		return "oauth_refresh_failed: token endpoint rejected request"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "oauth_refresh_failed: token endpoint timed out"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "oauth_refresh_failed: token endpoint timed out"
+	}
+	var (
+		tlsRecErr    tls.RecordHeaderError
+		tlsAlertErr  tls.AlertError
+		x509Unknown  x509.UnknownAuthorityError
+		x509Hostname x509.HostnameError
+		x509Invalid  x509.CertificateInvalidError
+	)
+	if errors.As(err, &tlsRecErr) || errors.As(err, &tlsAlertErr) ||
+		errors.As(err, &x509Unknown) || errors.As(err, &x509Hostname) || errors.As(err, &x509Invalid) {
+		return "oauth_refresh_failed: TLS verification failed"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "oauth_refresh_failed: token endpoint connection closed"
+	}
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
+		return "oauth_refresh_failed: token endpoint network error"
+	}
+	return "oauth_refresh_failed: OAuth token refresh failed"
 }
 
 // PersonalGoogleToken refreshes in memory only. Never update credentials,

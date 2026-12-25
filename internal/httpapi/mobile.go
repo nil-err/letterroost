@@ -67,12 +67,12 @@ func (m *mobileCodes) redeem(code, verifier, origin string, now time.Time) (auth
 
 // The trusted proxy must overwrite forwarded headers. Bind each grant to
 // one public origin even when the same server accepts multiple Web hosts.
-func mobileOrigin(w http.ResponseWriter, r *http.Request) string {
+func (s *Server) mobileOrigin(w http.ResponseWriter, r *http.Request) string {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
-	u, err := validateHTTPURL(effectiveRequestOrigin(r))
+	u, err := validateHTTPURL(s.effectiveRequestOrigin(r))
 	if err != nil || u.RequestURI() != "/" || u.Fragment != "" {
 		return ""
 	}
@@ -99,7 +99,7 @@ var (
 )
 
 func (s *Server) mobileAuthorize(w http.ResponseWriter, r *http.Request) {
-	origin := mobileOrigin(w, r)
+	origin := s.mobileOrigin(w, r)
 	if origin == "" || r.Method != http.MethodGet {
 		writeError(w, 403, "invalid mobile request")
 		return
@@ -151,7 +151,7 @@ func (s *Server) mobileLogin(w http.ResponseWriter) {
 }
 
 func (s *Server) mobileExchange(w http.ResponseWriter, r *http.Request) {
-	origin := mobileOrigin(w, r)
+	origin := s.mobileOrigin(w, r)
 	if origin == "" {
 		writeError(w, 403, "invalid mobile request")
 		return

@@ -3,6 +3,7 @@ package auth
 import (
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -10,12 +11,19 @@ import (
 // CSRFMiddleware protects state-changing endpoints against Cross-Site Request Forgery
 // using Origin/Referer exact-origin verification and Fetch Metadata / Content-Type checks.
 func CSRFMiddleware(allowedBaseURLs ...string) func(http.Handler) http.Handler {
+	return CSRFMiddlewareWithProxies(nil, allowedBaseURLs...)
+}
+
+// CSRFMiddlewareWithProxies is like CSRFMiddleware and additionally honors X-Forwarded-Host /
+// X-Forwarded-Proto from the explicitly configured trustedProxies (in addition to loopback peers).
+func CSRFMiddlewareWithProxies(trustedProxies []netip.Prefix, allowedBaseURLs ...string) func(http.Handler) http.Handler {
 	extraOrigins := make(map[string]struct{}, len(allowedBaseURLs))
 	for _, raw := range allowedBaseURLs {
 		if origin := normalizeOrigin(raw); origin != "" {
 			extraOrigins[origin] = struct{}{}
 		}
 	}
+	proxies := append([]netip.Prefix(nil), trustedProxies...)
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -25,7 +33,7 @@ func CSRFMiddleware(allowedBaseURLs ...string) func(http.Handler) http.Handler {
 				return
 			}
 
-			if !CheckCSRF(r, extraOrigins) {
+			if !CheckCSRFWithProxies(r, extraOrigins, proxies) {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"error":"csrf validation failed"}`))
@@ -38,7 +46,13 @@ func CSRFMiddleware(allowedBaseURLs ...string) func(http.Handler) http.Handler {
 
 // CheckCSRF evaluates Origin, Referer, Sec-Fetch-Site, and Content-Type for a write request.
 func CheckCSRF(r *http.Request, extraOrigins map[string]struct{}) bool {
-	allowed := requestAllowedOrigins(r, extraOrigins)
+	return CheckCSRFWithProxies(r, extraOrigins, nil)
+}
+
+// CheckCSRFWithProxies evaluates Origin, Referer, Sec-Fetch-Site, and Content-Type for a write request,
+// honoring forwarded proxy headers only from loopback or trustedProxies.
+func CheckCSRFWithProxies(r *http.Request, extraOrigins map[string]struct{}, trustedProxies []netip.Prefix) bool {
+	allowed := requestAllowedOrigins(r, extraOrigins, trustedProxies)
 
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		norm := normalizeOrigin(origin)
@@ -59,10 +73,7 @@ func CheckCSRF(r *http.Request, extraOrigins map[string]struct{}) bool {
 	}
 
 	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
-		if sfs != "same-origin" && sfs != "same-site" {
-			return false
-		}
-		return true
+		return sfs == "same-origin"
 	}
 
 	// No Origin, Referer, or Sec-Fetch-Site: block browser-forgeable simple form media types,
@@ -82,13 +93,13 @@ func CheckCSRF(r *http.Request, extraOrigins map[string]struct{}) bool {
 	return false
 }
 
-func requestAllowedOrigins(r *http.Request, extra map[string]struct{}) map[string]struct{} {
+func requestAllowedOrigins(r *http.Request, extra map[string]struct{}, trustedProxies []netip.Prefix) map[string]struct{} {
 	allowed := make(map[string]struct{}, len(extra)+4)
 	for k := range extra {
 		allowed[k] = struct{}{}
 	}
 	scheme := "http"
-	if IsHTTPSRequest(r) {
+	if IsHTTPSRequestFrom(r, trustedProxies...) {
 		scheme = "https"
 	}
 	addHost := func(h string) {
@@ -101,8 +112,8 @@ func requestAllowedOrigins(r *http.Request, extra map[string]struct{}) map[strin
 		}
 	}
 	addHost(r.Host)
-	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-		addHost(strings.TrimSpace(strings.Split(xfh, ",")[0]))
+	if xfh := TrustedForwardedHost(r, trustedProxies...); xfh != "" {
+		addHost(xfh)
 	}
 	return allowed
 }

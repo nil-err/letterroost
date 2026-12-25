@@ -368,6 +368,7 @@ func (e *Engine) IngestLocal(ctx context.Context, req IngestRequest) (*IngestRes
 		Subject:          parsed.Subject,
 		Snippet:          parsed.Snippet,
 		TextBody:         parsed.TextBody,
+		TextBodyDerived:  parsed.TextBodyDerivedFromHTML,
 		HTMLBody:         parsed.HTMLBody,
 		DateUTC:          dateUTC,
 		ReceivedAt:       now,

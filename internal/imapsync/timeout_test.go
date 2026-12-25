@@ -34,6 +34,7 @@ type mockTLSIMAPConfig struct {
 	capabilities    string // space-separated caps advertised in CAPABILITY response (default: "IMAP4rev1 UIDPLUS MOVE IDLE ID")
 	greetingWithCap bool   // if true, include [CAPABILITY ...] in greeting; default false (mimics QQMail XMIMAP4Server)
 	idReject        bool   // if true, reply NO to ID command
+	idCloseConn     bool   // if true, abruptly close TCP connection when ID command arrives
 	hangStage       string // "", "greeting", "login", "after_login", "id", "select", "select_sent", "search", "search_sent", "list", "fetch", "fetch_mid_literal", "logout"
 	inboxMessages   map[uint32]string
 	sentMessages    map[uint32]string
@@ -304,6 +305,9 @@ func (s *mockTLSIMAPServer) handleConn(conn net.Conn) {
 			s.mu.Unlock()
 			if cfg.hangStage == "id" {
 				s.stallUntilClosed(conn)
+				return
+			}
+			if cfg.idCloseConn {
 				return
 			}
 			if cfg.idReject {
@@ -742,8 +746,31 @@ func TestGoIMAPBestEffortRFC2971ID(t *testing.T) {
 		if len(idLines) != 1 {
 			t.Fatalf("expected 1 RFC 2971 ID command, got %d (%v)", len(idLines), idLines)
 		}
-		if !strings.Contains(idLines[0], `"name" "MailHub"`) || !strings.Contains(idLines[0], `"version" "1.0"`) {
+		if !strings.Contains(idLines[0], `"name" "MailHub"`) ||
+			!strings.Contains(idLines[0], `"version" "1.0"`) ||
+			!strings.Contains(idLines[0], `"vendor" "LetterRoost"`) ||
+			!strings.Contains(idLines[0], `"support-url" "https://github.com/nil-err/letterroost"`) ||
+			!strings.Contains(idLines[0], `"address" "support@example.org"`) {
 			t.Fatalf("unexpected RFC 2971 ID payload: %q", idLines[0])
+		}
+	})
+
+	t.Run("fails_dial_when_server_closes_conn_on_id", func(t *testing.T) {
+		srv := newMockTLSIMAPServer(t, mockTLSIMAPConfig{
+			capabilities: "IMAP4rev1 UIDPLUS IDLE ID",
+			idCloseConn:  true,
+		})
+		d := srv.dialer(500*time.Millisecond, time.Second, 200*time.Millisecond)
+		sess, err := d.Dial(context.Background(), srv.testAccount("NetEase163"), creds)
+		if err == nil {
+			_ = sess.Close()
+			t.Fatal("expected Dial to fail immediately when server closes TCP connection on ID")
+		}
+		if !strings.Contains(err.Error(), "imap ID failed") {
+			t.Fatalf("expected imap ID failed error, got %v", err)
+		}
+		if got := classifyIMAPError(err); got != "eof" {
+			t.Fatalf("expected classifyIMAPError=%q, got %q (err=%v)", "eof", got, err)
 		}
 	})
 

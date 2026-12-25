@@ -281,10 +281,12 @@ func DeleteIdentity(ctx context.Context, q DBTX, id string) error {
 
 // ---------- Messages & Attachments ----------
 
-const messageSelectCols = `
+// messageSummarySelectCols omits large text_body and html_body overflow columns
+// for message listing and summary search queries.
+const messageSummarySelectCols = `
 	m.id, m.account_id, m.message_id_header, m.thread_id, m.in_reply_to, m.references_json,
 	m.delivered_to, m.x_original_to, m.envelope_to, m.from_json, m.from_text, m.to_json, m.to_text, m.cc_json, m.bcc_json,
-	m.subject, m.snippet, m.text_body, m.html_body, m.date_utc, m.received_at,
+	m.subject, m.snippet, m.date_utc, m.received_at,
 	m.is_sent, m.is_read, m.is_starred, m.archive_rel_path, m.content_sha256, m.raw_size,
 	m.parse_warning, m.state, m.inbox_active, m.imap_mailbox, m.imap_uidvalidity, m.imap_uid,
 	m.remote_msg_id, m.remote_binding_gen,
@@ -292,7 +294,18 @@ const messageSelectCols = `
 	m.remote_remove_claim_token, m.remote_remove_claimed_until, m.next_retry_at,
 	m.created_at, m.updated_at`
 
-func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
+const messageSelectCols = `
+	m.id, m.account_id, m.message_id_header, m.thread_id, m.in_reply_to, m.references_json,
+	m.delivered_to, m.x_original_to, m.envelope_to, m.from_json, m.from_text, m.to_json, m.to_text, m.cc_json, m.bcc_json,
+	m.subject, m.snippet, m.text_body, m.text_body_derived, m.html_body, m.date_utc, m.received_at,
+	m.is_sent, m.is_read, m.is_starred, m.archive_rel_path, m.content_sha256, m.raw_size,
+	m.parse_warning, m.state, m.inbox_active, m.imap_mailbox, m.imap_uidvalidity, m.imap_uid,
+	m.remote_msg_id, m.remote_binding_gen,
+	m.remote_removed_at, m.remote_remove_error, m.remote_remove_attempts,
+	m.remote_remove_claim_token, m.remote_remove_claimed_until, m.next_retry_at,
+	m.created_at, m.updated_at`
+
+func scanMessageSummary(row interface{ Scan(...any) error }) (*Message, error) {
 	var m Message
 	var dateUTC, receivedAt, createdAt, updatedAt string
 	var isSent, isRead, isStarred, inboxActive int
@@ -301,7 +314,7 @@ func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
 	err := row.Scan(
 		&m.ID, &m.AccountID, &m.MessageIDHeader, &m.ThreadID, &m.InReplyTo, &m.ReferencesJSON,
 		&m.DeliveredTo, &m.XOriginalTo, &m.EnvelopeTo, &m.FromJSON, &m.FromText, &m.ToJSON, &m.ToText, &m.CCJSON, &m.BCCJSON,
-		&m.Subject, &m.Snippet, &m.TextBody, &m.HTMLBody, &dateUTC, &receivedAt,
+		&m.Subject, &m.Snippet, &dateUTC, &receivedAt,
 		&isSent, &isRead, &isStarred, &m.ArchiveRelPath, &m.ContentSHA256, &m.RawSize,
 		&m.ParseWarning, &m.State, &inboxActive, &m.IMAPMailbox, &m.IMAPUIDValidity, &m.IMAPUID,
 		&m.RemoteMsgID, &m.RemoteBindingGen,
@@ -315,6 +328,45 @@ func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
 		}
 		return nil, err
 	}
+	return finalizeScannedMessage(&m, dateUTC, receivedAt, createdAt, updatedAt,
+		isSent, isRead, isStarred, inboxActive, remoteRemovedAt, claimedUntil, nextRetryAt)
+}
+
+func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
+	var m Message
+	var dateUTC, receivedAt, createdAt, updatedAt string
+	var textBodyDerived, isSent, isRead, isStarred, inboxActive int
+	var remoteRemovedAt, claimedUntil, nextRetryAt sql.NullString
+
+	err := row.Scan(
+		&m.ID, &m.AccountID, &m.MessageIDHeader, &m.ThreadID, &m.InReplyTo, &m.ReferencesJSON,
+		&m.DeliveredTo, &m.XOriginalTo, &m.EnvelopeTo, &m.FromJSON, &m.FromText, &m.ToJSON, &m.ToText, &m.CCJSON, &m.BCCJSON,
+		&m.Subject, &m.Snippet, &m.TextBody, &textBodyDerived, &m.HTMLBody, &dateUTC, &receivedAt,
+		&isSent, &isRead, &isStarred, &m.ArchiveRelPath, &m.ContentSHA256, &m.RawSize,
+		&m.ParseWarning, &m.State, &inboxActive, &m.IMAPMailbox, &m.IMAPUIDValidity, &m.IMAPUID,
+		&m.RemoteMsgID, &m.RemoteBindingGen,
+		&remoteRemovedAt, &m.RemoteRemoveError, &m.RemoteRemoveAttempts,
+		&m.RemoteRemoveClaimToken, &claimedUntil, &nextRetryAt,
+		&createdAt, &updatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	m.TextBodyDerived = textBodyDerived != 0
+	return finalizeScannedMessage(&m, dateUTC, receivedAt, createdAt, updatedAt,
+		isSent, isRead, isStarred, inboxActive, remoteRemovedAt, claimedUntil, nextRetryAt)
+}
+
+func finalizeScannedMessage(
+	m *Message,
+	dateUTC, receivedAt, createdAt, updatedAt string,
+	isSent, isRead, isStarred, inboxActive int,
+	remoteRemovedAt, claimedUntil, nextRetryAt sql.NullString,
+) (*Message, error) {
+	var err error
 	m.IsSent = isSent != 0
 	m.IsRead = isRead != 0
 	m.IsStarred = isStarred != 0
@@ -340,7 +392,7 @@ func scanMessage(row interface{ Scan(...any) error }) (*Message, error) {
 	if m.UpdatedAt, err = ParseTime(updatedAt); err != nil {
 		return nil, err
 	}
-	return &m, nil
+	return m, nil
 }
 
 func InsertMessage(ctx context.Context, q DBTX, m *Message) error {
@@ -386,17 +438,17 @@ func InsertMessage(ctx context.Context, q DBTX, m *Message) error {
 INSERT INTO messages (
 	id, account_id, message_id_header, thread_id, in_reply_to, references_json,
 	delivered_to, x_original_to, envelope_to, from_json, from_text, to_json, to_text, cc_json, bcc_json,
-	subject, snippet, text_body, html_body, date_utc, received_at,
+	subject, snippet, text_body, text_body_derived, html_body, date_utc, received_at,
 	is_sent, is_read, is_starred, archive_rel_path, content_sha256, raw_size,
 	parse_warning, state, inbox_active, imap_mailbox, imap_uidvalidity, imap_uid,
 	remote_msg_id, remote_binding_gen,
 	remote_removed_at, remote_remove_error, remote_remove_attempts,
 	remote_remove_claim_token, remote_remove_claimed_until, next_retry_at,
 	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ID, m.AccountID, m.MessageIDHeader, m.ThreadID, m.InReplyTo, m.ReferencesJSON,
 		m.DeliveredTo, m.XOriginalTo, m.EnvelopeTo, m.FromJSON, m.FromText, m.ToJSON, m.ToText, m.CCJSON, m.BCCJSON,
-		m.Subject, m.Snippet, m.TextBody, m.HTMLBody, FormatTime(m.DateUTC), FormatTime(m.ReceivedAt),
+		m.Subject, m.Snippet, m.TextBody, boolToInt(m.TextBodyDerived), m.HTMLBody, FormatTime(m.DateUTC), FormatTime(m.ReceivedAt),
 		boolToInt(m.IsSent), boolToInt(m.IsRead), boolToInt(m.IsStarred), m.ArchiveRelPath, m.ContentSHA256, m.RawSize,
 		m.ParseWarning, m.State, boolToInt(m.InboxActive), m.IMAPMailbox, m.IMAPUIDValidity, m.IMAPUID,
 		m.RemoteMsgID, m.RemoteBindingGen,
@@ -600,6 +652,64 @@ ORDER BY id ASC`)
 	return out, rows.Err()
 }
 
+// ListHTMLOnlyBackfillCandidates returns historical messages whose text_body is empty
+// while html_body is non-empty, ordered deterministically by id.
+func ListHTMLOnlyBackfillCandidates(ctx context.Context, q DBTX) ([]FTSBackfillCandidate, error) {
+	rows, err := q.QueryContext(ctx, `
+SELECT id, archive_rel_path, content_sha256, raw_size, snippet
+FROM messages
+WHERE text_body = '' AND html_body != ''
+ORDER BY id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list html-only backfill candidates: %w", err)
+	}
+	defer rows.Close()
+
+	var out []FTSBackfillCandidate
+	for rows.Next() {
+		var c FTSBackfillCandidate
+		if err := rows.Scan(&c.ID, &c.ArchiveRelPath, &c.ContentSHA256, &c.RawSize, &c.Snippet); err != nil {
+			return nil, fmt.Errorf("scan html-only backfill candidate: %w", err)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// UpdateMessageTextBodyAndSnippet updates text_body, text_body_derived (and snippet when
+// snippet is non-empty), triggering messages_au to synchronize messages_fts.
+func UpdateMessageTextBodyAndSnippet(ctx context.Context, q DBTX, id, textBody, snippet string, textBodyDerived bool, updatedAt time.Time) error {
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	res, err := q.ExecContext(ctx, `
+UPDATE messages
+SET text_body = ?,
+    text_body_derived = ?,
+    snippet = CASE WHEN ? != '' THEN ? ELSE snippet END,
+    updated_at = ?
+WHERE id = ?`,
+		textBody, boolToInt(textBodyDerived), snippet, snippet, FormatTime(updatedAt), id,
+	)
+	if err != nil {
+		return fmt.Errorf("update message text_body %q: %w", id, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RebuildMessagesFTS executes SQLite FTS5 'rebuild' on messages_fts so the external-content
+// trigram index matches messages completely.
+func RebuildMessagesFTS(ctx context.Context, q DBTX) error {
+	if _, err := q.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')`); err != nil {
+		return fmt.Errorf("rebuild messages_fts: %w", err)
+	}
+	return nil
+}
+
 // UpdateMessageDateAndWarning updates only date_utc, parse_warning, and updated_at for a message,
 // avoiding unnecessary FTS5 trigger churn on subject/from/to/body columns.
 func UpdateMessageDateAndWarning(ctx context.Context, q DBTX, id string, dateUTC time.Time, parseWarning string, updatedAt time.Time) error {
@@ -764,9 +874,10 @@ func buildSearchWhere(f SearchFilter) (string, []any) {
 
 // SearchMessages performs hybrid search: terms with >= 3 Unicode characters use SQLite FTS5
 // trigram matching, while 1–2 character short queries automatically fall back to LIKE substring matching.
+// It projects summary columns only (omitting text_body and html_body) to avoid reading large overflow pages.
 func SearchMessages(ctx context.Context, q DBTX, f SearchFilter) ([]*Message, error) {
 	whereSQL, args := buildSearchWhere(f)
-	query := `SELECT ` + messageSelectCols + ` FROM messages m` + whereSQL + ` ORDER BY m.date_utc DESC, m.id DESC`
+	query := `SELECT ` + messageSummarySelectCols + ` FROM messages m` + whereSQL + ` ORDER BY m.date_utc DESC, m.id DESC`
 
 	limit := f.Limit
 	if limit <= 0 {
@@ -787,7 +898,7 @@ func SearchMessages(ctx context.Context, q DBTX, f SearchFilter) ([]*Message, er
 
 	var out []*Message
 	for rows.Next() {
-		m, err := scanMessage(rows)
+		m, err := scanMessageSummary(rows)
 		if err != nil {
 			return nil, err
 		}

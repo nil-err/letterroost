@@ -31,6 +31,7 @@ func TestMobileWebSession(t *testing.T) {
 	request := func(method, path, body, external, origin, site string, cookie *http.Cookie, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:41234"
 		req.Host = "backend.example.invalid"
 		req.Header.Set("X-Forwarded-Proto", "https")
 		req.Header.Set("X-Forwarded-Host", external)
@@ -92,6 +93,20 @@ func TestMobileWebSession(t *testing.T) {
 		}
 		request("POST", "/api/auth/logout", "{}", external, "https://foreign.example.invalid", "", cookies[0], 403)
 		request("POST", "/api/auth/logout", "{}", external, origin, "", cookies[0], 200)
+	}
+
+	// Untrusted non-loopback peer spoofing X-Forwarded-Host/Proto must not be accepted as the external HTTPS origin.
+	spoofReq := httptest.NewRequest("GET", authorize, nil)
+	spoofReq.RemoteAddr = "198.51.100.9:41234"
+	spoofReq.Host = "backend.example.invalid"
+	spoofReq.Header.Set("X-Forwarded-Proto", "https")
+	spoofReq.Header.Set("X-Forwarded-Host", host)
+	spoofReq.Header.Set("Origin", "https://"+host)
+	spoofReq.AddCookie(browserCookie)
+	spoofW := httptest.NewRecorder()
+	h.server.Config.Handler.ServeHTTP(spoofW, spoofReq)
+	if spoofW.Code != http.StatusForbidden {
+		t.Fatalf("expected untrusted peer spoofing X-Forwarded-Host to get 403, got %d", spoofW.Code)
 	}
 }
 

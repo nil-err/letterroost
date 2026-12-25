@@ -3,6 +3,8 @@ package imapsync
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/db"
 	"github.com/nil-err/letterroost/internal/oauth"
@@ -20,20 +23,26 @@ import (
 )
 
 const (
-	DefaultPollInterval          = 3 * time.Minute
-	DefaultRemovalInterval       = 5 * time.Second
-	DefaultReconnectInitialDelay = 5 * time.Second
-	DefaultReconnectMaxDelay     = 5 * time.Minute
+	DefaultPollInterval             = 3 * time.Minute
+	DefaultRemovalInterval          = 5 * time.Second
+	DefaultReconnectInitialDelay    = 5 * time.Second
+	DefaultReconnectMaxDelay        = 5 * time.Minute
+	DefaultPersistentErrorMaxDelay  = 60 * time.Minute
+	DefaultPersistentErrorThreshold = 3
+	DefaultAuthErrorAlertCooldown   = archive.DefaultAuthErrorAlertCooldown
 )
 
 // ManagerConfig configures the multi-account IMAP sync engine and remote removal scheduler.
 type ManagerConfig struct {
-	PollInterval          time.Duration
-	RemovalInterval       time.Duration
-	ReconnectInitialDelay time.Duration
-	ReconnectMaxDelay     time.Duration
-	Logger                *slog.Logger
-	Clock                 func() time.Time
+	PollInterval             time.Duration
+	RemovalInterval          time.Duration
+	ReconnectInitialDelay    time.Duration
+	ReconnectMaxDelay        time.Duration
+	PersistentErrorMaxDelay  time.Duration
+	PersistentErrorThreshold int
+	AuthErrorAlertCooldown   time.Duration
+	Logger                   *slog.Logger
+	Clock                    func() time.Time
 }
 
 type accountWorker struct {
@@ -74,6 +83,18 @@ func NewManager(store *db.Store, engine *archive.Engine, dialer Dialer, resolver
 	}
 	if cfg.ReconnectMaxDelay <= 0 {
 		cfg.ReconnectMaxDelay = DefaultReconnectMaxDelay
+	}
+	if cfg.PersistentErrorMaxDelay <= 0 {
+		cfg.PersistentErrorMaxDelay = DefaultPersistentErrorMaxDelay
+	}
+	if cfg.PersistentErrorMaxDelay < cfg.ReconnectMaxDelay {
+		cfg.PersistentErrorMaxDelay = cfg.ReconnectMaxDelay
+	}
+	if cfg.PersistentErrorThreshold <= 0 {
+		cfg.PersistentErrorThreshold = DefaultPersistentErrorThreshold
+	}
+	if cfg.AuthErrorAlertCooldown <= 0 {
+		cfg.AuthErrorAlertCooldown = DefaultAuthErrorAlertCooldown
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -281,7 +302,7 @@ func (m *Manager) runRemovalLoop(ctx context.Context, doneCh chan struct{}) {
 	runOnce := func() {
 		report, err := m.engine.ProcessPendingRemoteRemovals(ctx, 50)
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, archive.ErrNoRemoteCleaner) {
-			m.logger.Warn("pending remote removals pass failed", "error_type", fmt.Sprintf("%T", err))
+			m.logger.Warn("pending remote removals pass failed", "error_type", classifyIMAPError(err))
 			return
 		}
 		if report != nil && (report.Succeeded > 0 || report.Failed > 0 || report.VerifyBlocked > 0) {
@@ -310,17 +331,26 @@ func (m *Manager) runAccountLoop(ctx context.Context, accountID string, triggerC
 	defer close(doneCh)
 
 	backoff := m.cfg.ReconnectInitialDelay
+	consecutiveFailures := 0
+	lastErrClass := ""
+
+	resetBackoff := func() {
+		backoff = m.cfg.ReconnectInitialDelay
+		consecutiveFailures = 0
+		lastErrClass = ""
+	}
+
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		err := m.runConnectedCycle(ctx, accountID, triggerCh)
+		err := m.runConnectedCycleWithReset(ctx, accountID, triggerCh, resetBackoff)
 		if ctx.Err() != nil {
 			return
 		}
 		if err == nil {
-			backoff = m.cfg.ReconnectInitialDelay
+			resetBackoff()
 			continue
 		}
 
@@ -328,56 +358,80 @@ func (m *Manager) runAccountLoop(ctx context.Context, accountID string, triggerC
 		if errors.Is(err, ErrAccountDisabled) {
 			return
 		}
+
+		errClass := classifyIMAPError(err)
+		if errClass != "" && errClass == lastErrClass {
+			consecutiveFailures++
+		} else {
+			lastErrClass = errClass
+			consecutiveFailures = 1
+		}
+
 		if !errors.Is(err, oauth.ErrRefreshFailed) {
 			status := "error"
+			safeReason := formatSafeIMAPError(err)
 			if errors.Is(err, ErrAccountUnconfigured) {
 				status = "idle"
-			} else if isLikelyAuthError(err) {
+			} else if isAuthInterventionError(err, errClass) {
 				status = "auth_error"
-				_ = m.recordIMAPAuthError(ctx, accountID, err.Error())
+				_ = m.recordIMAPAuthError(ctx, accountID, safeReason)
 			}
 			if status != "auth_error" {
-				_ = db.UpdateAccountStatus(ctx, m.store.DB(), accountID, status, err.Error())
+				_ = db.UpdateAccountStatus(ctx, m.store.DB(), accountID, status, safeReason)
 			}
+		}
+
+		maxDelay := m.cfg.ReconnectMaxDelay
+		waitDelay := backoff
+		if isPersistentIMAPError(errClass) && consecutiveFailures >= m.cfg.PersistentErrorThreshold {
+			if m.cfg.PersistentErrorMaxDelay > maxDelay {
+				maxDelay = m.cfg.PersistentErrorMaxDelay
+			}
+			if waitDelay < m.cfg.ReconnectMaxDelay {
+				waitDelay = m.cfg.ReconnectMaxDelay
+			}
+		}
+		if waitDelay > maxDelay {
+			waitDelay = maxDelay
 		}
 
 		m.logger.Warn("imap sync worker disconnected; backing off",
 			"account_id", accountID,
-			"backoff", backoff,
-			"error_type", fmt.Sprintf("%T", err),
+			"backoff", waitDelay,
+			"error_type", errClass,
+			"consecutive_failures", consecutiveFailures,
 		)
 
-		timer := time.NewTimer(backoff)
+		timer := time.NewTimer(waitDelay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-triggerCh:
 			timer.Stop()
-			backoff = m.cfg.ReconnectInitialDelay
+			resetBackoff()
 		case <-timer.C:
-			backoff *= 2
-			if backoff > m.cfg.ReconnectMaxDelay {
-				backoff = m.cfg.ReconnectMaxDelay
+			nextBackoff := waitDelay * 2
+			if nextBackoff > maxDelay {
+				nextBackoff = maxDelay
 			}
+			backoff = nextBackoff
 		}
 	}
 }
 
 func (m *Manager) recordIMAPAuthError(ctx context.Context, accountID, reason string) error {
-	acc, err := db.GetAccountByID(ctx, m.store.DB(), accountID)
-	if err != nil {
-		return err
-	}
 	return m.store.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := db.UpdateAccountStatus(ctx, tx, acc.ID, "auth_error", reason); err != nil {
-			return err
-		}
-		return archive.EnqueueAccountAuthErrorTx(ctx, tx, acc, reason, m.now().UTC())
+		_, err := archive.RecordAccountAuthErrorTx(ctx, tx, accountID, reason, m.now().UTC(), m.cfg.AuthErrorAlertCooldown)
+		return err
 	})
 }
 
 func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, triggerCh <-chan struct{}) error {
+	return m.runConnectedCycleWithReset(ctx, accountID, triggerCh, nil)
+}
+
+func (m *Manager) runConnectedCycleWithReset(ctx context.Context, accountID string, triggerCh <-chan struct{}, onSyncOK func()) error {
 	acc, err := db.GetAccountByID(ctx, m.store.DB(), accountID)
 	if err != nil {
 		return err
@@ -387,7 +441,9 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 		return err
 	}
 
-	_ = db.UpdateAccountStatus(ctx, m.store.DB(), acc.ID, "syncing", "")
+	if !strings.EqualFold(strings.TrimSpace(acc.SyncStatus), "auth_error") {
+		_ = db.UpdateAccountStatus(ctx, m.store.DB(), acc.ID, "syncing", "")
+	}
 
 	dialStart := time.Now()
 	m.logger.Info("imap sync stage",
@@ -396,12 +452,12 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 	)
 	sess, err := m.dialer.Dial(ctx, acc, creds)
 	if err != nil {
-		dialErr := fmt.Errorf("dial/auth: %w", err)
+		dialErr := wrapIMAPStage("dial/auth", err)
 		m.logger.Warn("imap sync stage failed",
 			"account_id", acc.ID,
 			"stage", "dial/auth",
 			"duration_ms", time.Since(dialStart).Milliseconds(),
-			"error_type", fmt.Sprintf("%T", dialErr),
+			"error_type", classifyIMAPError(dialErr),
 		)
 		return dialErr
 	}
@@ -416,6 +472,9 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 	if err := m.syncSessionOnce(ctx, sess, acc.ID); err != nil {
 		return err
 	}
+	if onSyncOK != nil {
+		onSyncOK()
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -425,13 +484,13 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 		// Re-select INBOX before IDLE so unilateral EXISTS updates refer to INBOX.
 		selStart := time.Now()
 		if _, err := sess.Select(ctx, "INBOX", false); err != nil {
-			selErr := fmt.Errorf("select INBOX: %w", err)
+			selErr := wrapIMAPStage("select INBOX", err)
 			m.logger.Warn("imap sync stage failed",
 				"account_id", acc.ID,
 				"stage", "select INBOX",
 				"mailbox", "INBOX",
 				"duration_ms", time.Since(selStart).Milliseconds(),
-				"error_type", fmt.Sprintf("%T", selErr),
+				"error_type", classifyIMAPError(selErr),
 			)
 			return selErr
 		}
@@ -440,13 +499,13 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 			idleStart := time.Now()
 			events, stopIdle, err := sess.Idle(ctx)
 			if err != nil {
-				idleStartErr := fmt.Errorf("idle INBOX: %w", err)
+				idleStartErr := wrapIMAPStage("idle INBOX", err)
 				m.logger.Warn("imap sync stage failed",
 					"account_id", acc.ID,
 					"stage", "idle",
 					"mailbox", "INBOX",
 					"duration_ms", time.Since(idleStart).Milliseconds(),
-					"error_type", fmt.Sprintf("%T", idleStartErr),
+					"error_type", classifyIMAPError(idleStartErr),
 				)
 				return idleStartErr
 			}
@@ -463,29 +522,29 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 				stopErr := stopIdle()
 				if !ok {
 					// Idle ended unexpectedly -> reconnect cleanly.
-					closeErr := errors.New("idle INBOX: imap IDLE stream closed")
+					closeErr := wrapIMAPStage("idle INBOX", errors.New("imap IDLE stream closed"))
 					m.logger.Warn("imap sync stage failed",
 						"account_id", acc.ID,
 						"stage", "idle",
 						"mailbox", "INBOX",
 						"duration_ms", time.Since(idleStart).Milliseconds(),
-						"error_type", fmt.Sprintf("%T", closeErr),
+						"error_type", classifyIMAPError(closeErr),
 					)
 					return closeErr
 				}
 				if ev.Err != nil {
-					idleErr = fmt.Errorf("idle INBOX: %w", ev.Err)
+					idleErr = wrapIMAPStage("idle INBOX", ev.Err)
 				} else if stopErr != nil {
-					idleErr = fmt.Errorf("idle stop INBOX: %w", stopErr)
+					idleErr = wrapIMAPStage("idle INBOX", stopErr)
 				}
 			case <-triggerCh:
 				pollTimer.Stop()
 				if stopErr := stopIdle(); stopErr != nil {
-					idleErr = fmt.Errorf("idle stop INBOX: %w", stopErr)
+					idleErr = wrapIMAPStage("idle INBOX", stopErr)
 				}
 			case <-pollTimer.C:
 				if stopErr := stopIdle(); stopErr != nil {
-					idleErr = fmt.Errorf("idle stop INBOX: %w", stopErr)
+					idleErr = wrapIMAPStage("idle INBOX", stopErr)
 				}
 			}
 			if idleErr != nil {
@@ -494,7 +553,7 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 					"stage", "idle",
 					"mailbox", "INBOX",
 					"duration_ms", time.Since(idleStart).Milliseconds(),
-					"error_type", fmt.Sprintf("%T", idleErr),
+					"error_type", classifyIMAPError(idleErr),
 				)
 				return idleErr
 			}
@@ -510,12 +569,12 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 			}
 			noopStart := time.Now()
 			if err := sess.Noop(ctx); err != nil {
-				noopErr := fmt.Errorf("noop: %w", err)
+				noopErr := wrapIMAPStage("noop", err)
 				m.logger.Warn("imap sync stage failed",
 					"account_id", acc.ID,
 					"stage", "noop",
 					"duration_ms", time.Since(noopStart).Milliseconds(),
-					"error_type", fmt.Sprintf("%T", noopErr),
+					"error_type", classifyIMAPError(noopErr),
 				)
 				return noopErr
 			}
@@ -535,6 +594,9 @@ func (m *Manager) runConnectedCycle(ctx context.Context, accountID string, trigg
 		if err := m.syncSessionOnce(ctx, sess, accountID); err != nil {
 			return err
 		}
+		if onSyncOK != nil {
+			onSyncOK()
+		}
 	}
 }
 
@@ -547,24 +609,32 @@ func (m *Manager) SyncAccountOnce(ctx context.Context, accountID string) error {
 	creds, err := m.resolver.Resolve(ctx, acc)
 	if err != nil {
 		if !errors.Is(err, oauth.ErrRefreshFailed) && !errors.Is(err, ErrAccountUnconfigured) {
-			_ = db.UpdateAccountStatus(ctx, m.store.DB(), acc.ID, "error", err.Error())
+			_ = db.UpdateAccountStatus(ctx, m.store.DB(), acc.ID, "error", formatSafeIMAPError(wrapIMAPStage("resolve credentials", err)))
 		}
 		return err
 	}
 	sess, err := m.dialer.Dial(ctx, acc, creds)
 	if err != nil {
-		dialErr := fmt.Errorf("dial/auth: %w", err)
-		status := "error"
-		if isLikelyAuthError(dialErr) {
-			status = "auth_error"
+		dialErr := wrapIMAPStage("dial/auth", err)
+		errClass := classifyIMAPError(dialErr)
+		safeReason := formatSafeIMAPError(dialErr)
+		if isAuthInterventionError(dialErr, errClass) {
+			_ = m.recordIMAPAuthError(ctx, acc.ID, safeReason)
+		} else {
+			_ = db.UpdateAccountStatus(ctx, m.store.DB(), acc.ID, "error", safeReason)
 		}
-		_ = db.UpdateAccountStatus(ctx, m.store.DB(), acc.ID, status, dialErr.Error())
 		return dialErr
 	}
 	defer sess.Close()
 	if err := m.syncSessionOnce(ctx, sess, acc.ID); err != nil {
 		if !errors.Is(err, context.Canceled) {
-			_ = db.UpdateAccountStatus(ctx, m.store.DB(), acc.ID, "error", err.Error())
+			errClass := classifyIMAPError(err)
+			safeReason := formatSafeIMAPError(err)
+			if isAuthInterventionError(err, errClass) {
+				_ = m.recordIMAPAuthError(ctx, acc.ID, safeReason)
+			} else {
+				_ = db.UpdateAccountStatus(ctx, m.store.DB(), acc.ID, "error", safeReason)
+			}
 		}
 		return err
 	}
@@ -588,13 +658,13 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 	inboxSelectStart := time.Now()
 	inboxStatus, err := sess.Select(ctx, "INBOX", false)
 	if err != nil {
-		stageErr := fmt.Errorf("select INBOX: %w", err)
+		stageErr := wrapIMAPStage("select INBOX", err)
 		m.logger.Warn("imap sync stage failed",
 			"account_id", acc.ID,
 			"stage", "select INBOX",
 			"mailbox", "INBOX",
 			"duration_ms", time.Since(inboxSelectStart).Milliseconds(),
-			"error_type", fmt.Sprintf("%T", stageErr),
+			"error_type", classifyIMAPError(stageErr),
 		)
 		return stageErr
 	}
@@ -627,14 +697,14 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 		inboxSearchStart := time.Now()
 		uids, err := sess.UIDSearchSince(ctx, minUID)
 		if err != nil {
-			stageErr := fmt.Errorf("search INBOX UIDs >= %d: %w", minUID, err)
+			stageErr := wrapIMAPStage("search INBOX", err)
 			m.logger.Warn("imap sync stage failed",
 				"account_id", acc.ID,
 				"stage", "search INBOX",
 				"mailbox", "INBOX",
 				"num_messages", inboxStatus.NumMessages,
 				"duration_ms", time.Since(inboxSearchStart).Milliseconds(),
-				"error_type", fmt.Sprintf("%T", stageErr),
+				"error_type", classifyIMAPError(stageErr),
 			)
 			return stageErr
 		}
@@ -673,13 +743,13 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 				return nil
 			})
 			if err != nil {
-				stageErr := fmt.Errorf("fetch/ingest INBOX uid=%d: %w", uid, err)
+				stageErr := wrapIMAPStage("fetch INBOX", err)
 				m.logger.Warn("imap sync stage failed",
 					"account_id", acc.ID,
 					"stage", "fetch INBOX",
 					"mailbox", "INBOX",
 					"duration_ms", time.Since(fetchStart).Milliseconds(),
-					"error_type", fmt.Sprintf("%T", stageErr),
+					"error_type", classifyIMAPError(stageErr),
 				)
 				return stageErr
 			}
@@ -688,7 +758,7 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 			}
 			lastUID = int64(uid)
 			now := m.now().UTC()
-			if err := db.UpdateAccountSyncState(ctx, m.store.DB(), acc.ID, uidValidity, lastUID, sentUIDValidity, sentLastUID, "syncing", &now, ""); err != nil {
+			if err := db.UpdateAccountSyncCursor(ctx, m.store.DB(), acc.ID, uidValidity, lastUID, sentUIDValidity, sentLastUID, &now); err != nil {
 				return err
 			}
 		}
@@ -698,12 +768,12 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 	listStart := time.Now()
 	mailboxes, err := sess.ListMailboxes(ctx)
 	if err != nil {
-		stageErr := fmt.Errorf("list mailboxes: %w", err)
+		stageErr := wrapIMAPStage("list mailboxes", err)
 		m.logger.Warn("imap sync stage failed",
 			"account_id", acc.ID,
 			"stage", "list mailboxes",
 			"duration_ms", time.Since(listStart).Milliseconds(),
-			"error_type", fmt.Sprintf("%T", stageErr),
+			"error_type", classifyIMAPError(stageErr),
 		)
 		return stageErr
 	}
@@ -717,13 +787,13 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 		sentSelectStart := time.Now()
 		sentStatus, serr := sess.Select(ctx, sentName, true) // strictly readOnly=true (EXAMINE)
 		if serr != nil {
-			stageErr := fmt.Errorf("select Sent %q: %w", sentName, serr)
+			stageErr := wrapIMAPStage("select Sent", serr)
 			m.logger.Warn("imap sync stage failed",
 				"account_id", acc.ID,
 				"stage", "select Sent",
 				"mailbox", "Sent",
 				"duration_ms", time.Since(sentSelectStart).Milliseconds(),
-				"error_type", fmt.Sprintf("%T", stageErr),
+				"error_type", classifyIMAPError(stageErr),
 			)
 			return stageErr
 		}
@@ -754,14 +824,14 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 			sentSearchStart := time.Now()
 			sentUIDs, uerr := sess.UIDSearchSince(ctx, minSentUID)
 			if uerr != nil {
-				stageErr := fmt.Errorf("search Sent %q UIDs >= %d: %w", sentName, minSentUID, uerr)
+				stageErr := wrapIMAPStage("search Sent", uerr)
 				m.logger.Warn("imap sync stage failed",
 					"account_id", acc.ID,
 					"stage", "search Sent",
 					"mailbox", "Sent",
 					"num_messages", sentStatus.NumMessages,
 					"duration_ms", time.Since(sentSearchStart).Milliseconds(),
-					"error_type", fmt.Sprintf("%T", stageErr),
+					"error_type", classifyIMAPError(stageErr),
 				)
 				return stageErr
 			}
@@ -800,13 +870,13 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 					return ierr
 				})
 				if err != nil {
-					stageErr := fmt.Errorf("fetch/ingest Sent %q uid=%d: %w", sentName, uid, err)
+					stageErr := wrapIMAPStage("fetch Sent", err)
 					m.logger.Warn("imap sync stage failed",
 						"account_id", acc.ID,
 						"stage", "fetch Sent",
 						"mailbox", "Sent",
 						"duration_ms", time.Since(fetchStart).Milliseconds(),
-						"error_type", fmt.Sprintf("%T", stageErr),
+						"error_type", classifyIMAPError(stageErr),
 					)
 					return stageErr
 				}
@@ -855,6 +925,194 @@ func (m *Manager) AppendSent(ctx context.Context, account *db.Account, raw []byt
 		return errors.New("remote Sent mailbox not found")
 	}
 	return sess.Append(ctx, sentName, bytes.NewReader(raw), int64(len(raw)), []string{`\Seen`}, date)
+}
+
+func isAuthInterventionError(err error, errClass string) bool {
+	return errClass == "auth_failed" || errClass == "imap_unsafe_login" || isLikelyAuthError(err)
+}
+
+func isPersistentIMAPError(errClass string) bool {
+	switch errClass {
+	case "imap_no", "imap_bad", "imap_unsafe_login", "auth_failed", "oauth_refresh_failed":
+		return true
+	default:
+		return false
+	}
+}
+
+type imapStageError struct {
+	stage string
+	err   error
+}
+
+func (e *imapStageError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s: %v", e.stage, e.err)
+}
+
+func (e *imapStageError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func wrapIMAPStage(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &imapStageError{stage: stage, err: err}
+}
+
+func extractIMAPStage(err error) string {
+	var se *imapStageError
+	if errors.As(err, &se) {
+		switch se.stage {
+		case "dial/auth", "select INBOX", "search INBOX", "fetch INBOX",
+			"list mailboxes", "select Sent", "search Sent", "fetch Sent",
+			"idle INBOX", "noop", "resolve credentials":
+			return se.stage
+		}
+	}
+	return ""
+}
+
+// formatSafeIMAPError maps any IMAP/sync error strictly to an allowlisted stage prefix
+// plus a fixed diagnostic class and summary. It never embeds raw upstream err.Error()
+// text, preventing credentials, Basic Auth headers, URL userinfo, or JSON secrets from
+// entering accounts.last_error or webhook outbox payloads.
+func formatSafeIMAPError(err error) string {
+	errClass := classifyIMAPError(err)
+	var summary string
+	switch errClass {
+	case "imap_unsafe_login":
+		summary = "imap_unsafe_login: mailbox policy rejected login (unsafe login)"
+	case "auth_failed":
+		summary = "auth_failed: IMAP authentication failed"
+	case "oauth_refresh_failed":
+		summary = "oauth_refresh_failed: OAuth token refresh failed"
+	case "timeout":
+		summary = "timeout: IMAP operation timed out"
+	case "eof":
+		summary = "eof: IMAP connection closed unexpectedly"
+	case "tls":
+		summary = "tls: TLS handshake or certificate verification failed"
+	case "network":
+		summary = "network: IMAP network connection failed"
+	case "imap_no":
+		summary = "imap_no: IMAP server rejected command (NO)"
+	case "imap_bad":
+		summary = "imap_bad: IMAP server rejected command (BAD)"
+	case "imap_bye":
+		summary = "imap_bye: IMAP server terminated session (BYE)"
+	case "imap_error":
+		summary = "imap_error: IMAP protocol error"
+	case "truncated_fetch":
+		summary = "truncated_fetch: message fetch was truncated"
+	case "account_unconfigured":
+		summary = "account_unconfigured: account credentials not configured"
+	case "account_disabled":
+		summary = "account_disabled: account is disabled"
+	case "canceled":
+		summary = "canceled: sync operation canceled"
+	default:
+		summary = "unknown: IMAP sync failed"
+	}
+	if stage := extractIMAPStage(err); stage != "" {
+		return stage + ": " + summary
+	}
+	return summary
+}
+
+// classifyIMAPError extracts a safe, secret-free diagnostic class label from err
+// (never returning raw credentials, tokens, message bodies, or generic *fmt.wrapError).
+func classifyIMAPError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if errors.Is(err, oauth.ErrRefreshFailed) {
+		return "oauth_refresh_failed"
+	}
+	if errors.Is(err, ErrAccountDisabled) {
+		return "account_disabled"
+	}
+	if errors.Is(err, ErrAccountUnconfigured) {
+		return "account_unconfigured"
+	}
+	if errors.Is(err, ErrTruncatedFetch) {
+		return "truncated_fetch"
+	}
+
+	low := strings.ToLower(err.Error())
+
+	var imapErr *imap.Error
+	if errors.As(err, &imapErr) {
+		imapText := strings.ToLower(strings.TrimSpace(imapErr.Text))
+		if strings.Contains(imapText, "unsafe login") || strings.Contains(low, "unsafe login") {
+			return "imap_unsafe_login"
+		}
+		if imapErr.Code == imap.ResponseCodeAuthenticationFailed ||
+			imapErr.Code == imap.ResponseCodeAuthorizationFailed ||
+			isLikelyAuthError(err) {
+			return "auth_failed"
+		}
+		switch imapErr.Type {
+		case imap.StatusResponseTypeNo:
+			return "imap_no"
+		case imap.StatusResponseTypeBad:
+			return "imap_bad"
+		case imap.StatusResponseTypeBye:
+			return "imap_bye"
+		default:
+			return "imap_error"
+		}
+	}
+
+	if strings.Contains(low, "unsafe login") {
+		return "imap_unsafe_login"
+	}
+	if isLikelyAuthError(err) {
+		return "auth_failed"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return "eof"
+	}
+
+	var (
+		tlsRecErr    tls.RecordHeaderError
+		tlsAlertErr  tls.AlertError
+		x509Unknown  x509.UnknownAuthorityError
+		x509Hostname x509.HostnameError
+		x509Invalid  x509.CertificateInvalidError
+	)
+	if errors.As(err, &tlsRecErr) || errors.As(err, &tlsAlertErr) ||
+		errors.As(err, &x509Unknown) || errors.As(err, &x509Hostname) || errors.As(err, &x509Invalid) ||
+		strings.Contains(low, "tls:") || strings.Contains(low, "x509:") {
+		return "tls"
+	}
+
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	if errors.As(err, &opErr) || errors.As(err, &dnsErr) {
+		return "network"
+	}
+	if strings.Contains(low, "eof") || strings.Contains(low, "closed") ||
+		strings.Contains(low, "broken pipe") || strings.Contains(low, "connection reset") {
+		return "eof"
+	}
+	return "unknown"
 }
 
 func isLikelyAuthError(err error) bool {

@@ -18,10 +18,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/crypto"
 	"github.com/nil-err/letterroost/internal/db"
+	"github.com/nil-err/letterroost/internal/mimeparse"
 	"github.com/nil-err/letterroost/internal/smtpsend"
 	"github.com/nil-err/letterroost/internal/storage"
 )
@@ -1743,5 +1745,152 @@ func TestMCPAuditLogStrictAllowlistAndCanonicalErrorCodes(t *testing.T) {
 	}
 	if !foundSendErrCode || !foundSearchSummary {
 		t.Fatalf("missing expected audit entries: foundSendErrCode=%v foundSearchSummary=%v", foundSendErrCode, foundSearchSummary)
+	}
+}
+
+func TestMCPGetMessageLongHTMLOnlyFullBodyAndAccurateTruncation(t *testing.T) {
+	ctx := context.Background()
+	h := newMCPHarness(t)
+	pat, _ := h.issuePAT(t, "long-html-reader", []string{ScopeRead}, []string{h.sampleAcc.ID}, 100, 500, 10, nil)
+
+	// Case 1: HTML-only email ~80 KiB plain text (>64 KiB index cap, <131072 max_body_chars).
+	// MCP get_message(max_body_chars=131072) must return the full body including tail and body_truncated=false.
+	const tail80K = "TAIL_MARKER_80K_HTML_ONLY"
+	html80K := "<html><body><p>" + strings.Repeat("Billing record line for quarterly audit review. ", 1700) + "</p><p>" + tail80K + "</p></body></html>"
+	raw80K := strings.Join([]string{
+		"From: billing@partner.test",
+		"To: owner@sample.test",
+		"Date: Tue, 08 Dec 2026 12:00:00 +0000",
+		"Message-ID: <mcp-html-80k@partner.test>",
+		"Subject: 80K HTML Statement",
+		"MIME-Version: 1.0",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		html80K,
+	}, "\r\n")
+	ing80K, err := h.engine.IngestLocal(ctx, archive.IngestRequest{
+		AccountID: h.sampleAcc.ID,
+		Raw:       strings.NewReader(raw80K),
+	})
+	if err != nil {
+		t.Fatalf("IngestLocal 80K: %v", err)
+	}
+	if strings.Contains(ing80K.Message.TextBody, tail80K) {
+		t.Fatal("test setup error: 80K indexed TextBody must be capped before tail80K")
+	}
+
+	isErr, res80K := h.callTool(t, pat, "get_message", map[string]any{
+		"message_id":     ing80K.Message.ID,
+		"max_body_chars": maxGetMessageMaxChars,
+	})
+	if isErr {
+		t.Fatalf("get_message 80K failed: %+v", res80K)
+	}
+	body80K, _ := res80K["text_body"].(string)
+	trunc80K, _ := res80K["body_truncated"].(bool)
+	if !strings.Contains(body80K, tail80K) || len(body80K) <= mimeparse.MaxIndexedHTMLTextBytes {
+		t.Fatalf("expected full >64 KiB HTML body with tail marker, got len=%d hasTail=%v", len(body80K), strings.Contains(body80K, tail80K))
+	}
+	if trunc80K {
+		t.Fatalf("expected body_truncated=false for ~80K body under max_body_chars=%d", maxGetMessageMaxChars)
+	}
+
+	// Case 2: HTML-only email >131072 chars (~145 KiB plain text), including when stored
+	// text_body contains arbitrary/older-parser text with text_body_derived=1.
+	// MCP get_message(max_body_chars=131072) must return 131072 runes and body_truncated=true (never false!).
+	html145K := "<html><body><p>" + strings.Repeat("Extended statement ledger entry item 0123456789. ", 3100) + "</p></body></html>"
+	raw145K := strings.Join([]string{
+		"From: billing@partner.test",
+		"To: owner@sample.test",
+		"Date: Tue, 08 Dec 2026 12:05:00 +0000",
+		"Message-ID: <mcp-html-145k@partner.test>",
+		"Subject: 145K HTML Statement",
+		"MIME-Version: 1.0",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		html145K,
+	}, "\r\n")
+	ing145K, err := h.engine.IngestLocal(ctx, archive.IngestRequest{
+		AccountID: h.sampleAcc.ID,
+		Raw:       strings.NewReader(raw145K),
+	})
+	if err != nil {
+		t.Fatalf("IngestLocal 145K: %v", err)
+	}
+	if !ing145K.Message.TextBodyDerived {
+		t.Fatal("expected text_body_derived=true for 145K HTML-only email")
+	}
+	if len(ing145K.Message.TextBody) > mimeparse.MaxIndexedHTMLTextBytes {
+		t.Fatalf("expected capped indexed TextBody <= %d, got %d", mimeparse.MaxIndexedHTMLTextBytes, len(ing145K.Message.TextBody))
+	}
+	// Overwrite text_body with legacy/different-parser text while keeping text_body_derived=1.
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE messages SET text_body = 'LEGACY_PARSER_INDEX_SNAPSHOT' WHERE id = ?`, ing145K.Message.ID); err != nil {
+		t.Fatalf("overwrite derived text_body: %v", err)
+	}
+
+	isErr, res145K := h.callTool(t, pat, "get_message", map[string]any{
+		"message_id":     ing145K.Message.ID,
+		"max_body_chars": maxGetMessageMaxChars,
+	})
+	if isErr {
+		t.Fatalf("get_message 145K failed: %+v", res145K)
+	}
+	body145K, _ := res145K["text_body"].(string)
+	trunc145K, _ := res145K["body_truncated"].(bool)
+	if !trunc145K {
+		t.Fatalf("expected body_truncated=true for >%d-char HTML-only message, got false (returned runes=%d)",
+			maxGetMessageMaxChars, utf8.RuneCountInString(body145K))
+	}
+	if gotRunes := utf8.RuneCountInString(body145K); gotRunes != maxGetMessageMaxChars {
+		t.Fatalf("expected exactly %d runes returned, got %d", maxGetMessageMaxChars, gotRunes)
+	}
+
+	// Case 3: Genuine multipart/alternative whose text/plain is BYTE-FOR-BYTE IDENTICAL to
+	// the 64 KiB HTML prefix (text_body_derived=0) MUST return the genuine text/plain verbatim
+	// without substituting the full HTML tail!
+	exact64KPrefix := mimeparse.HTMLToIndexedPlainText(html80K, mimeparse.MaxIndexedHTMLTextBytes)
+	rawAlt := strings.Join([]string{
+		"From: billing@partner.test",
+		"To: owner@sample.test",
+		"Date: Tue, 08 Dec 2026 12:10:00 +0000",
+		"Message-ID: <mcp-alt-priority@partner.test>",
+		"Subject: Multipart Identical 64K Prefix",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/alternative; boundary="mcp-alt-b1"`,
+		"",
+		"--mcp-alt-b1",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		exact64KPrefix,
+		"--mcp-alt-b1",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		html80K,
+		"--mcp-alt-b1--",
+	}, "\r\n")
+	ingAlt, err := h.engine.IngestLocal(ctx, archive.IngestRequest{
+		AccountID: h.sampleAcc.ID,
+		Raw:       strings.NewReader(rawAlt),
+	})
+	if err != nil {
+		t.Fatalf("IngestLocal alt: %v", err)
+	}
+	if ingAlt.Message.TextBodyDerived {
+		t.Fatal("expected text_body_derived=false for genuine multipart/alternative")
+	}
+	isErr, resAlt := h.callTool(t, pat, "get_message", map[string]any{
+		"message_id":     ingAlt.Message.ID,
+		"max_body_chars": maxGetMessageMaxChars,
+	})
+	if isErr {
+		t.Fatalf("get_message alt failed: %+v", resAlt)
+	}
+	gotAlt, _ := resAlt["text_body"].(string)
+	if gotAlt != exact64KPrefix {
+		t.Fatalf("genuine text/plain (text_body_derived=0) was wrongly replaced: got len=%d want len=%d hasTail=%v",
+			len(gotAlt), len(exact64KPrefix), strings.Contains(gotAlt, tail80K))
+	}
+	if trunc, _ := resAlt["body_truncated"].(bool); trunc {
+		t.Fatal("expected body_truncated=false for 64 KiB genuine text/plain under max_body_chars=131072")
 	}
 }

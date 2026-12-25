@@ -3,11 +3,13 @@ package imapsync
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/crypto"
 	"github.com/nil-err/letterroost/internal/db"
@@ -971,5 +974,803 @@ func TestConnectionLogsExcludeAccountAndUpstreamError(t *testing.T) {
 	}
 	if strings.Contains(output.String(), marker) || !strings.Contains(output.String(), acc.ID) || !strings.Contains(output.String(), "error_type") {
 		t.Fatal("connection log redaction failed")
+	}
+	if strings.Contains(output.String(), "*fmt.wrapError") {
+		t.Fatalf("connection log must classify error instead of printing *fmt.wrapError: %s", output.String())
+	}
+}
+
+func TestClassifyIMAPError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "wrapped_imap_no",
+			err:  fmt.Errorf("select INBOX: %w", &imap.Error{Type: imap.StatusResponseTypeNo, Text: "mailbox unavailable"}),
+			want: "imap_no",
+		},
+		{
+			name: "wrapped_imap_bad",
+			err:  fmt.Errorf("select INBOX: %w", &imap.Error{Type: imap.StatusResponseTypeBad, Text: "syntax error"}),
+			want: "imap_bad",
+		},
+		{
+			name: "wrapped_imap_unsafe_login",
+			err:  fmt.Errorf("select INBOX: %w", &imap.Error{Type: imap.StatusResponseTypeNo, Text: "Unsafe Login. Please contact kefu"}),
+			want: "imap_unsafe_login",
+		},
+		{
+			name: "imap_auth_failed_code",
+			err:  fmt.Errorf("dial/auth: %w", &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAuthenticationFailed, Text: "bad credentials"}),
+			want: "auth_failed",
+		},
+		{
+			name: "wrapped_eof",
+			err:  fmt.Errorf("select INBOX: %w", io.EOF),
+			want: "eof",
+		},
+		{
+			name: "wrapped_timeout",
+			err:  fmt.Errorf("select INBOX: %w", context.DeadlineExceeded),
+			want: "timeout",
+		},
+		{
+			name: "wrapped_tls",
+			err:  fmt.Errorf("dial/auth: %w", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}),
+			want: "tls",
+		},
+		{
+			name: "wrapped_network",
+			err:  fmt.Errorf("dial/auth: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}),
+			want: "network",
+		},
+		{
+			name: "oauth_refresh",
+			err:  fmt.Errorf("resolve: %w", oauth.ErrRefreshFailed),
+			want: "oauth_refresh_failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyIMAPError(tc.err); got != tc.want {
+				t.Fatalf("classifyIMAPError(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunAccountLoopResetsBackoffAfterSuccessfulSync(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, _, cipher, dialer, oauthMgr, engine, _ := setupSyncTestEnv(t)
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, nil))
+
+	srv := newFakeIMAPServer(true, true, true, false)
+	dialer.register("HealthyIdle", srv)
+
+	enc, err := cipher.EncryptCredentials(&crypto.AccountCredentials{Username: "u@example.org", Password: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := &db.Account{
+		Name:                 "HealthyIdle",
+		Email:                "u@example.org",
+		ProviderType:         "generic",
+		IMAPHost:             "imap.example.org",
+		AuthType:             "password",
+		EncryptedCredentials: enc,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(store, engine, dialer, NewCredentialResolver(cipher, oauthMgr), ManagerConfig{
+		PollInterval:          10 * time.Second,
+		ReconnectInitialDelay: 15 * time.Millisecond,
+		ReconnectMaxDelay:     200 * time.Millisecond,
+		Logger:                logger,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	// Trigger 4 separate IDLE disconnects after successful initial syncs.
+	for i := 1; i <= 4; i++ {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			srv.mu.Lock()
+			dials := srv.dialCount
+			waiters := len(srv.idleWaiters)
+			srv.mu.Unlock()
+			if dials >= i && waiters > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		srv.forceIdleDisconnect()
+	}
+
+	// Wait for 5th reconnect to confirm loop ran cleanly without sticking at max backoff.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		dials := srv.dialCount
+		srv.mu.Unlock()
+		if dials >= 5 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mgr.Stop()
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+
+	if strings.Contains(logs, "backoff=30ms") || strings.Contains(logs, "backoff=60ms") || strings.Contains(logs, "backoff=200ms") {
+		t.Fatalf("expected backoff to reset to 15ms after each successful sync, logs:\n%s", logs)
+	}
+	if strings.Count(logs, "backoff=15ms") < 3 {
+		t.Fatalf("expected repeated 15ms initial backoff after successful syncs, logs:\n%s", logs)
+	}
+}
+
+type syncWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+type selectFailDialer struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (d *selectFailDialer) Dial(_ context.Context, _ *db.Account, _ AuthCredentials) (IMAPSession, error) {
+	d.calls.Add(1)
+	return &selectFailSession{err: d.err}, nil
+}
+
+type selectFailSession struct {
+	err error
+}
+
+func (s *selectFailSession) HasUIDPlus() bool                                     { return false }
+func (s *selectFailSession) HasMove() bool                                        { return false }
+func (s *selectFailSession) HasIdle() bool                                        { return false }
+func (s *selectFailSession) ListMailboxes(context.Context) ([]MailboxInfo, error) { return nil, nil }
+func (s *selectFailSession) Select(context.Context, string, bool) (*MailboxStatus, error) {
+	return nil, s.err
+}
+func (s *selectFailSession) UIDSearchSince(context.Context, uint32) ([]uint32, error) {
+	return nil, nil
+}
+func (s *selectFailSession) UIDExists(context.Context, uint32) (bool, error) { return false, nil }
+func (s *selectFailSession) FetchRawPeek(context.Context, uint32, func(MessageMeta, io.Reader) error) error {
+	return nil
+}
+func (s *selectFailSession) StoreDeleted(context.Context, uint32) error { return nil }
+func (s *selectFailSession) UIDExpunge(context.Context, uint32) error   { return nil }
+func (s *selectFailSession) UIDMove(context.Context, uint32, string) error {
+	return nil
+}
+func (s *selectFailSession) Append(context.Context, string, io.Reader, int64, []string, time.Time) error {
+	return nil
+}
+func (s *selectFailSession) Idle(context.Context) (<-chan IdleEvent, func() error, error) {
+	return nil, nil, errors.New("not supported")
+}
+func (s *selectFailSession) Noop(context.Context) error { return nil }
+func (s *selectFailSession) Close() error               { return nil }
+
+func TestRunAccountLoopPersistentUnsafeLoginEscalatesBackoffAndDedupesAuthAlerts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, _, cipher, _, oauthMgr, engine, _ := setupSyncTestEnv(t)
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, nil))
+
+	enc, err := cipher.EncryptCredentials(&crypto.AccountCredentials{Username: "u@163.test", Password: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := &db.Account{
+		Name:                 "PolicyBox",
+		Email:                "u@163.test",
+		ProviderType:         "generic",
+		IMAPHost:             "imap.163.test",
+		AuthType:             "password",
+		EncryptedCredentials: enc,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := &db.WebhookSubscription{
+		Name:       "Auth Alert",
+		URL:        "https://hooks.example.test/auth",
+		Enabled:    true,
+		EventsJSON: `["account.auth_error"]`,
+	}
+	if err := db.CreateWebhookSubscription(ctx, store.DB(), sub); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	var clkMu sync.Mutex
+	clock := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return now
+	}
+
+	failDialer := &selectFailDialer{
+		err: &imap.Error{Type: imap.StatusResponseTypeNo, Text: "Unsafe Login. Please contact support"},
+	}
+
+	mgr := NewManager(store, engine, failDialer, NewCredentialResolver(cipher, oauthMgr), ManagerConfig{
+		ReconnectInitialDelay:    10 * time.Millisecond,
+		ReconnectMaxDelay:        30 * time.Millisecond,
+		PersistentErrorMaxDelay:  120 * time.Millisecond,
+		PersistentErrorThreshold: 3,
+		AuthErrorAlertCooldown:   24 * time.Hour,
+		Logger:                   logger,
+		Clock:                    clock,
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Wait for 5 failed attempts so tiered backoff crosses ReconnectMaxDelay (30ms) toward PersistentErrorMaxDelay (120ms).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && failDialer.calls.Load() < 5 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	mgr.Stop()
+
+	if failDialer.calls.Load() < 4 {
+		t.Fatalf("expected at least 4 sync attempts, got %d", failDialer.calls.Load())
+	}
+
+	gotAcc, err := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAcc.SyncStatus != "auth_error" {
+		t.Fatalf("expected sync_status=auth_error for Unsafe Login, got %q", gotAcc.SyncStatus)
+	}
+
+	deliveries, err := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deliveries) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated account.auth_error alert across %d failures, got %d", failDialer.calls.Load(), len(deliveries))
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if strings.Contains(logs, "*fmt.wrapError") {
+		t.Fatalf("logs must never contain *fmt.wrapError:\n%s", logs)
+	}
+	if !strings.Contains(logs, "error_type=imap_unsafe_login") {
+		t.Fatalf("expected error_type=imap_unsafe_login in logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "backoff=60ms") && !strings.Contains(logs, "backoff=120ms") {
+		t.Fatalf("expected persistent error backoff escalation beyond ReconnectMaxDelay (30ms), logs:\n%s", logs)
+	}
+
+	// Verify 24h cooldown allows a reminder alert, and recovery -> re-failure alerts immediately.
+	clkMu.Lock()
+	now = now.Add(23 * time.Hour)
+	clkMu.Unlock()
+	if err := mgr.recordIMAPAuthError(ctx, acc.ID, "still unsafe"); err != nil {
+		t.Fatal(err)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+		t.Fatalf("expected alert suppressed at 23h (<24h cooldown), got %d", len(dels))
+	}
+
+	clkMu.Lock()
+	now = now.Add(1 * time.Hour)
+	clkMu.Unlock()
+	if err := mgr.recordIMAPAuthError(ctx, acc.ID, "still unsafe at 24h"); err != nil {
+		t.Fatal(err)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 2 {
+		t.Fatalf("expected reminder alert at 24h cooldown, got %d", len(dels))
+	}
+
+	// Recover account to ok -> next auth failure alerts immediately even within 24h.
+	if err := db.UpdateAccountStatus(ctx, store.DB(), acc.ID, "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	clkMu.Lock()
+	now = now.Add(5 * time.Minute)
+	clkMu.Unlock()
+	if err := mgr.recordIMAPAuthError(ctx, acc.ID, "new failure after recovery"); err != nil {
+		t.Fatal(err)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 3 {
+		t.Fatalf("expected immediate alert on transition from ok -> auth_error, got %d", len(dels))
+	}
+}
+
+type backoffRecord struct {
+	errType string
+	backoff time.Duration
+}
+
+type captureBackoffHandler struct {
+	mu      sync.Mutex
+	records []backoffRecord
+}
+
+func (h *captureBackoffHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *captureBackoffHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "imap sync worker disconnected; backing off" {
+		return nil
+	}
+	var rec backoffRecord
+	r.Attrs(func(a slog.Attr) bool {
+		switch a.Key {
+		case "error_type":
+			rec.errType = a.Value.String()
+		case "backoff":
+			rec.backoff = a.Value.Duration()
+		}
+		return true
+	})
+	h.mu.Lock()
+	h.records = append(h.records, rec)
+	h.mu.Unlock()
+	return nil
+}
+func (h *captureBackoffHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureBackoffHandler) WithGroup(string) slog.Handler      { return h }
+
+type sequencedErrorDialer struct {
+	mu     sync.Mutex
+	errs   []error
+	calls  atomic.Int32
+	notify chan int
+}
+
+func (d *sequencedErrorDialer) Dial(_ context.Context, _ *db.Account, _ AuthCredentials) (IMAPSession, error) {
+	idx := int(d.calls.Add(1)) - 1
+	d.mu.Lock()
+	var err error
+	if idx < len(d.errs) {
+		err = d.errs[idx]
+	} else {
+		err = d.errs[len(d.errs)-1]
+	}
+	d.mu.Unlock()
+	if d.notify != nil {
+		select {
+		case d.notify <- idx + 1:
+		default:
+		}
+	}
+	return nil, err
+}
+
+// P1-3 Regression: Switching from persistent policy/auth errors (backoff > ReconnectMaxDelay)
+// back to a transient error (e.g. EOF) must clamp waitDelay to <= ReconnectMaxDelay.
+func TestBackoffClampedWhenSwitchingFromPersistentToTransientError(t *testing.T) {
+	ctx := context.Background()
+	store, _, cipher, _, oauthMgr, engine, _ := setupSyncTestEnv(t)
+
+	encCreds, _ := cipher.EncryptCredentials(&crypto.AccountCredentials{
+		Username: "user@example.org",
+		Password: "synthetic-password",
+	})
+	acc := &db.Account{
+		Name:                 "BackoffClampBox",
+		Email:                "user@example.org",
+		ProviderType:         "generic",
+		IMAPHost:             "imap.example.org",
+		IMAPPort:             993,
+		AuthType:             "password",
+		EncryptedCredentials: encCreds,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+
+	unsafeErr := &imap.Error{Type: imap.StatusResponseTypeNo, Text: "Unsafe Login"}
+	dialer := &sequencedErrorDialer{
+		errs: []error{
+			unsafeErr, // 1: 10ms -> next 20ms
+			unsafeErr, // 2: 20ms -> next 30ms
+			unsafeErr, // 3 (threshold): 30ms -> next 60ms (> ReconnectMaxDelay)
+			unsafeErr, // 4: 60ms -> next 120ms (> ReconnectMaxDelay)
+			io.EOF,    // 5 (transient): MUST be clamped to <= ReconnectMaxDelay (30ms)
+		},
+	}
+
+	handler := &captureBackoffHandler{}
+	mgr := NewManager(store, engine, dialer, NewCredentialResolver(cipher, oauthMgr), ManagerConfig{
+		ReconnectInitialDelay:    10 * time.Millisecond,
+		ReconnectMaxDelay:        30 * time.Millisecond,
+		PersistentErrorMaxDelay:  180 * time.Millisecond,
+		PersistentErrorThreshold: 3,
+		Logger:                   slog.New(handler),
+	})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		handler.mu.Lock()
+		n := len(handler.records)
+		handler.mu.Unlock()
+		if n >= 5 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mgr.Stop()
+
+	handler.mu.Lock()
+	recs := append([]backoffRecord(nil), handler.records...)
+	handler.mu.Unlock()
+
+	if len(recs) < 5 {
+		t.Fatalf("expected at least 5 backoff records, got %d: %+v", len(recs), recs)
+	}
+	if recs[3].errType != "imap_unsafe_login" || recs[3].backoff <= 30*time.Millisecond {
+		t.Fatalf("expected 4th persistent error to escalate beyond 30ms, got %+v", recs[3])
+	}
+	if recs[4].errType != "eof" {
+		t.Fatalf("expected 5th error to be eof, got %+v", recs[4])
+	}
+	if recs[4].backoff > 30*time.Millisecond {
+		t.Fatalf("transient error after persistent backoff was NOT clamped to ReconnectMaxDelay (30ms): got %v", recs[4].backoff)
+	}
+}
+
+type sentFailSession struct {
+	*fakeIMAPSession
+	sentSelectErr error
+}
+
+func (s *sentFailSession) Select(ctx context.Context, mailbox string, readOnly bool) (*MailboxStatus, error) {
+	if s.sentSelectErr != nil && strings.EqualFold(mailbox, "Sent") {
+		return nil, s.sentSelectErr
+	}
+	return s.fakeIMAPSession.Select(ctx, mailbox, readOnly)
+}
+
+type sentFailDialer struct {
+	mu            sync.Mutex
+	server        *fakeIMAPServer
+	sentSelectErr error
+}
+
+func (d *sentFailDialer) Dial(_ context.Context, _ *db.Account, _ AuthCredentials) (IMAPSession, error) {
+	d.mu.Lock()
+	err := d.sentSelectErr
+	d.mu.Unlock()
+	return &sentFailSession{
+		fakeIMAPSession: &fakeIMAPSession{srv: d.server},
+		sentSelectErr:   err,
+	}, nil
+}
+
+// P1-4 Regression: Intermediate INBOX cursor updates during a partial sync pass must NOT
+// overwrite sync_status=auth_error to "syncing" and thereby bypass 24h account.auth_error dedup
+// when Sent continues to fail with auth_error on subsequent retries.
+func TestAuthErrorDedupPreservedAcrossInboxNewMailAndSentAuthFailure(t *testing.T) {
+	ctx := context.Background()
+	store, _, cipher, _, oauthMgr, engine, _ := setupSyncTestEnv(t)
+
+	encCreds, _ := cipher.EncryptCredentials(&crypto.AccountCredentials{
+		Username: "user@example.org",
+		Password: "synthetic-password",
+	})
+	acc := &db.Account{
+		Name:                 "PartialProgressBox",
+		Email:                "user@example.org",
+		ProviderType:         "generic",
+		IMAPHost:             "imap.example.org",
+		IMAPPort:             993,
+		AuthType:             "password",
+		EncryptedCredentials: encCreds,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	sub := &db.WebhookSubscription{
+		Name:                "Auth Alert Hook",
+		URL:                 "https://hooks.example.org/auth",
+		EventsJSON:          `["account.auth_error"]`,
+		Enabled:             true,
+		IncludeWorkAccounts: true,
+	}
+	if err := db.CreateWebhookSubscription(ctx, store.DB(), sub); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newFakeIMAPServer(false, false, false, false)
+	raw1 := "From: alice@example.org\r\nTo: user@example.org\r\nDate: Fri, 25 Dec 2026 09:00:00 +0000\r\nMessage-ID: <inbox-1@example.org>\r\nSubject: Inbox 1\r\n\r\nBody 1"
+	srv.appendMessage("INBOX", raw1, false, false)
+
+	dialer := &sentFailDialer{
+		server:        srv,
+		sentSelectErr: &imap.Error{Type: imap.StatusResponseTypeNo, Text: "Unsafe Login"},
+	}
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	mgr := NewManager(store, engine, dialer, NewCredentialResolver(cipher, oauthMgr), ManagerConfig{
+		AuthErrorAlertCooldown: 24 * time.Hour,
+		Clock:                  func() time.Time { return now },
+	})
+
+	// Pass 1: INBOX ingests UID 1, then Sent fails with Unsafe Login -> 1st alert enqueued.
+	if err := mgr.SyncAccountOnce(ctx, acc.ID); err == nil {
+		t.Fatal("expected pass 1 to fail on Sent select")
+	}
+	got1, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if got1.SyncStatus != "auth_error" || got1.LastUID != 1 {
+		t.Fatalf("after pass 1: status=%q last_uid=%d, want auth_error / 1", got1.SyncStatus, got1.LastUID)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+		t.Fatalf("after pass 1: expected 1 auth_error alert, got %d", len(dels))
+	}
+
+	// Pass 2 (5 minutes later): New INBOX mail (UID 2) arrives and is ingested, cursor advances,
+	// then Sent STILL fails with Unsafe Login -> must stay auth_error and NOT fire a 2nd alert!
+	now = now.Add(5 * time.Minute)
+	raw2 := "From: bob@example.org\r\nTo: user@example.org\r\nDate: Fri, 25 Dec 2026 09:05:00 +0000\r\nMessage-ID: <inbox-2@example.org>\r\nSubject: Inbox 2\r\n\r\nBody 2"
+	srv.appendMessage("INBOX", raw2, false, false)
+	if err := mgr.SyncAccountOnce(ctx, acc.ID); err == nil {
+		t.Fatal("expected pass 2 to fail on Sent select")
+	}
+	got2, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if got2.SyncStatus != "auth_error" || got2.LastUID != 2 {
+		t.Fatalf("after pass 2: status=%q last_uid=%d, want auth_error / 2", got2.SyncStatus, got2.LastUID)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+		t.Fatalf("after pass 2 with new INBOX mail: duplicate auth_error alert bypassed 24h dedup (got %d)", len(dels))
+	}
+
+	// Pass 3: Sent recovers -> entire sync pass succeeds and resets status to ok.
+	dialer.mu.Lock()
+	dialer.sentSelectErr = nil
+	dialer.mu.Unlock()
+	now = now.Add(5 * time.Minute)
+	if err := mgr.SyncAccountOnce(ctx, acc.ID); err != nil {
+		t.Fatalf("expected pass 3 to succeed after Sent recovery, got %v", err)
+	}
+	got3, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if got3.SyncStatus != "ok" || got3.LastError != "" {
+		t.Fatalf("after recovery: status=%q last_error=%q, want ok / empty", got3.SyncStatus, got3.LastError)
+	}
+}
+
+// P1-5 Regression: Raw upstream errors containing Basic Auth headers, URL userinfo, or
+// JSON-quoted secrets must never be stored in accounts.last_error or emitted to Outbox payloads.
+func TestSafeIMAPErrorNeverLeaksCredentialsToLastErrorOrOutbox(t *testing.T) {
+	ctx := context.Background()
+	store, _, cipher, _, oauthMgr, engine, _ := setupSyncTestEnv(t)
+
+	encCreds, _ := cipher.EncryptCredentials(&crypto.AccountCredentials{
+		Username: "user@example.org",
+		Password: "synthetic-password",
+	})
+	acc := &db.Account{
+		Name:                 "RedactionBox",
+		Email:                "user@example.org",
+		ProviderType:         "generic",
+		IMAPHost:             "imap.example.org",
+		IMAPPort:             993,
+		AuthType:             "password",
+		EncryptedCredentials: encCreds,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	sub := &db.WebhookSubscription{
+		Name:                "Redaction Hook",
+		URL:                 "https://hooks.example.org/auth",
+		EventsJSON:          `["account.auth_error"]`,
+		Enabled:             true,
+		IncludeWorkAccounts: true,
+	}
+	if err := db.CreateWebhookSubscription(ctx, store.DB(), sub); err != nil {
+		t.Fatal(err)
+	}
+
+	forbiddenSecrets := []string{
+		"YWRtaW46c3VwZXJzZWNyZXQ=",
+		"urlpass99",
+		"alice:urlpass99",
+		"json_secret_tok_88",
+		"json_pw_77",
+	}
+
+	// 1) Auth error with Basic Auth, URL userinfo, and JSON-quoted secrets.
+	authLeakErr := errors.New(`authentication failed: Authorization: Basic YWRtaW46c3VwZXJzZWNyZXQ= via https://alice:urlpass99@proxy.example.org/imap {"access_token":"json_secret_tok_88","password":"json_pw_77"}`)
+	dialer1 := &sequencedErrorDialer{errs: []error{authLeakErr}}
+	mgr1 := NewManager(store, engine, dialer1, NewCredentialResolver(cipher, oauthMgr), ManagerConfig{})
+	if err := mgr1.SyncAccountOnce(ctx, acc.ID); err == nil {
+		t.Fatal("expected auth error")
+	}
+
+	gotAcc, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if gotAcc.SyncStatus != "auth_error" {
+		t.Fatalf("expected auth_error, got %q", gotAcc.SyncStatus)
+	}
+	if !strings.Contains(gotAcc.LastError, "dial/auth") || !strings.Contains(gotAcc.LastError, "auth_failed") {
+		t.Fatalf("expected controlled safe stage/class in last_error, got %q", gotAcc.LastError)
+	}
+	dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError)
+	if len(dels) != 1 {
+		t.Fatalf("expected 1 outbox alert, got %d", len(dels))
+	}
+	for _, secret := range forbiddenSecrets {
+		if strings.Contains(gotAcc.LastError, secret) {
+			t.Fatalf("secret %q leaked into accounts.last_error: %q", secret, gotAcc.LastError)
+		}
+		if strings.Contains(dels[0].PayloadJSON, secret) {
+			t.Fatalf("secret %q leaked into webhook outbox payload: %s", secret, dels[0].PayloadJSON)
+		}
+	}
+
+	// 2) Generic non-auth error with Basic Auth, URL userinfo, and JSON-quoted secrets.
+	genericLeakErr := errors.New(`unexpected proxy error Authorization: Basic YWRtaW46c3VwZXJzZWNyZXQ= https://alice:urlpass99@proxy.example.org {"password":"json_pw_77"}`)
+	dialer2 := &sequencedErrorDialer{errs: []error{genericLeakErr}}
+	mgr2 := NewManager(store, engine, dialer2, NewCredentialResolver(cipher, oauthMgr), ManagerConfig{})
+	if err := mgr2.SyncAccountOnce(ctx, acc.ID); err == nil {
+		t.Fatal("expected generic error")
+	}
+	gotAcc2, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if gotAcc2.SyncStatus != "error" || !strings.Contains(gotAcc2.LastError, "dial/auth: unknown:") {
+		t.Fatalf("expected controlled safe error summary, got status=%q last_error=%q", gotAcc2.SyncStatus, gotAcc2.LastError)
+	}
+	for _, secret := range forbiddenSecrets {
+		if strings.Contains(gotAcc2.LastError, secret) {
+			t.Fatalf("secret %q leaked into generic accounts.last_error: %q", secret, gotAcc2.LastError)
+		}
+	}
+}
+
+// P1-4 Root-Fix Regression: Background OAuth token auto-refresh must NOT overwrite an active
+// IMAP auth_error to "ok" and clear last_error; otherwise the next IMAP failure looks like a
+// fresh transition and fires repeated account.auth_error alerts within the 24h cooldown.
+func TestOAuthAutoRefreshPreservesPersistentIMAPAuthErrorDedup(t *testing.T) {
+	ctx := context.Background()
+	store, _, cipher, _, _, engine, _ := setupSyncTestEnv(t)
+
+	var refreshCalls atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := refreshCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": fmt.Sprintf("fresh-access-token-%d", n),
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	}))
+	defer tokenSrv.Close()
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	oauthMgr := oauth.NewManager(store, cipher, oauth.Config{
+		Google: oauth.ProviderConfig{
+			ClientID:     "synthetic-client-id",
+			ClientSecret: "synthetic-client-secret",
+			AuthURL:      tokenSrv.URL + "/auth",
+			TokenURL:     tokenSrv.URL + "/token",
+		},
+		HTTPClient: tokenSrv.Client(),
+		Clock:      clock,
+	})
+
+	encCreds, err := cipher.EncryptCredentials(&crypto.AccountCredentials{
+		Provider:     oauth.ProviderGoogle,
+		Username:     "oauth-user@example.test",
+		AccessToken:  "initial-access-token",
+		RefreshToken: "synthetic-refresh-token",
+		Expiry:       now.Add(30 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := &db.Account{
+		Name:                 "OAuthIMAPAuthErrBox",
+		Email:                "oauth-user@example.test",
+		ProviderType:         "gmail",
+		IMAPHost:             "imap.gmail.com",
+		IMAPPort:             993,
+		AuthType:             "oauth2",
+		EncryptedCredentials: encCreds,
+		SyncStatus:           "ok",
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	sub := &db.WebhookSubscription{
+		Name:                "OAuth IMAP Alert Hook",
+		URL:                 "https://hooks.example.test/auth",
+		EventsJSON:          `["account.auth_error"]`,
+		Enabled:             true,
+		IncludeWorkAccounts: true,
+	}
+	if err := db.CreateWebhookSubscription(ctx, store.DB(), sub); err != nil {
+		t.Fatal(err)
+	}
+
+	dialer := &sequencedErrorDialer{
+		errs: []error{&imap.Error{Type: imap.StatusResponseTypeNo, Text: "Unsafe Login"}},
+	}
+	mgr := NewManager(store, engine, dialer, NewCredentialResolver(cipher, oauthMgr), ManagerConfig{
+		AuthErrorAlertCooldown: 24 * time.Hour,
+		Clock:                  clock,
+	})
+
+	// 1) Initial IMAP sync fails with persistent IMAP policy/auth error -> 1st alert enqueued.
+	if err := mgr.SyncAccountOnce(ctx, acc.ID); err == nil {
+		t.Fatal("expected initial IMAP sync to fail with Unsafe Login")
+	}
+	got1, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if got1.SyncStatus != "auth_error" || !strings.Contains(got1.LastError, "imap_unsafe_login") {
+		t.Fatalf("after 1st IMAP failure: status=%q last_error=%q", got1.SyncStatus, got1.LastError)
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+		t.Fatalf("expected 1 alert after 1st IMAP failure, got %d", len(dels))
+	}
+
+	// 2) Advance 25 minutes so access token is within refresh lead (<10m left).
+	//    EnsureAccessToken auto-refreshes token successfully, then IMAP still fails.
+	//    Status MUST stay auth_error across token refresh and MUST NOT enqueue a 2nd alert!
+	now = now.Add(25 * time.Minute)
+	tok, _, err := oauthMgr.EnsureAccessToken(ctx, acc.ID)
+	if err != nil || tok != "fresh-access-token-1" || refreshCalls.Load() != 1 {
+		t.Fatalf("expected OAuth auto-refresh to succeed: tok=%q calls=%d err=%v", tok, refreshCalls.Load(), err)
+	}
+	afterRefresh, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if afterRefresh.SyncStatus != "auth_error" || afterRefresh.LastError != got1.LastError {
+		t.Fatalf("OAuth auto-refresh cleared persistent IMAP auth_error: status=%q last_error=%q (want %q)",
+			afterRefresh.SyncStatus, afterRefresh.LastError, got1.LastError)
+	}
+
+	if err := mgr.SyncAccountOnce(ctx, acc.ID); err == nil {
+		t.Fatal("expected 2nd IMAP sync to fail with Unsafe Login")
+	}
+	if dels, _ := db.ListWebhookDeliveries(ctx, store.DB(), archive.EventAccountAuthError); len(dels) != 1 {
+		t.Fatalf("OAuth auto-refresh bypassed 24h auth_error dedup: expected 1 alert, got %d", len(dels))
+	}
+
+	// 3) Conversely, when last_error IS an OAuth refresh error, a successful background
+	//    token refresh SHOULD recover sync_status to "ok" and clear last_error.
+	if err := db.UpdateAccountStatus(ctx, store.DB(), acc.ID, "auth_error", "oauth_refresh_failed: invalid_grant (http 400)"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(55 * time.Minute)
+	if _, _, err := oauthMgr.EnsureAccessToken(ctx, acc.ID); err != nil {
+		t.Fatalf("expected 2nd OAuth refresh to succeed: %v", err)
+	}
+	afterOAuthRecover, _ := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if afterOAuthRecover.SyncStatus != "ok" || afterOAuthRecover.LastError != "" {
+		t.Fatalf("expected OAuth-originated auth_error to recover to ok after refresh, got status=%q last_error=%q",
+			afterOAuthRecover.SyncStatus, afterOAuthRecover.LastError)
 	}
 }

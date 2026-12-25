@@ -154,8 +154,38 @@ func TestSessionCookieSignVerifyTamperExpiryAndSecureFlag(t *testing.T) {
 	checkCookie("plain-http", plainReq, false)
 
 	xfpReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/auth/login", nil)
+	xfpReq.RemoteAddr = "127.0.0.1:54321"
 	xfpReq.Header.Set("X-Forwarded-Proto", "https")
-	checkCookie("xfp-https", xfpReq, true)
+	checkCookie("xfp-https-trusted-loopback", xfpReq, true)
+
+	// Untrusted remote peer spoofing X-Forwarded-Proto MUST be ignored (Secure=false).
+	spoofedXFPReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/auth/login", nil)
+	spoofedXFPReq.RemoteAddr = "198.51.100.25:54321"
+	spoofedXFPReq.Header.Set("X-Forwarded-Proto", "https")
+	checkCookie("xfp-https-untrusted-peer-ignored", spoofedXFPReq, false)
+
+	// Explicitly configured trusted proxy CIDR is honored.
+	prefixes, err := ParseTrustedProxies("172.18.0.0/16")
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+	proxyMgr, err := NewSessionManager(
+		[]byte("super-secret-session-signing-key-32b"),
+		WithSessionTTL(1*time.Hour),
+		WithSessionClock(func() time.Time { return now }),
+		WithTrustedProxies(prefixes),
+	)
+	if err != nil {
+		t.Fatalf("NewSessionManager proxyMgr: %v", err)
+	}
+	dockerProxyReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/auth/login", nil)
+	dockerProxyReq.RemoteAddr = "172.18.0.1:44444"
+	dockerProxyReq.Header.Set("X-Forwarded-Proto", "https")
+	rrProxy := httptest.NewRecorder()
+	proxyMgr.SetCookie(rrProxy, dockerProxyReq, tok)
+	if cookies := rrProxy.Result().Cookies(); len(cookies) != 1 || !cookies[0].Secure {
+		t.Fatalf("expected Secure=true for explicitly trusted proxy CIDR, got %+v", cookies)
+	}
 
 	tlsReq := httptest.NewRequest(http.MethodPost, "https://mailhub.example.test/api/auth/login", nil)
 	tlsReq.TLS = &tls.ConnectionState{}
@@ -208,6 +238,7 @@ func TestCSRFMiddleware(t *testing.T) {
 		name       string
 		method     string
 		host       string
+		remoteAddr string
 		headers    map[string]string
 		wantStatus int
 	}{
@@ -227,15 +258,28 @@ func TestCSRFMiddleware(t *testing.T) {
 			wantStatus: http.StatusOK,
 		},
 		{
-			name:   "POST configured public HTTPS origin allowed behind proxy",
-			method: http.MethodPost,
-			host:   "127.0.0.1:18420",
+			name:       "POST configured public HTTPS origin allowed behind trusted loopback proxy",
+			method:     http.MethodPost,
+			host:       "127.0.0.1:18420",
+			remoteAddr: "127.0.0.1:50000",
 			headers: map[string]string{
 				"X-Forwarded-Proto": "https",
 				"X-Forwarded-Host":  "mail.example.org:8443",
 				"Origin":            "https://mail.example.org:8443",
 			},
 			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "POST spoofed X-Forwarded-Host from untrusted peer rejected 403",
+			method:     http.MethodPost,
+			host:       "127.0.0.1:18420",
+			remoteAddr: "198.51.100.77:50000",
+			headers: map[string]string{
+				"X-Forwarded-Proto": "https",
+				"X-Forwarded-Host":  "evil.example.net",
+				"Origin":            "https://evil.example.net",
+			},
+			wantStatus: http.StatusForbidden,
 		},
 		{
 			name:   "POST cross-origin Origin rejected 403",
@@ -252,6 +296,26 @@ func TestCSRFMiddleware(t *testing.T) {
 			host:   "192.0.2.3",
 			headers: map[string]string{
 				"Referer": "https://evil.example.net/steal",
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:   "POST Sec-Fetch-Site same-origin allowed",
+			method: http.MethodPost,
+			host:   "192.0.2.3",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Content-Type":   "application/json",
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:   "POST Sec-Fetch-Site same-site rejected 403",
+			method: http.MethodPost,
+			host:   "192.0.2.3",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-site",
+				"Content-Type":   "application/json",
 			},
 			wantStatus: http.StatusForbidden,
 		},
@@ -289,6 +353,9 @@ func TestCSRFMiddleware(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, "http://"+tc.host+"/api/messages/1/archive", nil)
 			req.Host = tc.host
+			if tc.remoteAddr != "" {
+				req.RemoteAddr = tc.remoteAddr
+			}
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
@@ -298,5 +365,46 @@ func TestCSRFMiddleware(t *testing.T) {
 				t.Fatalf("status=%d want=%d body=%s", rr.Code, tc.wantStatus, rr.Body.String())
 			}
 		})
+	}
+}
+
+func TestTrustedProxyHelpers(t *testing.T) {
+	prefixes, err := ParseTrustedProxies("172.18.0.0/16, 10.1.2.3")
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+	if _, err := ParseTrustedProxies("not-an-ip"); err == nil {
+		t.Fatal("expected error for invalid trusted proxy entry")
+	}
+
+	mkReq := func(remoteAddr string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "http://backend:8080/api/auth/login", nil)
+		r.RemoteAddr = remoteAddr
+		r.Header.Set("X-Forwarded-For", "203.0.113.9")
+		r.Header.Set("X-Forwarded-Host", "mail.example.org")
+		r.Header.Set("X-Forwarded-Proto", "https")
+		return r
+	}
+
+	// Loopback always trusted.
+	loopReq := mkReq("127.0.0.1:12345")
+	if !IsTrustedProxy(loopReq) || !IsHTTPSRequest(loopReq) || TrustedForwardedHost(loopReq) != "mail.example.org" || ClientIP(loopReq) != "203.0.113.9" {
+		t.Fatalf("expected loopback peer to be trusted")
+	}
+
+	// Non-loopback private peer is NOT trusted unless explicitly listed.
+	privReq := mkReq("172.18.0.5:12345")
+	if IsTrustedProxy(privReq) || IsHTTPSRequest(privReq) || TrustedForwardedHost(privReq) != "" || ClientIP(privReq) != "172.18.0.5" {
+		t.Fatalf("expected unconfigured private peer to be untrusted")
+	}
+	if !IsTrustedProxy(privReq, prefixes...) || !IsHTTPSRequestFrom(privReq, prefixes...) ||
+		TrustedForwardedHost(privReq, prefixes...) != "mail.example.org" || ClientIPFrom(privReq, prefixes...) != "203.0.113.9" {
+		t.Fatalf("expected configured private CIDR peer to be trusted")
+	}
+
+	// Public peer is untrusted.
+	pubReq := mkReq("198.51.100.42:12345")
+	if IsTrustedProxy(pubReq, prefixes...) || IsHTTPSRequestFrom(pubReq, prefixes...) || TrustedForwardedHost(pubReq, prefixes...) != "" {
+		t.Fatalf("expected public peer to be untrusted")
 	}
 }

@@ -14,6 +14,16 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// DefaultJournalSizeLimitBytes caps SQLite WAL file retention to 16 MiB after checkpoints.
+const DefaultJournalSizeLimitBytes = 16 * 1024 * 1024
+
+// WALCheckpointResult holds the outcome of SQLite PRAGMA wal_checkpoint(TRUNCATE).
+type WALCheckpointResult struct {
+	Busy               int
+	LogFrames          int
+	CheckpointedFrames int
+}
+
 // ErrNotFound is returned when a requested database record does not exist.
 var ErrNotFound = errors.New("record not found")
 
@@ -64,6 +74,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		q.Add("_pragma", "busy_timeout(5000)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", fmt.Sprintf("journal_size_limit(%d)", DefaultJournalSizeLimitBytes))
 		u.RawQuery = q.Encode()
 		dsn = u.String()
 		path = absPath
@@ -90,7 +101,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		"PRAGMA synchronous = NORMAL",
 	}
 	if !isMemory {
-		pragmas = append([]string{"PRAGMA journal_mode = WAL"}, pragmas...)
+		pragmas = append([]string{
+			"PRAGMA journal_mode = WAL",
+			fmt.Sprintf("PRAGMA journal_size_limit = %d", DefaultJournalSizeLimitBytes),
+		}, pragmas...)
 	}
 	for _, p := range pragmas {
 		if _, err := sqlDB.ExecContext(ctx, p); err != nil {
@@ -366,3 +380,64 @@ func (s *Store) AppliedMigrations(ctx context.Context) ([]MigrationRecord, error
 
 // ReadOnly reports whether the store was opened without migrations or writes.
 func (s *Store) ReadOnly() bool { return s.readOnly }
+
+// CheckpointTruncate runs PRAGMA wal_checkpoint(TRUNCATE) on a writable file-backed store
+// to reclaim unbounded -wal disk usage after bulk writes or backups.
+func (s *Store) CheckpointTruncate(ctx context.Context) (WALCheckpointResult, error) {
+	var res WALCheckpointResult
+	if s == nil || s.db == nil || s.memory || s.readOnly {
+		return res, nil
+	}
+	if err := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(
+		&res.Busy, &res.LogFrames, &res.CheckpointedFrames,
+	); err != nil {
+		return res, fmt.Errorf("wal checkpoint truncate: %w", err)
+	}
+	return res, nil
+}
+
+// CheckpointTruncatePath opens a short-lived connection to sqlitePath and runs
+// PRAGMA wal_checkpoint(TRUNCATE) if the database is currently in WAL mode.
+func CheckpointTruncatePath(ctx context.Context, sqlitePath string) (WALCheckpointResult, error) {
+	var res WALCheckpointResult
+	if strings.TrimSpace(sqlitePath) == "" {
+		return res, nil
+	}
+	absPath, err := filepath.Abs(sqlitePath)
+	if err != nil {
+		return res, fmt.Errorf("resolve sqlite path: %w", err)
+	}
+	u := &url.URL{
+		Scheme: "file",
+		Path:   filepath.ToSlash(absPath),
+	}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", fmt.Sprintf("journal_size_limit(%d)", DefaultJournalSizeLimitBytes))
+	u.RawQuery = q.Encode()
+
+	sqlDB, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return res, fmt.Errorf("open sqlite for wal checkpoint: %w", err)
+	}
+	defer sqlDB.Close()
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+
+	var journalMode string
+	if err := sqlDB.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		return res, fmt.Errorf("inspect journal_mode for wal checkpoint: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(journalMode), "wal") {
+		return res, nil
+	}
+	if _, err := sqlDB.ExecContext(ctx, fmt.Sprintf("PRAGMA journal_size_limit = %d", DefaultJournalSizeLimitBytes)); err != nil {
+		return res, fmt.Errorf("set journal_size_limit for wal checkpoint: %w", err)
+	}
+	if err := sqlDB.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(
+		&res.Busy, &res.LogFrames, &res.CheckpointedFrames,
+	); err != nil {
+		return res, fmt.Errorf("wal checkpoint truncate: %w", err)
+	}
+	return res, nil
+}

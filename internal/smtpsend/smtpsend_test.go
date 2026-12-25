@@ -1605,8 +1605,13 @@ func TestHTMLOnlyReplyAndForwardPreservesFullBodyOver500Chars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IngestLocal html-only: %v", err)
 	}
-	if ing.Message.TextBody != "" {
-		t.Fatalf("expected HTML-only email to have empty TextBody, got %q", ing.Message.TextBody)
+	if ing.Message.TextBody == "" || !strings.Contains(ing.Message.TextBody, tailMarker) {
+		t.Fatalf("expected HTML-only email to backfill searchable TextBody containing %q, got %q", tailMarker, ing.Message.TextBody)
+	}
+	for _, forbidden := range []string{"SECRET_SCRIPT_LEAK", "secret-css", "Hidden Title", "hidden html comment"} {
+		if strings.Contains(ing.Message.TextBody, forbidden) {
+			t.Fatalf("HTML-only backfilled TextBody leaked %q: %q", forbidden, ing.Message.TextBody)
+		}
 	}
 	if len([]rune(ing.Message.Snippet)) > 240 {
 		t.Fatalf("expected Snippet to be <= 240 runes, got %d", len([]rune(ing.Message.Snippet)))
@@ -1616,26 +1621,164 @@ func TestHTMLOnlyReplyAndForwardPreservesFullBodyOver500Chars(t *testing.T) {
 	}
 
 	// Verify BOTH forward and reply preserve complete text (>500 chars) including tailMarker,
-	// with scripts/styles stripped and HTML entities decoded.
-	for _, mode := range []string{db.DraftModeForward, db.DraftModeReply} {
-		cc, err := BuildComposeContext(ctx, store, storageMgr, ing.Message.ID, mode)
-		if err != nil {
-			t.Fatalf("BuildComposeContext(%s): %v", mode, err)
-		}
-		if len(cc.TextBody) < 550 {
-			t.Fatalf("mode=%s: expected full body (>550 chars), got len=%d:\n%s", mode, len(cc.TextBody), cc.TextBody)
-		}
-		if !strings.Contains(cc.TextBody, tailMarker) {
-			t.Fatalf("mode=%s: missing tail marker %q (body appears truncated):\n%s", mode, tailMarker, cc.TextBody)
-		}
-		if !strings.Contains(cc.TextBody, "<brackets> & non breaking space.") {
-			t.Fatalf("mode=%s: expected decoded HTML entities, got:\n%s", mode, cc.TextBody)
-		}
-		for _, forbidden := range []string{"SECRET_SCRIPT_LEAK", "secret-css", "Hidden Title", "hidden html comment"} {
-			if strings.Contains(cc.TextBody, forbidden) {
-				t.Fatalf("mode=%s: forbidden non-content token %q leaked into body:\n%s", mode, forbidden, cc.TextBody)
+	// with scripts/styles stripped and HTML entities decoded, both with backfilled TextBody
+	// and when reading a legacy historical row whose text_body column is empty.
+	for _, clearTextBody := range []bool{false, true} {
+		if clearTextBody {
+			if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET text_body = '' WHERE id = ?`, ing.Message.ID); err != nil {
+				t.Fatalf("clear legacy text_body: %v", err)
 			}
 		}
+		for _, mode := range []string{db.DraftModeForward, db.DraftModeReply} {
+			cc, err := BuildComposeContext(ctx, store, storageMgr, ing.Message.ID, mode)
+			if err != nil {
+				t.Fatalf("clearTextBody=%v mode=%s BuildComposeContext: %v", clearTextBody, mode, err)
+			}
+			if len(cc.TextBody) < 550 {
+				t.Fatalf("clearTextBody=%v mode=%s: expected full body (>550 chars), got len=%d:\n%s", clearTextBody, mode, len(cc.TextBody), cc.TextBody)
+			}
+			if !strings.Contains(cc.TextBody, tailMarker) {
+				t.Fatalf("clearTextBody=%v mode=%s: missing tail marker %q (body appears truncated):\n%s", clearTextBody, mode, tailMarker, cc.TextBody)
+			}
+			if !strings.Contains(cc.TextBody, "<brackets> & non breaking space.") {
+				t.Fatalf("clearTextBody=%v mode=%s: expected decoded HTML entities, got:\n%s", clearTextBody, mode, cc.TextBody)
+			}
+			for _, forbidden := range []string{"SECRET_SCRIPT_LEAK", "secret-css", "Hidden Title", "hidden html comment"} {
+				if strings.Contains(cc.TextBody, forbidden) {
+					t.Fatalf("clearTextBody=%v mode=%s: forbidden non-content token %q leaked into body:\n%s", clearTextBody, mode, forbidden, cc.TextBody)
+				}
+			}
+		}
+	}
+}
+
+// P1-1 Regression: Long HTML-only emails (>64 KiB) whose indexed TextBody was capped at
+// MaxIndexedHTMLTextBytes must NOT lose their tail when quoted in reply/forward compose-context,
+// while genuine multipart/alternative text/plain parts retain strict priority.
+func TestBuildComposeContextLongHTMLOnlyExceeds64KiBPreservesTail(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	storageMgr, err := storage.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("storage.NewManager: %v", err)
+	}
+	defer storageMgr.Close()
+
+	acc := &db.Account{
+		Name:         "LongHTMLReplyAcc",
+		Email:        "owner@example.org",
+		ProviderType: "generic",
+		Sensitivity:  db.SensitivityPersonal,
+	}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	eng := archive.NewEngine(store, storageMgr)
+
+	const tailMarker = "OVER_64K_HTML_TAIL_MARKER_2026"
+	hugeHTML := `<!DOCTYPE html><html><head><title>Hidden</title><body><p>` +
+		strings.Repeat("Long quarterly ledger row for audit reconciliation. ", 1600) +
+		`</p><p>` + tailMarker + `</p></body></html>`
+
+	rawHTMLOnly := strings.Join([]string{
+		"From: Finance <finance@partner.test>",
+		"To: owner@example.org",
+		"Date: Tue, 08 Dec 2026 11:00:00 +0000",
+		"Message-ID: <long-html-over-64k@partner.test>",
+		"Subject: Oversized HTML Ledger",
+		"MIME-Version: 1.0",
+		`Content-Type: text/html; charset="utf-8"`,
+		"",
+		hugeHTML,
+	}, "\r\n")
+
+	ing, err := eng.IngestLocal(ctx, archive.IngestRequest{
+		AccountID: acc.ID,
+		Raw:       strings.NewReader(rawHTMLOnly),
+	})
+	if err != nil {
+		t.Fatalf("IngestLocal huge html-only: %v", err)
+	}
+	if !ing.Message.TextBodyDerived {
+		t.Fatal("expected persisted text_body_derived=true for HTML-only email")
+	}
+	if len(ing.Message.TextBody) == 0 || len(ing.Message.TextBody) > mimeparse.MaxIndexedHTMLTextBytes {
+		t.Fatalf("expected capped indexed TextBody <= %d, got %d", mimeparse.MaxIndexedHTMLTextBytes, len(ing.Message.TextBody))
+	}
+	if strings.Contains(ing.Message.TextBody, tailMarker) {
+		t.Fatal("test setup error: tailMarker must fall beyond 64 KiB indexed TextBody cap")
+	}
+
+	// Also simulate an older/different parser backfill stored in text_body while text_body_derived=1:
+	// quoting must still convert full HTMLBody rather than relying on prefix equality.
+	for _, overwriteLegacyDerived := range []bool{false, true} {
+		if overwriteLegacyDerived {
+			if _, err := store.DB().ExecContext(ctx, `UPDATE messages SET text_body = 'LEGACY_DIFFERENT_PARSER_TEXT' WHERE id = ?`, ing.Message.ID); err != nil {
+				t.Fatalf("overwrite derived text_body: %v", err)
+			}
+		}
+		for _, mode := range []string{db.DraftModeReply, db.DraftModeForward} {
+			cc, err := BuildComposeContext(ctx, store, storageMgr, ing.Message.ID, mode)
+			if err != nil {
+				t.Fatalf("overwrite=%v BuildComposeContext(%s): %v", overwriteLegacyDerived, mode, err)
+			}
+			if !strings.Contains(cc.TextBody, tailMarker) {
+				t.Fatalf("overwrite=%v mode=%s lost tail beyond 64 KiB cap (len=%d)", overwriteLegacyDerived, mode, len(cc.TextBody))
+			}
+			if len(cc.TextBody) <= mimeparse.MaxIndexedHTMLTextBytes {
+				t.Fatalf("overwrite=%v mode=%s expected complete >64 KiB quoted body, got len=%d", overwriteLegacyDerived, mode, len(cc.TextBody))
+			}
+		}
+	}
+
+	// Genuine multipart/alternative whose text/plain is BYTE-FOR-BYTE IDENTICAL to the 64 KiB
+	// prefix of HTMLToPlainText(hugeHTML) (text_body_derived=0) MUST keep genuine text/plain
+	// without substituting the full HTML tail!
+	exact64KPrefix := mimeparse.HTMLToIndexedPlainText(hugeHTML, mimeparse.MaxIndexedHTMLTextBytes)
+	rawAlt := strings.Join([]string{
+		"From: Finance <finance@partner.test>",
+		"To: owner@example.org",
+		"Date: Tue, 08 Dec 2026 11:05:00 +0000",
+		"Message-ID: <multipart-priority-over-64k@partner.test>",
+		"Subject: Multipart With Identical 64K Prefix",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/alternative; boundary="mix-alt-64k"`,
+		"",
+		"--mix-alt-64k",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		exact64KPrefix,
+		"--mix-alt-64k",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		hugeHTML,
+		"--mix-alt-64k--",
+	}, "\r\n")
+
+	ingAlt, err := eng.IngestLocal(ctx, archive.IngestRequest{
+		AccountID: acc.ID,
+		Raw:       strings.NewReader(rawAlt),
+	})
+	if err != nil {
+		t.Fatalf("IngestLocal multipart: %v", err)
+	}
+	if ingAlt.Message.TextBodyDerived {
+		t.Fatal("expected text_body_derived=false for genuine multipart/alternative")
+	}
+	ccAlt, err := BuildComposeContext(ctx, store, storageMgr, ingAlt.Message.ID, db.DraftModeReply)
+	if err != nil {
+		t.Fatalf("BuildComposeContext multipart reply: %v", err)
+	}
+	if strings.Contains(ccAlt.TextBody, tailMarker) {
+		t.Fatalf("genuine text/plain (text_body_derived=0) matching 64 KiB HTML prefix was wrongly replaced with full HTML tail")
+	}
+	if !strings.Contains(ccAlt.TextBody, exact64KPrefix[:120]) {
+		t.Fatalf("expected genuine text/plain body preserved in reply quote")
 	}
 }
 

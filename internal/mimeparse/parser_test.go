@@ -181,6 +181,9 @@ func TestParseHTMLOnlySnippetAndMalformedTolerance(t *testing.T) {
 	if pHTML.Snippet != "Hello World!" {
 		t.Fatalf("HTML snippet = %q, want %q", pHTML.Snippet, "Hello World!")
 	}
+	if pHTML.TextBody != "Hello World!" {
+		t.Fatalf("HTML-only TextBody = %q, want %q", pHTML.TextBody, "Hello World!")
+	}
 
 	// Malformed headers, bad charset, bad date, broken From must NEVER panic and must record ParseWarning.
 	malformed := strings.Join([]string{
@@ -420,5 +423,137 @@ func TestParseFlexibleDateHeaders(t *testing.T) {
 
 	if dt, ok := parseFlexibleDate(""); ok || !dt.IsZero() {
 		t.Fatalf("parseFlexibleDate(%q) = (%v, %v), want zero/false", "", dt, ok)
+	}
+}
+
+func TestHTMLToPlainTextAndIndexedCap(t *testing.T) {
+	rawHTML := `<!doctype html><html><head><title>Hidden Title</title><style>.x{color:red}</style></head>` +
+		`<body><!-- hidden comment --><script>alert("secret")</script><noscript>nojs</noscript>` +
+		`<template>ignored-template</template>` +
+		`<h1>信用卡账单</h1><p>应付金额：&yen;1,234.50 &amp; &lt;明细&gt;&nbsp;已出账</p>` +
+		`<ul><li>商户A</li><li>商户B</li></ul>` +
+		`<table><tr><td>列1</td><td>列2</td></tr></table>` +
+		`</body></html>`
+
+	plain := HTMLToPlainText(rawHTML)
+	for _, want := range []string{"信用卡账单", "应付金额：¥1,234.50 & <明细> 已出账", "- 商户A", "- 商户B", "列1\t列2"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("HTMLToPlainText missing %q:\n%s", want, plain)
+		}
+	}
+	for _, forbidden := range []string{"Hidden Title", "color:red", "hidden comment", "alert(", "nojs", "ignored-template"} {
+		if strings.Contains(plain, forbidden) {
+			t.Fatalf("HTMLToPlainText leaked %q:\n%s", forbidden, plain)
+		}
+	}
+
+	// Verify UTF-8 boundary-safe truncation on multi-byte CJK text exceeding MaxIndexedHTMLTextBytes.
+	hugeHTML := "<p>" + strings.Repeat("电子发票对账单明细", 4000) + "</p>"
+	capped := HTMLToIndexedPlainText(hugeHTML, MaxIndexedHTMLTextBytes)
+	if len(capped) == 0 || len(capped) > MaxIndexedHTMLTextBytes {
+		t.Fatalf("capped len = %d, want (0, %d]", len(capped), MaxIndexedHTMLTextBytes)
+	}
+	if !utf8.ValidString(capped) {
+		t.Fatal("HTMLToIndexedPlainText produced invalid UTF-8")
+	}
+
+	// Verify ParseBytes caps HTML-only TextBody at MaxIndexedHTMLTextBytes while keeping full HTMLBody.
+	rawMail := "From: bank@example.org\r\nTo: owner@example.org\r\nSubject: Huge Statement\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + hugeHTML
+	parsed := ParseBytes([]byte(rawMail))
+	if !parsed.TextBodyDerivedFromHTML {
+		t.Fatal("expected TextBodyDerivedFromHTML=true for HTML-only email")
+	}
+	if len(parsed.TextBody) == 0 || len(parsed.TextBody) > MaxIndexedHTMLTextBytes || !utf8.ValidString(parsed.TextBody) {
+		t.Fatalf("HTML-only parsed TextBody len=%d valid=%v", len(parsed.TextBody), utf8.ValidString(parsed.TextBody))
+	}
+	if len(parsed.HTMLBody) <= MaxIndexedHTMLTextBytes {
+		t.Fatalf("expected full HTMLBody preserved, got len=%d", len(parsed.HTMLBody))
+	}
+}
+
+func TestHTMLToPlainTextImplicitHeadClosure(t *testing.T) {
+	// P1-2: Legal HTML5 omitting </head> (and optionally <body>) must never swallow body text.
+	cases := []struct {
+		name      string
+		rawHTML   string
+		want      string
+		forbidden []string
+	}{
+		{
+			name:      "omitted_head_close_before_body",
+			rawHTML:   `<head><title>T</title><body>正文</body>`,
+			want:      "正文",
+			forbidden: []string{"T"},
+		},
+		{
+			name:      "omitted_head_close_and_body_tag",
+			rawHTML:   `<head><style>.hidden{display:none}</style><title>Ignored</title><p>无显式body标签正文</p>`,
+			want:      "无显式body标签正文",
+			forbidden: []string{"Ignored", "display:none"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := HTMLToPlainText(tc.rawHTML)
+			if got != tc.want {
+				t.Fatalf("HTMLToPlainText(%q) = %q, want %q", tc.rawHTML, got, tc.want)
+			}
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Fatalf("HTMLToPlainText leaked %q in %q", bad, got)
+				}
+			}
+
+			rawMail := "From: bank@example.org\r\nTo: owner@example.org\r\nSubject: Head Closure\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + tc.rawHTML
+			parsed := ParseBytes([]byte(rawMail))
+			if parsed.TextBody != tc.want {
+				t.Fatalf("ParseBytes TextBody = %q, want %q", parsed.TextBody, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseBytesTextBodyDerivedFlag(t *testing.T) {
+	const tailMarker = "LONG_HTML_TAIL_MARKER_BEYOND_64K"
+	hugeHTML := "<html><body><p>" + strings.Repeat("Statement line item details for reconciliation. ", 1800) + "</p><p>" + tailMarker + "</p></body></html>"
+
+	// 1) Long HTML-only email (>64 KiB): TextBody is capped at 64 KiB for FTS5 and
+	//    explicitly flagged as TextBodyDerivedFromHTML=true.
+	rawHTMLOnly := "From: bank@example.org\r\nTo: owner@example.org\r\nSubject: Long HTML\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + hugeHTML
+	parsedHTMLOnly := ParseBytes([]byte(rawHTMLOnly))
+	if !parsedHTMLOnly.TextBodyDerivedFromHTML {
+		t.Fatal("expected TextBodyDerivedFromHTML=true for HTML-only message")
+	}
+	if strings.Contains(parsedHTMLOnly.TextBody, tailMarker) {
+		t.Fatal("test setup error: indexed TextBody should have been capped before tailMarker")
+	}
+
+	// 2) Genuine multipart/alternative whose text/plain equals the exact 64 KiB prefix of
+	//    HTMLToPlainText(hugeHTML): MUST still record TextBodyDerivedFromHTML=false.
+	exact64KPrefix := HTMLToIndexedPlainText(hugeHTML, MaxIndexedHTMLTextBytes)
+	rawMultipart := strings.Join([]string{
+		"From: sender@example.org",
+		"To: owner@example.org",
+		"Subject: Multipart Identical Prefix",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/alternative; boundary="b-alt-1"`,
+		"",
+		"--b-alt-1",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		exact64KPrefix,
+		"--b-alt-1",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		hugeHTML,
+		"--b-alt-1--",
+	}, "\r\n")
+	parsedAlt := ParseBytes([]byte(rawMultipart))
+	if parsedAlt.TextBodyDerivedFromHTML {
+		t.Fatal("expected TextBodyDerivedFromHTML=false for genuine multipart/alternative even when text/plain matches 64 KiB HTML prefix")
+	}
+	if parsedAlt.TextBody != exact64KPrefix {
+		t.Fatalf("expected genuine text/plain preserved verbatim, got len=%d want len=%d", len(parsedAlt.TextBody), len(exact64KPrefix))
 	}
 }

@@ -192,6 +192,22 @@ func CountWebhookDeliveries(ctx context.Context, q DBTX, f WebhookDeliveryFilter
 	return total, nil
 }
 
+// LastAccountWebhookDeliveryTime returns the creation time of the most recent webhook delivery
+// for (eventType, accountID), or (nil, nil) if none exists.
+func LastAccountWebhookDeliveryTime(ctx context.Context, q DBTX, eventType, accountID string) (*time.Time, error) {
+	var ts sql.NullString
+	err := q.QueryRowContext(ctx, `
+SELECT MAX(created_at)
+FROM webhook_deliveries
+WHERE event_type = ? AND account_id = ?`,
+		eventType, accountID,
+	).Scan(&ts)
+	if err != nil {
+		return nil, fmt.Errorf("query last webhook delivery time for %q/%q: %w", eventType, accountID, err)
+	}
+	return parseNullTime(ts)
+}
+
 // ClaimDueWebhookDeliveries atomically claims up to limit due pending/failed/expired-lease deliveries
 // under a fresh lease token + claimed_until timestamp to prevent duplicate concurrent delivery.
 func ClaimDueWebhookDeliveries(ctx context.Context, s *Store, now time.Time, lease time.Duration, limit int) ([]*WebhookDelivery, error) {

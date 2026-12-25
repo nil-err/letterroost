@@ -8,8 +8,16 @@ private struct ComposeAccount: Decodable, Identifiable {
         let is_default: Bool
     }
     let id, name, email, sync_status: String
+    let sensitivity: String?
+    let allow_custom_from: Bool?
+    let allowed_from_domains: [String]?
     let identities: [Identity]?
     let has_credentials: Bool
+
+    var isWork: Bool { sensitivity == "work" }
+    var allowsCustomFrom: Bool { allow_custom_from == true }
+    var allowedDomains: [String] { allowed_from_domains ?? [] }
+    var menuSectionTitle: String { (name.isEmpty ? email : name) + (isWork ? "（工作邮箱）" : "") }
 
     var senders: [Identity] {
         var result = identities ?? []
@@ -17,6 +25,19 @@ private struct ComposeAccount: Decodable, Identifiable {
             result.insert(Identity(id: "primary", email: email, display_name: "", reply_to: "", is_default: false), at: 0)
         }
         return result
+    }
+
+    func allowsSenderAddress(_ address: String) -> Bool {
+        let clean = address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return false }
+        if senders.contains(where: { $0.email.lowercased() == clean }) { return true }
+        guard allowsCustomFrom else { return false }
+        let parts = clean.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
+        let domain = String(parts[1])
+        let allowed = allowedDomains.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        if allowed.isEmpty { return false }
+        return allowed.contains(domain)
     }
 }
 
@@ -38,6 +59,7 @@ private struct ComposeDraft: Decodable, Identifiable {
     }
 
     let id, account_id, account_email, from_address, from_name, reply_to: String
+    let account_sensitivity: String?
     let subject, text_body, html_body, mode, in_reply_to, reply_to_message_id, forward_source_message_id: String
     let references: [String]
     let to, cc, bcc: [Address]
@@ -55,6 +77,11 @@ private struct ComposeFields: Equatable {
     var bcc = ""
     var subject = ""
     var text = ""
+    var mode = "compose"
+    var inReplyTo = ""
+    var references = [String]()
+    var replyToMessageId = ""
+    var forwardSourceMessageId = ""
 
     var hasContent: Bool {
         [to, cc, bcc, subject, text].contains { !$0.isEmpty }
@@ -90,14 +117,19 @@ private struct ComposeFields: Equatable {
             }
             return Self.split(line)
         }
+        let effectiveMode = original?.mode ?? (mode.isEmpty ? "compose" : mode)
+        let effectiveInReplyTo = original?.in_reply_to ?? inReplyTo
+        let effectiveReferences = original?.references ?? references
+        let effectiveReplyToMessageID = original?.reply_to_message_id ?? replyToMessageId
+        let effectiveForwardSourceID = original?.forward_source_message_id ?? forwardSourceMessageId
         let fields: [String: Any] = [
             "account_id": account, "from_address": from, "from_name": name, "reply_to": replyTo,
             "to": addresses(to, original?.to), "cc": addresses(cc, original?.cc),
             "bcc": addresses(bcc, original?.bcc),
-            "subject": subject, "text_body": text, "mode": original?.mode ?? "compose",
-            "in_reply_to": original?.in_reply_to ?? "", "references": original?.references ?? [],
-            "reply_to_message_id": original?.reply_to_message_id ?? "",
-            "forward_source_message_id": original?.forward_source_message_id ?? ""
+            "subject": subject, "text_body": text, "mode": effectiveMode,
+            "in_reply_to": effectiveInReplyTo, "references": effectiveReferences,
+            "reply_to_message_id": effectiveReplyToMessageID,
+            "forward_source_message_id": effectiveForwardSourceID
         ]
         return try JSONSerialization.data(withJSONObject: fields)
     }
@@ -113,6 +145,9 @@ struct NativeCompose: View {
     @Environment(\.dismiss) private var dismiss
     private let session: WebSession
     private let preferredID: String
+    private let preferredFrom: String
+    private let preferredFromName: String
+    private let preferredReplyTo: String
     @State private var fields: ComposeFields
     @State private var saved = ComposeFields()
     @State private var accounts = [ComposeAccount]()
@@ -123,27 +158,159 @@ struct NativeCompose: View {
     @State private var importing = false
     @State private var confirmingClose = false
     @State private var confirmingSend = false
+    @State private var workUpgradeNotice = false
     @State private var progress: String?
     @State private var problem: String?
     @State private var sent = false
     @State private var completed = false
 
-    init(session: WebSession, accountID: String, to: String, subject: String, bodyText: String) {
+    init(session: WebSession, seed: MailDraftSeed) {
         self.session = session
-        preferredID = accountID
-        _fields = State(initialValue: ComposeFields(to: to, subject: subject, text: bodyText))
+        preferredID = seed.account
+        preferredFrom = seed.from.trimmingCharacters(in: .whitespacesAndNewlines)
+        preferredFromName = seed.fromName.trimmingCharacters(in: .whitespacesAndNewlines)
+        preferredReplyTo = seed.replyTo.trimmingCharacters(in: .whitespacesAndNewlines)
+        _fields = State(initialValue: ComposeFields(
+            to: seed.to,
+            cc: seed.cc,
+            subject: seed.subject,
+            text: seed.body,
+            mode: seed.mode.isEmpty ? "compose" : seed.mode,
+            inReplyTo: seed.inReplyTo,
+            references: seed.references,
+            replyToMessageId: seed.replyToMessageId,
+            forwardSourceMessageId: seed.forwardSourceMessageId
+        ))
+        _showCopies = State(initialValue: !seed.cc.isEmpty)
     }
 
     private var dirty: Bool { draft == nil ? fields.hasContent : fields != saved }
     private var busy: Bool { progress != nil || completed }
-    private var canSave: Bool { !fields.account.isEmpty && !fields.from.isEmpty }
+    private var canSave: Bool { !fields.account.isEmpty && !fields.from.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var account: ComposeAccount? { accounts.first { $0.id == fields.account } }
+
+    private static func rawSensitivity(_ raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    private static func resolveLiveSensitivity(
+        accountID: String,
+        accounts: [ComposeAccount],
+        draft: ComposeDraft?
+    ) -> String? {
+        let matchedAccount = accounts.first { $0.id == accountID }
+        let accSens = rawSensitivity(matchedAccount?.sensitivity)
+        let draftSens: String? = (draft?.account_id == accountID)
+            ? rawSensitivity(draft?.account_sensitivity)
+            : nil
+        if accSens == "work" || draftSens == "work" { return "work" }
+        guard matchedAccount != nil, accSens == "personal" else { return nil }
+        if let draftSens, draftSens != "personal" { return nil }
+        return "personal"
+    }
+
+    private var effectiveSensitivity: String? {
+        let accSens = Self.rawSensitivity(account?.sensitivity)
+        let draftSens: String? = (draft?.account_id == fields.account)
+            ? Self.rawSensitivity(draft?.account_sensitivity)
+            : nil
+        if accSens == "work" || draftSens == "work" { return "work" }
+        if accSens == "personal" && (draftSens == nil || draftSens == "personal") { return "personal" }
+        if accSens == nil && draftSens == "personal" { return "personal" }
+        return nil
+    }
+
+    private var isWorkAccount: Bool { effectiveSensitivity == "work" }
+    private var hasKnownSensitivity: Bool { effectiveSensitivity != nil }
+
+    private var workAccountLabel: String {
+        if let name = account?.name, !name.isEmpty { return name }
+        if let email = draft?.account_email, draft?.account_id == fields.account, !email.isEmpty { return email }
+        return fields.from
+    }
+
+    private var sendConfirmationMessage: String {
+        let prefix: String
+        if workUpgradeNotice && isWorkAccount {
+            prefix = "【检测到工作邮箱变更】该发件账号当前为工作邮箱，已中断原发送流程，请再次确认是否以工作邮箱外发。\n"
+        } else if isWorkAccount {
+            prefix = "【工作邮箱外发】请再次核对收件人与内容，避免敏感信息外泄。\n"
+        } else {
+            prefix = ""
+        }
+        let subject = fields.subject.isEmpty ? "无主题" : fields.subject
+        let recipients = fields.recipients.joined(separator: "、")
+        let attachmentCount = draft?.attachments.count ?? 0
+        return "\(prefix)发件人　\(fields.from)\n主题　\(subject)\n收件地址　\(recipients)\n附件　\(attachmentCount) 个"
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                if isWorkAccount {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("正在使用工作邮箱外发")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.red)
+                                Text("当前账号（\(workAccountLabel)）为工作邮箱，请仔细核对收件人与正文内容，避免敏感信息外泄。")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .listRowBackground(Color.red.opacity(0.1))
+                    }
+                } else if !fields.account.isEmpty && !hasKnownSensitivity {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .foregroundStyle(.orange)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("发件账号敏感级别待核验")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                Text("当前无法确认该账号是否为工作邮箱，发送前将自动刷新并核验。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Button("立即刷新账号") {
+                                    perform("正在刷新账号") {
+                                        accounts = try await fetchAccounts()
+                                    }
+                                }
+                                .font(.caption.weight(.medium))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
                 Section {
                     sender
+                    if let account, account.allowsCustomFrom {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("别名").foregroundStyle(.secondary)
+                                TextField("自定义发件地址", text: $fields.from)
+                                    .keyboardType(.emailAddress)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                            if !account.allowedDomains.isEmpty {
+                                Text("允许域名：\(account.allowedDomains.joined(separator: ", "))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     HStack(alignment: .firstTextBaseline) {
                         recipient("收件人", $fields.to)
                         Button {
@@ -217,11 +384,22 @@ struct NativeCompose: View {
                 Button(draft == nil ? "放弃邮件" : "放弃未保存的修改", role: .destructive) { dismiss() }
                 Button("继续编辑", role: .cancel) {}
             }
-            .confirmationDialog("确认发送邮件？", isPresented: $confirmingSend, titleVisibility: .visible) {
-                Button("发送") { perform("正在发送") { try await send() } }
-                Button("取消", role: .cancel) {}
+            .confirmationDialog(isWorkAccount ? "警告：确认使用工作邮箱外发？" : "确认发送邮件？",
+                                isPresented: $confirmingSend, titleVisibility: .visible) {
+                if isWorkAccount {
+                    Button("确认以工作邮箱发送", role: .destructive) {
+                        workUpgradeNotice = false
+                        perform("正在发送") { try await send(confirmedWork: true) }
+                    }
+                } else {
+                    Button("发送") {
+                        workUpgradeNotice = false
+                        perform("正在发送") { try await send(confirmedWork: false) }
+                    }
+                }
+                Button("取消", role: .cancel) { workUpgradeNotice = false }
             } message: {
-                Text("发件人　\(fields.from)\n主题　\(fields.subject.isEmpty ? "无主题" : fields.subject)\n收件地址　\(fields.recipients.joined(separator: "、"))\n附件　\(draft?.attachments.count ?? 0) 个")
+                Text(sendConfirmationMessage)
             }
             .alert("未能完成操作", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
                 Button("好", role: .cancel) {}
@@ -246,10 +424,13 @@ struct NativeCompose: View {
                     problem = "请检查收件地址，多个邮箱请用逗号分隔。"
                     return
                 }
-                confirmingSend = true
+                perform("正在核验发件账号") { try await prepareSendConfirmation() }
             } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.title2)
-            }.accessibilityLabel("发送").disabled(!canSave || busy)
+            }
+            .tint(isWorkAccount ? .red : .accentColor)
+            .accessibilityLabel(isWorkAccount ? "以工作邮箱发送" : "发送")
+            .disabled(!canSave || busy)
         }
         ToolbarItemGroup(placement: .bottomBar) {
             Button {
@@ -279,10 +460,10 @@ struct NativeCompose: View {
         } else {
             Menu {
                 ForEach(accounts) { item in
-                    Section(item.name.isEmpty ? item.email : item.name) {
+                    Section(item.menuSectionTitle) {
                         ForEach(item.senders) { identity in
                             Button { select(item, identity) } label: {
-                                if item.id == fields.account && identity.email == fields.from {
+                                if item.id == fields.account && identity.email.lowercased() == fields.from.lowercased() {
                                     Label(identity.email, systemImage: "checkmark")
                                 } else {
                                     Text(identity.email)
@@ -296,8 +477,20 @@ struct NativeCompose: View {
                     Text("发件人").foregroundStyle(.secondary)
                     VStack(alignment: .leading) {
                         Text(fields.from.isEmpty ? "选择发件账号" : fields.from).lineLimit(1).minimumScaleFactor(0.7)
-                        if let account, !account.name.isEmpty {
-                            Text(account.name).font(.caption).foregroundStyle(.secondary)
+                        if let account {
+                            HStack(spacing: 4) {
+                                if !account.name.isEmpty {
+                                    Text(account.name).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if account.isWork {
+                                    Text("工作邮箱")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.red.opacity(0.12), in: Capsule())
+                                }
+                            }
                         }
                     }
                     Spacer()
@@ -363,18 +556,34 @@ struct NativeCompose: View {
         }
     }
 
+    private func fetchAccounts() async throws -> [ComposeAccount] {
+        let data = try await session.request("/api/accounts")
+        return try JSONDecoder().decode(AccountList.self, from: data).accounts
+    }
+
     private func loadAccounts() async {
         guard !busy, accounts.isEmpty else { return }
         progress = "正在读取账号"
         defer { progress = nil }
         do {
-            let data = try await session.request("/api/accounts")
-            accounts = try JSONDecoder().decode(AccountList.self, from: data).accounts
+            accounts = try await fetchAccounts()
             guard !accounts.isEmpty else { throw ComposeProblem("暂无发件账号，请先在网页端添加邮箱。") }
             let selected = accounts.first { $0.id == preferredID }
                 ?? (preferredID.isEmpty ? accounts.first { $0.has_credentials && $0.sync_status != "disabled" } ?? accounts.first : nil)
-            if let selected, let identity = selected.senders.first(where: { $0.is_default }) ?? selected.senders.first {
-                select(selected, identity)
+            if let selected {
+                if !preferredFrom.isEmpty,
+                   let matched = selected.senders.first(where: { $0.email.lowercased() == preferredFrom.lowercased() }) {
+                    select(selected, matched)
+                    if fields.name.isEmpty && !preferredFromName.isEmpty { fields.name = preferredFromName }
+                    if fields.replyTo.isEmpty && !preferredReplyTo.isEmpty { fields.replyTo = preferredReplyTo }
+                } else if !preferredFrom.isEmpty && selected.allowsSenderAddress(preferredFrom) {
+                    fields.account = selected.id
+                    fields.from = preferredFrom
+                    fields.name = preferredFromName
+                    fields.replyTo = preferredReplyTo
+                } else if let identity = selected.senders.first(where: { $0.is_default }) ?? selected.senders.first {
+                    select(selected, identity)
+                }
             }
         } catch { problem = error.localizedDescription }
     }
@@ -392,10 +601,20 @@ struct NativeCompose: View {
                                replyTo: item.reply_to, to: item.to.map(\.formatted).joined(separator: ", "),
                                cc: item.cc.map(\.formatted).joined(separator: ", "),
                                bcc: item.bcc.map(\.formatted).joined(separator: ", "),
-                               subject: item.subject, text: item.text_body)
+                               subject: item.subject, text: item.text_body, mode: item.mode,
+                               inReplyTo: item.in_reply_to, references: item.references,
+                               replyToMessageId: item.reply_to_message_id,
+                               forwardSourceMessageId: item.forward_source_message_id)
         saved = fields
         showCopies = !item.cc.isEmpty || !item.bcc.isEmpty
         showingDrafts = false
+        if accounts.first(where: { $0.id == item.account_id }) == nil {
+            Task { @MainActor in
+                if let refreshed = try? await fetchAccounts() {
+                    accounts = refreshed
+                }
+            }
+        }
     }
 
     private func path(_ id: String) throws -> String {
@@ -405,7 +624,7 @@ struct NativeCompose: View {
         return encoded
     }
 
-    private func verify(_ existing: ComposeDraft) async throws {
+    private func verify(_ existing: ComposeDraft) async throws -> ComposeDraft {
         let data = try await session.request("/api/drafts/\(try path(existing.id))")
         let current = try JSONDecoder().decode(DraftResponse.self, from: data).draft
         guard current.content_digest == existing.content_digest,
@@ -417,15 +636,17 @@ struct NativeCompose: View {
               Set(current.attachments.map(\.id)) == Set(existing.attachments.map(\.id)) else {
             throw ComposeProblem("草稿或附件已在其他位置变更。请先复制未保存的文字，再从草稿箱重新打开核对。")
         }
+        return current
     }
 
     private func save() async throws -> ComposeDraft {
         guard canSave else { throw ComposeProblem("请选择发件账号。") }
         var endpoint = "/api/drafts"
-        if let draft {
-            try await verify(draft)
-            if !dirty { return draft }
-            endpoint += "/" + (try path(draft.id))
+        if let existing = draft {
+            let verified = try await verify(existing)
+            draft = verified
+            if !dirty { return verified }
+            endpoint += "/" + (try path(verified.id))
         }
         let body = try fields.payload(original: draft)
         let data = try await session.request(endpoint, method: draft == nil ? "POST" : "PUT", body: body,
@@ -440,8 +661,64 @@ struct NativeCompose: View {
         return result
     }
 
-    private func send() async throws {
+    private func prepareSendConfirmation() async throws {
+        let latestAccounts = try await fetchAccounts()
+        accounts = latestAccounts
+        guard let latestAccount = latestAccounts.first(where: { $0.id == fields.account }) else {
+            throw ComposeProblem("无法找到当前发件账号，已阻止发送。请刷新账号列表后重试。")
+        }
+        guard latestAccount.allowsSenderAddress(fields.from) else {
+            throw ComposeProblem("发件地址不在当前账号允许的发件身份或别名域名范围内。")
+        }
+        var latestDraft = draft
+        if let existing = draft {
+            let verified = try await verify(existing)
+            draft = verified
+            latestDraft = verified
+        }
+        guard Self.resolveLiveSensitivity(accountID: fields.account, accounts: latestAccounts, draft: latestDraft) != nil else {
+            throw ComposeProblem("无法确认当前发件账号的敏感级别（个人/工作邮箱），已阻止发送。请刷新账号列表后重试。")
+        }
+        workUpgradeNotice = false
+        confirmingSend = true
+    }
+
+    private func send(confirmedWork: Bool) async throws {
+        let latestAccounts = try await fetchAccounts()
+        accounts = latestAccounts
+        guard let latestAccount = latestAccounts.first(where: { $0.id == fields.account }) else {
+            throw ComposeProblem("无法找到当前发件账号，已阻止发送。请刷新账号列表后重试。")
+        }
+        guard latestAccount.allowsSenderAddress(fields.from) else {
+            throw ComposeProblem("发件地址不在当前账号允许的发件身份或别名域名范围内。")
+        }
+        guard let preSaveSensitivity = Self.resolveLiveSensitivity(
+            accountID: fields.account,
+            accounts: latestAccounts,
+            draft: draft
+        ) else {
+            throw ComposeProblem("无法确认当前发件账号的敏感级别（个人/工作邮箱），已阻止发送。请刷新账号列表后重试。")
+        }
+        if preSaveSensitivity == "work" && !confirmedWork {
+            workUpgradeNotice = true
+            confirmingSend = true
+            return
+        }
+
         let current = try await save()
+        guard let postSaveSensitivity = Self.resolveLiveSensitivity(
+            accountID: fields.account,
+            accounts: latestAccounts,
+            draft: current
+        ) else {
+            throw ComposeProblem("无法确认草稿发件账号的敏感级别，已阻止发送。请刷新后重试。")
+        }
+        if postSaveSensitivity == "work" && !confirmedWork {
+            workUpgradeNotice = true
+            confirmingSend = true
+            return
+        }
+
         let endpoint = "/api/drafts/\(try path(current.id))/send"
         // The same draft keeps its key even after closing and reopening the composer.
         let body = try JSONEncoder().encode([
@@ -479,10 +756,11 @@ struct NativeCompose: View {
     }
 
     private func remove(_ file: ComposeFile) async throws {
-        guard let draft else { return }
-        try await verify(draft)
-        let endpoint = "/api/drafts/\(try path(draft.id))/attachments/\(try path(file.id))"
-        let data = try await session.request(endpoint, method: "DELETE", draftDigest: draft.content_digest)
+        guard let existing = draft else { return }
+        let verified = try await verify(existing)
+        self.draft = verified
+        let endpoint = "/api/drafts/\(try path(verified.id))/attachments/\(try path(file.id))"
+        let data = try await session.request(endpoint, method: "DELETE", draftDigest: verified.content_digest)
         let response = try JSONDecoder().decode(RemovalResponse.self, from: data)
         guard response.deleted else { throw ComposeProblem("未能移除附件。") }
         self.draft?.attachments.removeAll { $0.id == file.id }

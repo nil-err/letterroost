@@ -646,7 +646,7 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// P1-2: Validate return_base_url (preserving reverse-proxy prefix such as /mail) against same-origin or configured public base URL.
-	returnBaseURL, err := validateReturnBaseURL(r, req.ReturnBaseURL, s.oauth.PublicBaseURL())
+	returnBaseURL, err := s.validateReturnBaseURL(r, req.ReturnBaseURL, s.oauth.PublicBaseURL())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -698,13 +698,13 @@ func canonicalOrigin(u *url.URL) string {
 	return scheme + "://" + host
 }
 
-func validateReturnBaseURL(r *http.Request, rawReturn, publicBaseURL string) (string, error) {
+func (s *Server) validateReturnBaseURL(r *http.Request, rawReturn, publicBaseURL string) (string, error) {
 	rawReturn = strings.TrimSpace(rawReturn)
 	if rawReturn == "" {
 		if pb := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/"); pb != "" {
 			return pb, nil
 		}
-		return strings.TrimRight(effectiveRequestOrigin(r), "/"), nil
+		return strings.TrimRight(s.effectiveRequestOrigin(r), "/"), nil
 	}
 
 	u, err := validateHTTPURL(rawReturn)
@@ -713,7 +713,7 @@ func validateReturnBaseURL(r *http.Request, rawReturn, publicBaseURL string) (st
 	}
 
 	allowed := make(map[string]struct{}, 3)
-	if eff := effectiveRequestOrigin(r); eff != "" {
+	if eff := s.effectiveRequestOrigin(r); eff != "" {
 		if eu, err := url.Parse(eff); err == nil {
 			allowed[canonicalOrigin(eu)] = struct{}{}
 		}

@@ -8,6 +8,7 @@ import { MessageList } from './components/MessageList'
 import { MessageReader } from './components/MessageReader'
 import { SettingsView } from './components/SettingsView'
 import { Sidebar } from './components/Sidebar'
+import { SyncAlertBanner } from './components/SyncAlertBanner'
 import type {
   AccountDTO,
   ActiveSelection,
@@ -837,6 +838,22 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {page === 'mail' && (
+        <SyncAlertBanner
+          accounts={nav?.accounts}
+          onRetryAccount={async (accId, accName) => {
+            try {
+              await api.syncAccount(accId)
+              notify(`已触发「${accName}」立即同步`)
+              setTimeout(() => void loadNav(), 1200)
+            } catch (err) {
+              notify(err instanceof ApiError ? err.message : '触发同步失败', true)
+            }
+          }}
+          onOpenSettings={() => navigatePage('settings')}
+        />
+      )}
 
       {/* Main Content Area */}
       <main className="flex-1 min-h-0 flex relative">
