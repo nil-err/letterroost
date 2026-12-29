@@ -425,7 +425,7 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	rawHTML := s.loadMessageHTML(msg)
+	rawHTML, parseWarning := s.loadMessageHTML(msg)
 	sanitizedHTML := RewriteInlineCIDImages(SanitizeEmailHTML(rawHTML), msg.ID, atts)
 	textBody := msg.TextBody
 	if (msg.TextBodyDerived || strings.TrimSpace(textBody) == "") && strings.TrimSpace(rawHTML) != "" {
@@ -458,7 +458,7 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 		InboxActive:       msg.InboxActive,
 		ArchiveRelPath:    msg.ArchiveRelPath,
 		RawSize:           msg.RawSize,
-		ParseWarning:      msg.ParseWarning,
+		ParseWarning:      parseWarning,
 		RemoteRemovedAt:   msg.RemoteRemovedAt,
 		RemoteRemoveError: msg.RemoteRemoveError,
 		Attachments:       attDTOs,
@@ -476,27 +476,44 @@ func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"message": detail})
 }
 
-// loadMessageHTML resolves the raw HTML body on demand from the immutable .eml archive using a
-// bounded LRU cache, falling back gracefully to legacy stored msg.HTMLBody or empty string.
-func (s *Server) loadMessageHTML(msg *db.Message) string {
-	if msg == nil {
-		return ""
+// MIME parsing tolerates malformed parts. Keep underlying I/O failures out of the HTML cache.
+type archiveReader struct {
+	io.Reader
+	err error
+}
+
+func (r *archiveReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
 	}
-	if s.storage != nil && strings.TrimSpace(msg.ArchiveRelPath) != "" {
-		cacheKey := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
-		htmlStr, err := s.htmlCache.GetOrLoad(cacheKey, func() (string, error) {
-			f, oerr := s.storage.OpenArchive(msg.ArchiveRelPath)
-			if oerr != nil {
-				return "", oerr
-			}
-			defer f.Close()
-			return mimeparse.ParseHTMLBody(f), nil
-		})
-		if err == nil {
-			return htmlStr
+	return n, err
+}
+
+func (s *Server) loadMessageHTML(msg *db.Message) (string, string) {
+	cacheKey := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
+	htmlStr, err := s.htmlCache.GetOrLoad(cacheKey, func() (string, error) {
+		if s.storage == nil || strings.TrimSpace(msg.ArchiveRelPath) == "" {
+			return "", errors.New("missing archive")
 		}
+		f, err := s.storage.OpenArchive(msg.ArchiveRelPath)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		r := &archiveReader{Reader: f}
+		html := mimeparse.ParseHTMLBody(r)
+		return html, r.err
+	})
+	if err == nil {
+		return htmlStr, msg.ParseWarning
 	}
-	return msg.HTMLBody
+	s.logger.Warn("message archive unreadable", "message_id", msg.ID, "error_type", fmt.Sprintf("%T", err))
+	warning := "无法读取邮件原件，正文可能仅包含截断的索引文本。"
+	if msg.ParseWarning != "" {
+		warning = msg.ParseWarning + "; " + warning
+	}
+	return msg.HTMLBody, warning
 }
 
 func matchesIfNoneMatch(headerVal, etag string) bool {

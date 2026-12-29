@@ -48,6 +48,8 @@ export LETTERROOST_ADMIN_PASSWORD_HASH LETTERROOST_MASTER_KEY
 
 另开终端在相同目录运行 `./mailhub healthcheck`，访问 `http://127.0.0.1:8080/` 并以默认用户 `admin` 登录。
 
+Webhook 单次投递默认超时 30 秒。可用 `LETTERROOST_WEBHOOK_TIMEOUT` 设置 20 秒到 1 分钟的时长（如 `45s`），格式错误或超出范围时使用默认值。拨号和 TLS 握手分别最多 10 秒。
+
 长期实例须在首次启动前生成并在密钥管理器中保存独立的主密钥、管理员密码哈希和已配置的其他秘密。每次启动从相同的私密环境注入，勿重复运行随机生成步骤。主密钥遗失会导致已加密的账号凭据无法解密。Webhook 默认禁止投递至私网/回环地址（与安全说明一致）；仅当明确需要推送至受信任本机或内网 Webhook 服务时，显式设置 `LETTERROOST_WEBHOOK_ALLOW_PRIVATE=true`（云元数据地址 `169.254.169.254`、`100.100.100.200`、`fd00:ec2::254` 仍永久封禁）。当反向代理不在本机回环地址（如 Docker 桥接网络）时，显式设置 `LETTERROOST_TRUSTED_PROXIES`（如 `172.17.0.1/32`）以授权 `X-Forwarded-Host`/`X-Forwarded-Proto`。请参阅[安全说明](SECURITY.md)。
 
 ## Web 两步验证

@@ -80,7 +80,7 @@ struct MailItem: Decodable, Identifiable {
     let state: String
     var isRead, isStarred: Bool
     let hasAttachments: Bool?
-    let textBody, sanitizedHtml, remoteRemoveMode, remoteRemoveError: String?
+    let textBody, sanitizedHtml, parseWarning, remoteRemoveMode, remoteRemoveError: String?
     let attachments: [Attachment]?
     let folders: [Reference]?
     let thread: [Related]?

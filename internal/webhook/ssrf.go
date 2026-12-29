@@ -162,7 +162,7 @@ func NewSafeHTTPClient(timeout time.Duration, policy SSRFPolicy) *http.Client {
 		timeout = DefaultRequestTimeout
 	}
 	baseDialer := &net.Dialer{
-		Timeout:   timeout,
+		Timeout:   minDuration(timeout, 10*time.Second),
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{

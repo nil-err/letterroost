@@ -332,3 +332,13 @@ func TestCLIHashPasswordAndServeGracefulShutdown(t *testing.T) {
 		t.Fatal("timed out waiting for graceful shutdown")
 	}
 }
+
+func TestWebhookTimeout(t *testing.T) {
+	for input, want := range map[string]time.Duration{"": 30, "bad": 30, "10s": 30, "20s": 20, "45s": 45, "1m": 60, "61s": 30} {
+		t.Setenv("MAILHUB_WEBHOOK_TIMEOUT", "")
+		t.Setenv("LETTERROOST_WEBHOOK_TIMEOUT", input)
+		if got := loadServeOptionsFromEnv().WebhookTimeout; got != want*time.Second {
+			t.Errorf("%q: got %s, want %ds", input, got, want)
+		}
+	}
+}

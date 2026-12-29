@@ -108,7 +108,7 @@ func (s *Server) mobileAuthorize(w http.ResponseWriter, r *http.Request) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	challenge := q.Get("code_challenge")
 	digest, decodeErr := base64.RawURLEncoding.Strict().DecodeString(challenge)
-	if err != nil || len(q) != 2 || len(q["state"]) != 1 || len(q["code_challenge"]) != 1 ||
+	if err != nil || len(q["state"]) != 1 || len(q["code_challenge"]) != 1 ||
 		!mobileState.MatchString(q.Get("state")) || len(challenge) != 43 ||
 		decodeErr != nil || len(digest) != sha256.Size {
 		writeError(w, 400, "invalid mobile authorization")
@@ -167,7 +167,6 @@ func (s *Server) mobileExchange(w http.ResponseWriter, r *http.Request) {
 		Verifier string `json:"code_verifier"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || !mobileVerifier.MatchString(req.Verifier) {
 		writeError(w, 400, "invalid mobile exchange")
 		return

@@ -33,6 +33,36 @@ const EVENT_OPTIONS: { value: string; label: string; desc: string }[] = [
   { value: 'account.auth_error', label: '邮箱认证异常', desc: 'account.auth_error' },
 ]
 
+function ReplayHistory({ subscription, busy, cursors, onReplay }: {
+  subscription: WebhookSubscriptionDTO
+  busy: boolean
+  cursors: Record<string, string>
+  onReplay: (event: string) => void
+}) {
+  const { id, updated_at, events } = subscription
+  const options = ['mail.received', 'mail.collected', 'mail.archived'].filter(
+    (event) => events.includes('*') || events.includes(event),
+  )
+  if (!options.length) return null
+  const label = (event: string) => cursors[id + updated_at + event] ? '继续回放' : '回放近 30 天'
+  const className = 'inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50'
+  if (options.length === 1) {
+    return (
+      <button type="button" disabled={busy} onClick={() => onReplay(options[0])} className={className}>
+        <History className="w-3.5 h-3.5" />
+        {busy ? '回放中...' : label(options[0])}
+      </button>
+    )
+  }
+  return (
+    <select aria-label="选择历史回放事件" className={className} disabled={busy} value=""
+      onChange={(e) => onReplay(e.target.value)}>
+      <option value="" disabled>{busy ? '回放中...' : '选择回放事件'}</option>
+      {options.map((event) => <option key={event} value={event}>{label(event)} · {event}</option>)}
+    </select>
+  )
+}
+
 function deliveryStatusBadge(status: string): { label: string; cls: string } {
   switch (status) {
     case 'delivered':
@@ -317,10 +347,8 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
     }
   }
 
-  const handleReplayHistory = async (wh: WebhookSubscriptionDTO) => {
-    const replayableEvents = ['mail.received', 'mail.collected', 'mail.archived']
-    const targetEvent =
-      replayableEvents.find((ev) => wh.events.includes(ev) || wh.events.includes('*')) || 'mail.received'
+  const handleReplayHistory = async (wh: WebhookSubscriptionDTO, targetEvent: string) => {
+    const cursorKey = wh.id + wh.updated_at + targetEvent
     if (
       !window.confirm(
         `确认向「${wh.name}」回放近 30 天匹配的历史 ${targetEvent} 事件？事件会带 replay 标记并自动幂等去重，已回放过的不会重复发送。`,
@@ -333,10 +361,10 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       const res = await api.replayWebhookHistory(wh.id, {
         days: 30,
         event_type: targetEvent,
-        cursor: replayCursors[wh.id + wh.updated_at],
+        cursor: replayCursors[cursorKey],
         limit: 100,
       })
-      setReplayCursors((prev) => ({ ...prev, [wh.id + wh.updated_at]: res.next_cursor }))
+      setReplayCursors((prev) => ({ ...prev, [cursorKey]: res.next_cursor }))
       onNotify(
         `历史回放${res.truncated ? '已截断，可继续回放' : '已完成'}：扫描 ${res.total_scanned} 封，匹配 ${res.matched_count} 封，新增推送 ${res.enqueued_count} 条，去重跳过 ${res.dedup_skipped} 条`,
       )
@@ -796,15 +824,12 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                     {testingId === wh.id ? '推送中...' : '测试'}
                   </button>
                   {wh.enabled && (
-                    <button
-                      type="button"
-                      disabled={replayingHistoryId === wh.id}
-                      onClick={() => void handleReplayHistory(wh)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50"
-                    >
-                      <History className="w-3.5 h-3.5" />
-                      {replayingHistoryId === wh.id ? '回放中...' : replayCursors[wh.id + wh.updated_at] ? '继续回放' : '回放近 30 天'}
-                    </button>
+                    <ReplayHistory
+                      subscription={wh}
+                      busy={replayingHistoryId === wh.id}
+                      cursors={replayCursors}
+                      onReplay={(event) => void handleReplayHistory(wh, event)}
+                    />
                   )}
                   <button
                     type="button"

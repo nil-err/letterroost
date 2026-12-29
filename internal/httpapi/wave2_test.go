@@ -216,8 +216,19 @@ func TestWave2OnDemandHTMLCIDRewriteETagAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	item, err := h.engine.CopyToFolder(ctx, ing2.Message.ID, "Before", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Remove(filepath.Join(h.storageMgr.DataDir(), ing2.Message.ArchiveRelPath)); err != nil {
 		t.Fatal(err)
+	}
+	renameResp, renameBody := doJSON(t, cli, http.MethodPatch, h.server.URL+"/api/folders/"+item.FolderID, map[string]string{"path": "After"}, h.server.URL)
+	if renameResp.StatusCode != http.StatusOK || !strings.Contains(string(renameBody), `"relink_failures":1`) {
+		t.Fatalf("missing relink warning: %d %s", renameResp.StatusCode, renameBody)
+	}
+	if _, err := os.Stat(filepath.Join(h.storageMgr.DataDir(), item.CollectionRelPath)); err != nil {
+		t.Fatalf("previous link lost: %v", err)
 	}
 	fbResp, err := cli.Get(h.server.URL + "/api/messages/" + ing2.Message.ID)
 	if err != nil {
@@ -229,6 +240,7 @@ func TestWave2OnDemandHTMLCIDRewriteETagAndFallback(t *testing.T) {
 	}
 	var fbDetail struct {
 		Message struct {
+			ParseWarning  string `json:"parse_warning"`
 			SanitizedHTML string `json:"sanitized_html"`
 			TextBody      string `json:"text_body"`
 		} `json:"message"`
@@ -236,7 +248,7 @@ func TestWave2OnDemandHTMLCIDRewriteETagAndFallback(t *testing.T) {
 	if err := json.NewDecoder(fbResp.Body).Decode(&fbDetail); err != nil {
 		t.Fatal(err)
 	}
-	if fbDetail.Message.SanitizedHTML != "" || !strings.Contains(fbDetail.Message.TextBody, "Receipt body") {
+	if !strings.Contains(fbDetail.Message.ParseWarning, "无法读取邮件原件") || fbDetail.Message.SanitizedHTML != "" || !strings.Contains(fbDetail.Message.TextBody, "Receipt body") {
 		t.Fatalf("unexpected fallback detail: %+v", fbDetail.Message)
 	}
 }
@@ -436,6 +448,20 @@ func TestWave2ScopedPATIntegrationEndpointsAndWorkIsolation(t *testing.T) {
 	r404.Body.Close()
 	if r404.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for unauthorized account, got %d", r404.StatusCode)
+	}
+
+	// An unreadable original should not hide the indexed text from an authorized client.
+	if err := os.Remove(filepath.Join(h.storageMgr.DataDir(), oIng.Message.ArchiveRelPath)); err != nil {
+		t.Fatal(err)
+	}
+	missing := doPAT(unrestrictedPAT, "/api/integration/messages/"+oIng.Message.ID, nil)
+	var fallback struct {
+		Message integrationMessageDTO `json:"message"`
+	}
+	err = json.NewDecoder(missing.Body).Decode(&fallback)
+	missing.Body.Close()
+	if err != nil || missing.StatusCode != 200 || !strings.Contains(fallback.Message.ParseWarning, "无法读取邮件原件") || fallback.Message.TextBody == "" {
+		t.Fatalf("integration fallback: %d %+v %v", missing.StatusCode, fallback.Message, err)
 	}
 
 	// 4. Authorized personal message read + attachment download with X-LetterRoost-SHA256.

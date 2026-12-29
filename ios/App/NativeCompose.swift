@@ -551,7 +551,7 @@ struct NativeCompose: View {
         Task { @MainActor in
             defer { progress = nil }
             do { try await action() }
-            catch WebError.response(409, _) {
+            catch WebError.response(409, _), WebError.response(412, _) {
                 problem = "草稿或附件已在其他位置变更。请先复制未保存的文字，再从草稿箱重新打开核对。"
             }
             catch { problem = error.localizedDescription }
@@ -635,29 +635,12 @@ struct NativeCompose: View {
         return encoded
     }
 
-    private func verify(_ existing: ComposeDraft) async throws -> ComposeDraft {
-        let data = try await session.request("/api/drafts/\(try path(existing.id))")
-        let current = try JSONDecoder().decode(DraftResponse.self, from: data).draft
-        guard current.content_digest == existing.content_digest,
-              current.id == existing.id, current.account_id == existing.account_id,
-              current.subject == existing.subject, current.text_body == existing.text_body,
-              current.html_body == existing.html_body, current.from_address == existing.from_address,
-              current.from_name == existing.from_name, current.reply_to == existing.reply_to,
-              current.to == existing.to, current.cc == existing.cc, current.bcc == existing.bcc,
-              Set(current.attachments.map(\.id)) == Set(existing.attachments.map(\.id)) else {
-            throw ComposeProblem("草稿或附件已在其他位置变更。请先复制未保存的文字，再从草稿箱重新打开核对。")
-        }
-        return current
-    }
-
     private func save() async throws -> ComposeDraft {
         guard canSave else { throw ComposeProblem("请选择发件账号。") }
         var endpoint = "/api/drafts"
         if let existing = draft {
-            let verified = try await verify(existing)
-            draft = verified
-            if !dirty { return verified }
-            endpoint += "/" + (try path(verified.id))
+            if !dirty { return existing }
+            endpoint += "/" + (try path(existing.id))
         }
         let body = try fields.payload(original: draft)
         let data = try await session.request(endpoint, method: draft == nil ? "POST" : "PUT", body: body,
@@ -681,13 +664,7 @@ struct NativeCompose: View {
         guard latestAccount.allowsSenderAddress(fields.from) else {
             throw ComposeProblem("发件地址不在当前账号允许的发件身份或别名域名范围内。")
         }
-        var latestDraft = draft
-        if let existing = draft {
-            let verified = try await verify(existing)
-            draft = verified
-            latestDraft = verified
-        }
-        guard Self.resolveLiveSensitivity(accountID: fields.account, accounts: latestAccounts, draft: latestDraft) != nil else {
+        guard Self.resolveLiveSensitivity(accountID: fields.account, accounts: latestAccounts, draft: draft) != nil else {
             throw ComposeProblem("无法确认当前发件账号的敏感级别（个人/工作邮箱），已阻止发送。请刷新账号列表后重试。")
         }
         workUpgradeNotice = false
@@ -743,6 +720,8 @@ struct NativeCompose: View {
             }
             completed = true
             sent = true
+        } catch WebError.response(409, _), WebError.response(412, _) {
+            throw ComposeProblem("未确认发送成功，请先检查已发送邮件，避免重复发送。请复制未保存的文字，再从草稿箱重新打开核对。")
         } catch {
             throw ComposeProblem("未确认发送成功，请先检查已发送邮件，避免重复发送。\n\(error.localizedDescription)")
         }
@@ -768,10 +747,8 @@ struct NativeCompose: View {
 
     private func remove(_ file: ComposeFile) async throws {
         guard let existing = draft else { return }
-        let verified = try await verify(existing)
-        self.draft = verified
-        let endpoint = "/api/drafts/\(try path(verified.id))/attachments/\(try path(file.id))"
-        let data = try await session.request(endpoint, method: "DELETE", draftDigest: verified.content_digest)
+        let endpoint = "/api/drafts/\(try path(existing.id))/attachments/\(try path(file.id))"
+        let data = try await session.request(endpoint, method: "DELETE", draftDigest: existing.content_digest)
         let response = try JSONDecoder().decode(RemovalResponse.self, from: data)
         guard response.deleted else { throw ComposeProblem("未能移除附件。") }
         self.draft?.attachments.removeAll { $0.id == file.id }

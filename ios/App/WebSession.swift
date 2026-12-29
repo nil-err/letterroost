@@ -350,13 +350,17 @@ private final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, W
         self.session = session
         active = login
         do {
-            // Cookie matching ignores ports. Also restrict subresource loads to our HTTPS origin.
+            // The email iframe CSP gates remote images per message. Strip cookies even
+            // for other ports on the same host. Keep other external resources blocked.
             let pattern = "^" + NSRegularExpression.escapedPattern(for: login.site.base.absoluteString)
-            let rules = [
+            let images: [String: Any] = ["url-filter": "^https?://", "resource-type": ["image"]]
+            let rules: [[String: Any]] = [
                 ["trigger": ["url-filter": "^https?://"], "action": ["type": "block"]],
+                ["trigger": images, "action": ["type": "ignore-previous-rules"]],
+                ["trigger": images, "action": ["type": "block-cookies"]],
                 ["trigger": ["url-filter": pattern], "action": ["type": "ignore-previous-rules"]]
             ]
-            let source = String(decoding: try JSONEncoder().encode(rules), as: UTF8.self)
+            let source = String(decoding: try JSONSerialization.data(withJSONObject: rules), as: UTF8.self)
             let identifier = UUID().uuidString
             let rule: WKContentRuleList? = try await WKContentRuleListStore.default().compileContentRuleList(
                 forIdentifier: identifier, encodedContentRuleList: source)

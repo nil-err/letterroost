@@ -98,6 +98,7 @@ type serveOptions struct {
 	WALCheckpointInterval time.Duration
 	DisableSync           bool
 	WebhookAllowPrivate   bool
+	WebhookTimeout        time.Duration
 }
 
 const defaultWALCheckpointInterval = 6 * time.Hour
@@ -125,6 +126,10 @@ func loadServeOptionsFromEnv() serveOptions {
 	}
 	disableSyncRaw := envWithFallback("DISABLE_SYNC")
 	disableSync := strings.EqualFold(disableSyncRaw, "true") || disableSyncRaw == "1"
+	webhookTimeout := webhook.DefaultRequestTimeout
+	if d, err := time.ParseDuration(envWithFallback("WEBHOOK_TIMEOUT")); err == nil && d >= 20*time.Second && d <= time.Minute {
+		webhookTimeout = d
+	}
 	webhookAllowPrivate := false
 	if raw := envWithFallback("WEBHOOK_ALLOW_PRIVATE"); raw != "" {
 		webhookAllowPrivate = strings.EqualFold(raw, "true") || raw == "1"
@@ -148,6 +153,7 @@ func loadServeOptionsFromEnv() serveOptions {
 		WALCheckpointInterval: walInterval,
 		DisableSync:           disableSync,
 		WebhookAllowPrivate:   webhookAllowPrivate,
+		WebhookTimeout:        webhookTimeout,
 	}
 }
 
@@ -313,6 +319,7 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 		Storage:              storageMgr,
 		PublicBaseURL:        opts.PublicBaseURL,
 		AllowPrivateNetworks: &webhookAllowPrivate,
+		RequestTimeout:       opts.WebhookTimeout,
 		Logger:               logger,
 	})
 	webhookWorker.Start(ctx)

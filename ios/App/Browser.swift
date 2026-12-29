@@ -10,10 +10,13 @@ struct MailHTML: UIViewRepresentable {
     static let overflowViewportHeight: CGFloat = 680
 
     let html: String
+    let allowRemoteImages: Bool
     @Binding var contentHeight: CGFloat
+    @Binding var externalLink: URL?
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var lastHTML = ""
+        var onLink: ((URL) -> Void)?
         var observation: NSKeyValueObservation?
         var onHeightChange: ((CGFloat) -> Void)?
 
@@ -22,6 +25,12 @@ struct MailHTML: UIViewRepresentable {
             let initial = navigationAction.navigationType == .other &&
                 navigationAction.request.url?.absoluteString == "about:blank"
             decisionHandler(initial ? .allow : .cancel)
+            guard navigationAction.navigationType == .linkActivated,
+                  let url = navigationAction.request.url, let scheme = url.scheme?.lowercased(),
+                  url.user == nil, url.password == nil,
+                  scheme == "mailto" || (["http", "https"].contains(scheme) && url.host?.isEmpty == false)
+            else { return }
+            onLink?(url)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -48,10 +57,10 @@ struct MailHTML: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    private static func wrap(_ body: String) -> String {
+    private func wrap(_ body: String) -> String {
         """
         <!doctype html><html><head><meta charset="utf-8">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:\(allowRemoteImages ? " https: http:" : ""); style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>
           html, body {
@@ -101,8 +110,10 @@ struct MailHTML: UIViewRepresentable {
             guard let size = change.newValue, let view else { return }
             coordinator?.applyLayoutHeight(for: view, rawHeight: size.height)
         }
+        let linkBinding = _externalLink
+        coordinator.onLink = { linkBinding.wrappedValue = $0 }
         coordinator.lastHTML = html
-        view.loadHTMLString(Self.wrap(html), baseURL: nil)
+        view.loadHTMLString(wrap(html), baseURL: nil)
         return view
     }
 
@@ -118,7 +129,7 @@ struct MailHTML: UIViewRepresentable {
             coordinator.lastHTML = html
             view.scrollView.isScrollEnabled = false
             view.scrollView.bounces = false
-            view.loadHTMLString(Self.wrap(html), baseURL: nil)
+            view.loadHTMLString(wrap(html), baseURL: nil)
         }
     }
 

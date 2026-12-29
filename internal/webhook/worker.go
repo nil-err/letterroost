@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	DefaultRequestTimeout       = 10 * time.Second
+	DefaultRequestTimeout       = 30 * time.Second
 	DefaultPollInterval         = 2 * time.Second
 	DefaultClaimLease           = 2 * time.Minute
 	DefaultMaxResponseBodyBytes = 1024
