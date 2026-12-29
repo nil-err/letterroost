@@ -1,0 +1,111 @@
+name: LetterRoost
+options:
+  minimumXcodeGenVersion: "2.38.0"
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    PRODUCT_BUNDLE_IDENTIFIER: org.example.letterroost
+    MARKETING_VERSION: "0.3.0"
+    CURRENT_PROJECT_VERSION: "7"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    ENABLE_USER_SCRIPT_SANDBOXING: "YES"
+
+targets:
+  LetterRoost:
+    type: application
+    platform: iOS
+    sources:
+      - path: ../design-tokens/dist/DesignTokens.swift
+      - path: ../design-tokens/dist/Colors.xcassets
+      - path: Sources/Core
+      - path: Sources/Shared
+      - path: Sources/iOS
+      - path: Resources/Assets.xcassets
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: "NO"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: "NO"
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: "NO"
+    info:
+      path: Resources/iOS-Info.plist
+      properties:
+        CFBundleDisplayName: LetterRoost
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSFaceIDUsageDescription: "用于解锁 LetterRoost 应用锁及确认敏感安全操作。"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleURLName: letterroost-ios
+            CFBundleURLSchemes: [letterroost-ios]
+
+  LetterRoostMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../design-tokens/dist/DesignTokens.swift
+      - path: ../design-tokens/dist/Colors.xcassets
+      - path: Sources/Core
+      - path: Sources/Shared
+      - path: Sources/macOS
+      - path: Resources/Assets.xcassets
+    entitlements:
+      path: Resources/macOS.entitlements
+    settings:
+      base:
+        PRODUCT_NAME: LetterRoost
+        COMBINE_HIDPI_IMAGES: "YES"
+    info:
+      path: Resources/macOS-Info.plist
+      properties:
+        CFBundleDisplayName: LetterRoost
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSApplicationCategoryType: public.app-category.productivity
+        CFBundleURLTypes:
+          - CFBundleURLName: letterroost-ios
+            CFBundleURLSchemes: [letterroost-ios]
+
+  LetterRoostCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Sources/Core
+      - path: Tests/CoreTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.letterroost.coretests
+        GENERATE_INFOPLIST_FILE: "YES"
+
+schemes:
+  LetterRoost:
+    build:
+      targets:
+        LetterRoost: all
+  LetterRoostMac:
+    build:
+      targets:
+        LetterRoostMac: all
+  LetterRoostCoreTests:
+    build:
+      targets:
+        LetterRoostCoreTests: [test]
+    test:
+      targets:
+        - LetterRoostCoreTests
