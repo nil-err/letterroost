@@ -49,9 +49,9 @@ export function SyncAlertBanner({
   }
 
   const toneClasses = hasAuthError
-    ? 'bg-red-50 border-red-200 text-[#991B1B]'
-    : 'bg-amber-50 border-amber-200 text-amber-950'
-  const iconClass = hasAuthError ? 'text-red-600' : 'text-amber-600'
+    ? 'bg-ds-danger-soft border-ds-danger/30 text-ds-danger'
+    : 'bg-ds-warning-soft border-ds-warning/30 text-ds-warning'
+  const iconClass = hasAuthError ? 'text-ds-danger' : 'text-ds-warning'
 
   if (collapsed) {
     return (
@@ -78,7 +78,7 @@ export function SyncAlertBanner({
         <button
           type="button"
           onClick={onOpenSettings}
-          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-white/80 hover:bg-white border border-current/20 rounded shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-ds-surface hover:bg-ds-subtle text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-xs)] shrink-0 cursor-pointer"
         >
           <Settings className="w-3 h-3" />
           去设置
@@ -101,7 +101,7 @@ export function SyncAlertBanner({
             {errorAccounts.length === 1 ? (
               <>
                 <span className="font-semibold">{firstAcc.name}</span>
-                <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-white/80 border border-current/15">
+                <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded-[var(--ds-radius-xs)] bg-ds-surface/80 border border-current/25">
                   {firstIssue.badge}
                 </span>
                 <span className="text-[12px]">{firstIssue.summary}</span>
@@ -121,7 +121,7 @@ export function SyncAlertBanner({
               type="button"
               disabled={Boolean(retryingIds[firstAcc.id])}
               onClick={() => void handleRetry(firstAcc)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white hover:bg-white/90 text-[#101828] border border-current/20 rounded-md disabled:opacity-60 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-ds-surface hover:bg-ds-subtle text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] disabled:opacity-60 cursor-pointer"
             >
               <RefreshCw className={`w-3 h-3 ${retryingIds[firstAcc.id] ? 'animate-spin' : ''}`} />
               立即重试
@@ -130,7 +130,7 @@ export function SyncAlertBanner({
             <button
               type="button"
               onClick={() => void handleRetryAll()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white hover:bg-white/90 text-[#101828] border border-current/20 rounded-md cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-ds-surface hover:bg-ds-subtle text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] cursor-pointer"
             >
               <RefreshCw className="w-3 h-3" />
               全部重试
@@ -140,7 +140,7 @@ export function SyncAlertBanner({
           <button
             type="button"
             onClick={onOpenSettings}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-white hover:bg-white/90 text-[#101828] border border-current/20 rounded-md cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium bg-ds-surface hover:bg-ds-subtle text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] cursor-pointer"
           >
             <Settings className="w-3 h-3" />
             去设置
@@ -150,7 +150,7 @@ export function SyncAlertBanner({
             type="button"
             data-testid="sync-alert-details-toggle"
             onClick={() => setShowDetails((v) => !v)}
-            className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-medium hover:bg-white/50 rounded-md cursor-pointer"
+            className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-medium hover:bg-ds-surface/40 rounded-[var(--ds-radius-sm)] cursor-pointer"
           >
             {showDetails ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
             {showDetails ? '隐藏详情' : '详情'}
@@ -160,7 +160,7 @@ export function SyncAlertBanner({
             type="button"
             data-testid="sync-alert-toggle"
             onClick={() => setCollapsed(true)}
-            className="px-2 py-1 text-[11px] opacity-80 hover:opacity-100 hover:bg-white/50 rounded-md cursor-pointer"
+            className="px-2 py-1 text-[11px] opacity-85 hover:opacity-100 hover:bg-ds-surface/40 rounded-[var(--ds-radius-sm)] cursor-pointer"
             title="折叠同步提醒条"
           >
             收起
@@ -169,25 +169,25 @@ export function SyncAlertBanner({
       </div>
 
       {showDetails && (
-        <div className="mt-2 pt-2 border-t border-current/15 space-y-1.5">
+        <div className="mt-2 pt-2 border-t border-current/20 space-y-1.5">
           {errorAccounts.map((acc) => {
             const issue = describeSyncIssue(acc.sync_status, acc.last_error)
             const diagnostic = formatSafeSyncDiagnostic(acc.sync_status, acc.last_error)
             return (
               <div
                 key={acc.id}
-                className="flex items-start justify-between gap-2 bg-white/75 rounded-md px-2.5 py-1.5 border border-current/10"
+                className="flex items-start justify-between gap-2 bg-ds-surface rounded-[var(--ds-radius-sm)] px-2.5 py-1.5 border border-ds-border"
               >
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="font-semibold text-[#101828]">{acc.name}</span>
-                    {acc.email && <span className="text-[11px] text-[#667085]">({acc.email})</span>}
-                    <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-red-100/70 text-[#991B1B]">
+                    <span className="font-semibold text-ds-ink">{acc.name}</span>
+                    {acc.email && <span className="text-[11px] text-ds-ink-secondary">({acc.email})</span>}
+                    <span className="px-1.5 py-0.5 text-[10px] font-medium rounded-[var(--ds-radius-xs)] bg-ds-danger-soft text-ds-danger border border-ds-danger/25">
                       {issue.badge}
                     </span>
-                    <span className="text-[11px] text-[#344054]">{issue.summary}</span>
+                    <span className="text-[11px] text-ds-ink-secondary">{issue.summary}</span>
                   </div>
-                  <div className="text-[11px] font-mono text-[#667085] break-all">
+                  <div className="text-[11px] font-mono text-ds-ink-tertiary break-all">
                     {diagnostic}
                   </div>
                 </div>
@@ -195,7 +195,7 @@ export function SyncAlertBanner({
                   type="button"
                   disabled={Boolean(retryingIds[acc.id])}
                   onClick={() => void handleRetry(acc)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-white hover:bg-slate-50 text-[#101828] border border-[#D0D5DD] rounded shrink-0 disabled:opacity-60 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-ds-surface hover:bg-ds-subtle text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-xs)] shrink-0 disabled:opacity-60 cursor-pointer"
                 >
                   <RefreshCw className={`w-3 h-3 ${retryingIds[acc.id] ? 'animate-spin' : ''}`} />
                   立即重试

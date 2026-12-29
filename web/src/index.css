@@ -1,16 +1,84 @@
 @import "tailwindcss";
+@import "./styles/ds-tokens.css";
+
+@theme inline {
+  --color-ds-canvas: var(--ds-bg-canvas);
+  --color-ds-surface: var(--ds-bg-surface);
+  --color-ds-elevated: var(--ds-bg-elevated);
+  --color-ds-subtle: var(--ds-bg-subtle);
+  --color-ds-scrim: var(--ds-bg-scrim);
+  --color-ds-ink: var(--ds-text-primary);
+  --color-ds-ink-secondary: var(--ds-text-secondary);
+  --color-ds-ink-tertiary: var(--ds-text-tertiary);
+  --color-ds-on-fill: var(--ds-text-on-fill);
+  --color-ds-border: var(--ds-border-subtle);
+  --color-ds-border-strong: var(--ds-border-strong);
+  --color-ds-border-focus: var(--ds-border-focus);
+  --color-ds-brand: var(--ds-brand);
+  --color-ds-brand-fill: var(--ds-brand-fill);
+  --color-ds-brand-hover: var(--ds-brand-hover);
+  --color-ds-brand-soft: var(--ds-brand-soft);
+  --color-ds-success: var(--ds-success);
+  --color-ds-success-soft: var(--ds-success-soft);
+  --color-ds-warning: var(--ds-warning);
+  --color-ds-warning-soft: var(--ds-warning-soft);
+  --color-ds-warning-badge-bg: var(--ds-warning-badge-bg);
+  --color-ds-warning-badge-fg: var(--ds-warning-badge-fg);
+  --color-ds-danger: var(--ds-danger);
+  --color-ds-danger-fill: var(--ds-danger-fill);
+  --color-ds-danger-soft: var(--ds-danger-soft);
+  --color-ds-info: var(--ds-info);
+  --color-ds-info-soft: var(--ds-info-soft);
+  --color-ds-star: var(--ds-domain-star);
+  --color-ds-star-icon: var(--ds-domain-star-icon);
+  --color-ds-collect: var(--ds-domain-collect);
+  --color-ds-collect-soft: var(--ds-domain-collect-soft);
+  --color-ds-archive: var(--ds-domain-archive);
+  --color-ds-ai: var(--ds-domain-ai);
+  --color-ds-ai-soft: var(--ds-domain-ai-soft);
+}
 
 @layer base {
   html,
   body,
   #root {
     height: 100%;
-    font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    background-color: var(--ds-bg-canvas);
+    color: var(--ds-text-primary);
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+
+  :where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--ds-border-focus);
+    outline-offset: 2px;
+  }
+}
+
+/* Independent fixed light reading paper for HTML email content (never inverted in dark mode) */
+.ds-reading-paper {
+  background-color: #ffffff;
+  color: #101828;
+  color-scheme: light only;
+  border-radius: var(--ds-radius-xl, 14px);
+  border: 1px solid #e5e8ee;
+  box-shadow: 0 2px 8px rgba(20, 24, 31, 0.04);
+  padding: 18px 20px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ds-reading-paper {
+    border-color: rgba(255, 255, 255, 0.14);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
+  }
+}
+
+:root[data-theme="dark"] .ds-reading-paper {
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
 }
 
 /* Subtle archival scrollbars */
@@ -24,10 +92,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #d0d5dd;
-  border-radius: 9999px;
+  background: var(--ds-border-subtle);
+  border-radius: var(--ds-radius-pill, 9999px);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #98a2b3;
+  background: var(--ds-border-strong);
 }

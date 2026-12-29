@@ -188,7 +188,7 @@ export function MessageReader({
 
   if (loading && !message) {
     return (
-      <div className="h-full flex items-center justify-center bg-white text-sm text-[#667085]">
+      <div className="h-full flex items-center justify-center bg-ds-canvas text-sm text-ds-ink-secondary">
         正在加载邮件正文...
       </div>
     )
@@ -196,18 +196,18 @@ export function MessageReader({
 
   if (!message) {
     return (
-      <div className="h-full flex flex-col items-center justify-center bg-white px-6 text-center">
-        <div className="w-12 h-12 rounded-xl bg-[#F7F8FA] border border-[#E4E7EC] flex items-center justify-center text-[#667085] mb-3">
+      <div className="h-full flex flex-col items-center justify-center bg-ds-canvas px-6 text-center">
+        <div className="w-12 h-12 rounded-[var(--ds-radius-lg)] bg-ds-surface border border-ds-border flex items-center justify-center text-ds-ink-secondary mb-3">
           <MailOpen className="w-6 h-6" />
         </div>
-        <p className="text-sm font-medium text-[#101828]">选择一封邮件开始阅读与处理</p>
-        <p className="text-xs text-[#667085] mt-1.5 max-w-sm leading-relaxed">
-          快捷键：<kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">r</kbd> 回复 ·{' '}
-          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">a</kbd> 全部回复 ·{' '}
-          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">f</kbd> 转发 ·{' '}
-          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">e</kbd> 移出线上 ·{' '}
-          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">c</kbd> 加入 Collect ·{' '}
-          <kbd className="px-1.5 py-0.5 bg-slate-100 rounded font-mono">/</kbd> 搜索
+        <p className="text-sm font-medium text-ds-ink">选择一封邮件开始阅读与处理</p>
+        <p className="text-xs text-ds-ink-secondary mt-1.5 max-w-sm leading-relaxed">
+          快捷键：<kbd className="px-1.5 py-0.5 bg-ds-subtle text-ds-ink border border-ds-border rounded-[var(--ds-radius-xs)] font-mono">r</kbd> 回复 ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-ds-subtle text-ds-ink border border-ds-border rounded-[var(--ds-radius-xs)] font-mono">a</kbd> 全部回复 ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-ds-subtle text-ds-ink border border-ds-border rounded-[var(--ds-radius-xs)] font-mono">f</kbd> 转发 ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-ds-subtle text-ds-ink border border-ds-border rounded-[var(--ds-radius-xs)] font-mono">e</kbd> 移出线上 ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-ds-subtle text-ds-ink border border-ds-border rounded-[var(--ds-radius-xs)] font-mono">c</kbd> 加入 Collect ·{' '}
+          <kbd className="px-1.5 py-0.5 bg-ds-subtle text-ds-ink border border-ds-border rounded-[var(--ds-radius-xs)] font-mono">/</kbd> 搜索
         </p>
       </div>
     )
@@ -220,15 +220,15 @@ export function MessageReader({
     !message.is_sent && (message.state === 'REMOTE_REMOVE_FAILED' || Boolean(message.remote_remove_error))
 
   return (
-    <article className="h-full flex flex-col bg-white min-w-0">
+    <article className="h-full flex flex-col bg-ds-canvas min-w-0">
       {/* Top Action Toolbar */}
-      <div className="px-4 py-2.5 border-b border-[#E4E7EC] flex items-center justify-between gap-2 flex-wrap bg-white shrink-0">
+      <div className="px-4 py-2.5 border-b border-ds-border flex items-center justify-between gap-2 flex-wrap bg-ds-surface shrink-0">
         <div className="flex items-center gap-1.5 flex-wrap">
           {onBackMobile && (
             <button
               type="button"
               onClick={onBackMobile}
-              className="lg:hidden inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-[#344054] hover:bg-slate-100 rounded-lg cursor-pointer"
+              className="lg:hidden inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-ds-ink-secondary hover:text-ds-ink hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
               返回列表
@@ -239,9 +239,9 @@ export function MessageReader({
             type="button"
             onClick={() => onReply(message)}
             title="回复发件人（快捷键 r，自动匹配原收件别名）"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
           >
-            <Reply className="w-3.5 h-3.5 text-[#1D4ED8]" />
+            <Reply className="w-3.5 h-3.5 text-ds-brand" />
             回复
           </button>
 
@@ -249,7 +249,7 @@ export function MessageReader({
             type="button"
             onClick={() => onReplyAll(message)}
             title="全部回复（快捷键 a，自动排除自身地址）"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
           >
             <ReplyAll className="w-3.5 h-3.5" />
             全部回复
@@ -259,21 +259,21 @@ export function MessageReader({
             type="button"
             onClick={() => onForward(message)}
             title="转发邮件（快捷键 f，可选携带原附件）"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
           >
             <Forward className="w-3.5 h-3.5" />
             转发
           </button>
 
-          <span className="hidden sm:inline-block h-4 w-px bg-[#E4E7EC] mx-0.5" />
+          <span className="hidden sm:inline-block h-4 w-px bg-ds-border mx-0.5" />
 
           <button
             type="button"
             onClick={() => onCopyToFolder(message.id, 'Collect')}
             title="复制到 Collect 文件夹（保留线上状态与本地归档原件，快捷键 c）"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
           >
-            <Bookmark className="w-3.5 h-3.5 text-[#1D4ED8]" />
+            <Bookmark className="w-3.5 h-3.5 text-ds-collect" />
             复制到 Collect
           </button>
 
@@ -285,15 +285,15 @@ export function MessageReader({
                 setFolderPickerOpen((v) => !v)
               }}
               title="复制到指定文件夹（保留线上状态与本地归档原件）"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
             >
               <FolderInput className="w-3.5 h-3.5" />
               复制到
             </button>
 
             {folderPickerOpen && (
-              <div className="absolute left-0 mt-1.5 w-64 bg-white border border-[#D0D5DD] rounded-xl shadow-lg p-2.5 z-30">
-                <div className="text-[11px] font-semibold text-[#667085] px-1 pb-1.5">
+              <div className="absolute left-0 mt-1.5 w-64 bg-ds-elevated border border-ds-border-strong rounded-[var(--ds-radius-lg)] shadow-lg p-2.5 z-30">
+                <div className="text-[11px] font-semibold text-ds-ink-secondary px-1 pb-1.5">
                   复制到文件夹（保留线上与本地原件）
                 </div>
                 <div className="max-h-44 overflow-y-auto space-y-0.5 mb-2">
@@ -305,23 +305,23 @@ export function MessageReader({
                         await onCopyToFolder(message.id, fl.path)
                         setFolderPickerOpen(false)
                       }}
-                      className="w-full text-left px-2 py-1.5 text-xs text-[#344054] hover:bg-blue-50 hover:text-[#1D4ED8] rounded-md truncate cursor-pointer"
+                      className="w-full text-left px-2 py-1.5 text-xs text-ds-ink hover:bg-ds-brand-soft hover:text-ds-brand rounded-[var(--ds-radius-xs)] truncate cursor-pointer"
                     >
                       {fl.path}
                     </button>
                   ))}
                 </div>
-                <form onSubmit={submitCustomFolder} className="flex gap-1 pt-2 border-t border-[#E4E7EC]">
+                <form onSubmit={submitCustomFolder} className="flex gap-1 pt-2 border-t border-ds-border">
                   <input
                     type="text"
                     value={customFolder}
                     onChange={(e) => setCustomFolder(e.target.value)}
                     placeholder="新建文件夹路径..."
-                    className="flex-1 min-w-0 px-2 py-1 text-xs border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1D4ED8]"
+                    className="flex-1 min-w-0 px-2 py-1 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-xs)] focus:outline-none focus:border-ds-border-focus"
                   />
                   <button
                     type="submit"
-                    className="px-2 py-1 text-xs font-medium bg-[#1D4ED8] text-white rounded hover:bg-blue-800 cursor-pointer"
+                    className="px-2 py-1 text-xs font-medium bg-ds-brand-fill text-ds-on-fill rounded-[var(--ds-radius-xs)] hover:bg-ds-brand-hover cursor-pointer"
                   >
                     复制
                   </button>
@@ -340,12 +340,12 @@ export function MessageReader({
                 }
               }}
               title={actionState.removeButtonTitle}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg transition-colors ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-[var(--ds-radius-sm)] transition-colors ${
                 actionState.isInProgress
-                  ? 'text-amber-800 bg-amber-50 border border-amber-200 cursor-not-allowed'
+                  ? 'text-ds-warning bg-ds-warning-soft border border-ds-warning/30 cursor-not-allowed'
                   : actionState.isRetry
-                    ? 'text-white bg-[#B91C1C] hover:bg-red-800 cursor-pointer'
-                    : 'text-white bg-[#1D4ED8] hover:bg-blue-800 cursor-pointer'
+                    ? 'text-ds-on-fill bg-ds-danger-fill hover:opacity-90 cursor-pointer'
+                    : 'text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover cursor-pointer'
               }`}
             >
               {actionState.isInProgress ? (
@@ -365,7 +365,7 @@ export function MessageReader({
                 type="button"
                 onClick={() => void onRemoveRemote(message.id, 'Collect')}
                 title={actionState.collectAndRemoveTitle}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-l-lg transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-ds-brand bg-ds-brand-soft hover:bg-ds-subtle border border-ds-brand/30 rounded-l-[var(--ds-radius-sm)] transition-colors cursor-pointer"
               >
                 <BookmarkPlus className="w-3.5 h-3.5" />
                 {actionState.collectAndRemoveLabel}
@@ -378,14 +378,14 @@ export function MessageReader({
                 }}
                 title="选择指定处理文件夹并同时移出线上"
                 aria-label="选择处理夹并移出线上"
-                className="inline-flex items-center px-1.5 py-1.5 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-l-0 border-blue-200 rounded-r-lg transition-colors cursor-pointer"
+                className="inline-flex items-center px-1.5 py-1.5 text-xs font-medium text-ds-brand bg-ds-brand-soft hover:bg-ds-subtle border border-l-0 border-ds-brand/30 rounded-r-[var(--ds-radius-sm)] transition-colors cursor-pointer"
               >
                 <ChevronDown className="w-3.5 h-3.5" />
               </button>
 
               {collectRemovePickerOpen && (
-                <div className="absolute left-0 top-full mt-1.5 w-64 bg-white border border-[#D0D5DD] rounded-xl shadow-lg p-2.5 z-30">
-                  <div className="text-[11px] font-semibold text-[#667085] px-1 pb-1.5">
+                <div className="absolute left-0 top-full mt-1.5 w-64 bg-ds-elevated border border-ds-border-strong rounded-[var(--ds-radius-lg)] shadow-lg p-2.5 z-30">
+                  <div className="text-[11px] font-semibold text-ds-ink-secondary px-1 pb-1.5">
                     复制到处理夹并移出线上
                   </div>
                   <div className="max-h-44 overflow-y-auto space-y-0.5 mb-2">
@@ -397,11 +397,11 @@ export function MessageReader({
                           setCollectRemovePickerOpen(false)
                           await onRemoveRemote(message.id, fl.path)
                         }}
-                        className="w-full text-left px-2 py-1.5 text-xs text-[#344054] hover:bg-blue-50 hover:text-[#1D4ED8] rounded-md truncate cursor-pointer flex items-center justify-between gap-2"
+                        className="w-full text-left px-2 py-1.5 text-xs text-ds-ink hover:bg-ds-brand-soft hover:text-ds-brand rounded-[var(--ds-radius-xs)] truncate cursor-pointer flex items-center justify-between gap-2"
                       >
                         <span className="truncate">{fl.path}</span>
                         {fl.path === 'Collect' && (
-                          <span className="text-[10px] text-[#1D4ED8] bg-blue-50 px-1.5 py-0.5 rounded shrink-0">
+                          <span className="text-[10px] text-ds-brand bg-ds-brand-soft px-1.5 py-0.5 rounded-[var(--ds-radius-xs)] shrink-0">
                             默认
                           </span>
                         )}
@@ -410,18 +410,18 @@ export function MessageReader({
                   </div>
                   <form
                     onSubmit={submitCustomCollectRemoveFolder}
-                    className="flex gap-1 pt-2 border-t border-[#E4E7EC]"
+                    className="flex gap-1 pt-2 border-t border-ds-border"
                   >
                     <input
                       type="text"
                       value={customCollectRemoveFolder}
                       onChange={(e) => setCustomCollectRemoveFolder(e.target.value)}
                       placeholder="新建夹并移出..."
-                      className="flex-1 min-w-0 px-2 py-1 text-xs border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1D4ED8]"
+                      className="flex-1 min-w-0 px-2 py-1 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-xs)] focus:outline-none focus:border-ds-border-focus"
                     />
                     <button
                       type="submit"
-                      className="px-2 py-1 text-xs font-medium bg-[#1D4ED8] text-white rounded hover:bg-blue-800 cursor-pointer shrink-0"
+                      className="px-2 py-1 text-xs font-medium bg-ds-brand-fill text-ds-on-fill rounded-[var(--ds-radius-xs)] hover:bg-ds-brand-hover cursor-pointer shrink-0"
                     >
                       收藏移出
                     </button>
@@ -434,7 +434,7 @@ export function MessageReader({
           {actionState.mode === 'local_only' && (
             <span
               title={stateInfo.description}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-100 border border-slate-200 rounded-lg"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-ds-ink-secondary bg-ds-subtle border border-ds-border rounded-[var(--ds-radius-sm)]"
             >
               <HardDrive className="w-3.5 h-3.5" />
               {stateInfo.label}
@@ -447,25 +447,25 @@ export function MessageReader({
             type="button"
             onClick={() => onToggleFlags(message.id, { is_read: !message.is_read })}
             title={message.is_read ? '标记为未读' : '标记为已读'}
-            className="p-1.5 text-[#475467] hover:bg-slate-100 rounded-lg cursor-pointer"
+            className="p-1.5 text-ds-ink-secondary hover:text-ds-ink hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
           >
-            {message.is_read ? <MailOpen className="w-4 h-4" /> : <MailCheck className="w-4 h-4 text-[#1D4ED8]" />}
+            {message.is_read ? <MailOpen className="w-4 h-4" /> : <MailCheck className="w-4 h-4 text-ds-brand" />}
           </button>
 
           <button
             type="button"
             onClick={() => onToggleFlags(message.id, { is_starred: !message.is_starred })}
             title={message.is_starred ? '取消星标' : '加星标'}
-            className="p-1.5 text-[#475467] hover:bg-slate-100 rounded-lg cursor-pointer"
+            className="p-1.5 text-ds-ink-secondary hover:text-ds-star-icon hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
           >
-            <Star className={`w-4 h-4 ${message.is_starred ? 'fill-amber-400 text-amber-400' : ''}`} />
+            <Star className={`w-4 h-4 ${message.is_starred ? 'fill-ds-star-icon text-ds-star-icon' : ''}`} />
           </button>
 
           <a
             href={api.rawUrl(message.id)}
             download
             title="下载不可变 .eml 原件"
-            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-[#475467] hover:bg-slate-100 rounded-lg"
+            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-ds-ink-secondary hover:text-ds-ink hover:bg-ds-subtle rounded-[var(--ds-radius-sm)]"
           >
             <FileCode className="w-3.5 h-3.5" />
             .eml 原件
@@ -474,40 +474,40 @@ export function MessageReader({
       </div>
 
       {/* Scrollable Header + Body + Attachments + Thread */}
-      <div className="flex-1 flex flex-col overflow-y-auto">
+      <div className="flex-1 flex flex-col overflow-y-auto bg-ds-canvas">
         {/* Email Header */}
-        <div className="px-6 py-4 border-b border-[#F2F4F7] shrink-0">
+        <div className="px-6 py-4 bg-ds-surface border-b border-ds-border shrink-0">
           <div className="flex items-center flex-wrap gap-2 mb-2">
             <span
-              className={`inline-flex items-center px-2 py-0.5 text-xs font-medium rounded border ${badge.bg} ${badge.text} ${badge.border}`}
+              className={`inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-[var(--ds-radius-xs)] border ${badge.bg} ${badge.text} ${badge.border}`}
             >
               {message.account_name}
               {message.account_sensitivity === 'work' ? ' · 工作邮箱' : ''}
             </span>
             <span
               title={stateInfo.description}
-              className={`inline-flex items-center px-2 py-0.5 text-xs rounded border ${stateInfo.className}`}
+              className={`inline-flex items-center px-2 py-0.5 text-xs rounded-[var(--ds-radius-xs)] border ${stateInfo.className}`}
             >
               {stateInfo.label}
             </span>
           </div>
 
-          <h1 className="text-lg font-semibold text-[#101828] leading-snug">
+          <h1 className="text-lg font-semibold text-ds-ink leading-snug">
             {message.subject || '(无主题)'}
           </h1>
 
-          <div className="mt-3 space-y-1 text-xs text-[#475467]">
+          <div className="mt-3 space-y-1 text-xs text-ds-ink-secondary">
             <div className="flex gap-2">
-              <span className="text-[#98A2B3] w-12 shrink-0">发件人</span>
-              <span className="text-[#101828] font-medium break-all">{message.from_text || '(未知)'}</span>
+              <span className="text-ds-ink-tertiary w-12 shrink-0">发件人</span>
+              <span className="text-ds-ink font-medium break-all">{message.from_text || '(未知)'}</span>
             </div>
             <div className="flex gap-2">
-              <span className="text-[#98A2B3] w-12 shrink-0">收件人</span>
+              <span className="text-ds-ink-tertiary w-12 shrink-0">收件人</span>
               <span className="break-all">{message.to_text || message.account_email}</span>
             </div>
             {message.cc && message.cc.length > 0 && (
               <div className="flex gap-2">
-                <span className="text-[#98A2B3] w-12 shrink-0">抄送</span>
+                <span className="text-ds-ink-tertiary w-12 shrink-0">抄送</span>
                 <span className="break-all">
                   {message.cc.map((c) => (c.name ? `${c.name} <${c.address}>` : c.address)).join(', ')}
                 </span>
@@ -515,21 +515,21 @@ export function MessageReader({
             )}
             <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
               <div className="flex gap-2">
-                <span className="text-[#98A2B3] w-12 shrink-0">时间</span>
+                <span className="text-ds-ink-tertiary w-12 shrink-0">时间</span>
                 <span className="tabular-nums">{formatFullDateTime(message.date_utc)}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setShowMetaDetails((v) => !v)}
                 aria-expanded={showMetaDetails}
-                className="inline-flex items-center gap-0.5 text-[11px] text-[#667085] hover:text-[#1D4ED8] cursor-pointer"
+                className="inline-flex items-center gap-0.5 text-[11px] text-ds-ink-secondary hover:text-ds-brand cursor-pointer"
               >
                 <span>{showMetaDetails ? '收起详情' : '详情 ▾'}</span>
               </button>
             </div>
 
             {showMetaDetails && (
-              <div className="mt-2 pt-2 border-t border-[#F2F4F7] text-[11px] text-[#667085] space-y-1">
+              <div className="mt-2 pt-2 border-t border-ds-border text-[11px] text-ds-ink-secondary space-y-1">
                 <div>状态说明：{stateInfo.description}</div>
                 {!message.is_sent && message.remote_remove_mode && (
                   <div>移出方式：{remoteRemoveModeLabel(message.remote_remove_mode)}</div>
@@ -553,18 +553,18 @@ export function MessageReader({
           {/* Assigned Folders */}
           {message.folders.length > 0 && (
             <div className="mt-3 flex items-center flex-wrap gap-1.5">
-              <span className="text-[11px] text-[#667085]">所属文件夹：</span>
+              <span className="text-[11px] text-ds-ink-secondary">所属文件夹：</span>
               {message.folders.map((fl) => (
                 <span
                   key={fl.id}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-ds-collect bg-ds-collect-soft border border-ds-collect/25 rounded-[var(--ds-radius-xs)]"
                 >
                   {fl.path}
                   <button
                     type="button"
                     onClick={() => onRemoveFromFolder(message.id, fl.id, fl.path)}
                     title={`仅从「${fl.path}」移除副本，保留本地归档原件`}
-                    className="hover:text-[#B91C1C] cursor-pointer"
+                    className="hover:text-ds-danger cursor-pointer"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -575,7 +575,7 @@ export function MessageReader({
 
           {/* Warnings / Remote Remove Error */}
           {showFailureBanner && (
-            <div className="mt-3 flex items-start justify-between gap-3 text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3 py-2.5">
+            <div className="mt-3 flex items-start justify-between gap-3 text-xs text-ds-danger bg-ds-danger-soft border border-ds-danger/25 rounded-[var(--ds-radius-md)] px-3 py-2.5">
               <div className="flex items-start gap-2 min-w-0">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <div className="min-w-0">
@@ -598,7 +598,7 @@ export function MessageReader({
                       void onRemoveRemote(message.id)
                     }
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-[#B91C1C] hover:bg-red-800 disabled:opacity-60 rounded-md shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-ds-on-fill bg-ds-danger-fill hover:opacity-90 disabled:opacity-60 rounded-[var(--ds-radius-sm)] shrink-0 cursor-pointer disabled:cursor-not-allowed"
                 >
                   {actionState.isInProgress ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -612,7 +612,7 @@ export function MessageReader({
           )}
 
           {message.parse_warning && (
-            <div className="mt-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
+            <div className="mt-2 text-[11px] text-ds-warning bg-ds-warning-soft border border-ds-warning/25 rounded-[var(--ds-radius-md)] px-3 py-1.5">
               解析提示：{message.parse_warning}（已保留完整 .eml 原件）
             </div>
           )}
@@ -620,16 +620,16 @@ export function MessageReader({
 
         {/* Remote Image Blocker + HTML/Text Switcher */}
         {(sandboxDoc.blockedRemoteImages > 0 || (message.sanitized_html && message.text_body)) && (
-          <div className="px-6 py-2 bg-[#F7F8FA] border-b border-[#E4E7EC] flex items-center justify-between gap-2 flex-wrap shrink-0">
-            <div className="flex items-center gap-2 text-xs text-[#475467]">
+          <div className="px-6 py-2 bg-ds-subtle border-b border-ds-border flex items-center justify-between gap-2 flex-wrap shrink-0">
+            <div className="flex items-center gap-2 text-xs text-ds-ink-secondary">
               {sandboxDoc.blockedRemoteImages > 0 && !allowRemoteImages && (
                 <>
-                  <ImageIcon className="w-3.5 h-3.5 text-amber-600" />
+                  <ImageIcon className="w-3.5 h-3.5 text-ds-warning" />
                   <span>已默认拦截 {sandboxDoc.blockedRemoteImages} 张外链远程图片以防追踪。</span>
                   <button
                     type="button"
                     onClick={() => setAllowRemoteImages(true)}
-                    className="px-2 py-0.5 font-medium text-[#1D4ED8] bg-white border border-blue-200 hover:bg-blue-50 rounded cursor-pointer"
+                    className="px-2 py-0.5 font-medium text-ds-brand bg-ds-surface border border-ds-border-strong hover:bg-ds-brand-soft rounded-[var(--ds-radius-xs)] cursor-pointer"
                   >
                     加载远程图片
                   </button>
@@ -637,12 +637,12 @@ export function MessageReader({
               )}
               {allowRemoteImages && message.sanitized_html && (
                 <>
-                  <ImageIcon className="w-3.5 h-3.5 text-emerald-600" />
+                  <ImageIcon className="w-3.5 h-3.5 text-ds-success" />
                   <span>已允许当前邮件在隔离沙箱内加载远程图片。</span>
                   <button
                     type="button"
                     onClick={() => setAllowRemoteImages(false)}
-                    className="px-2 py-0.5 text-[#475467] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded cursor-pointer"
+                    className="px-2 py-0.5 text-ds-ink-secondary bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-xs)] cursor-pointer"
                   >
                     重新拦截
                   </button>
@@ -651,12 +651,12 @@ export function MessageReader({
             </div>
 
             {message.sanitized_html && message.text_body && (
-              <div className="inline-flex rounded-md border border-[#D0D5DD] bg-white p-0.5 text-[11px]">
+              <div className="inline-flex rounded-[var(--ds-radius-sm)] border border-ds-border-strong bg-ds-surface p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setViewMode('html')}
-                  className={`px-2 py-0.5 rounded cursor-pointer ${
-                    viewMode === 'html' ? 'bg-[#1D4ED8] text-white font-medium' : 'text-[#475467]'
+                  className={`px-2 py-0.5 rounded-[var(--ds-radius-xs)] cursor-pointer ${
+                    viewMode === 'html' ? 'bg-ds-brand-fill text-ds-on-fill font-medium' : 'text-ds-ink-secondary hover:text-ds-ink'
                   }`}
                 >
                   排版视图
@@ -664,8 +664,8 @@ export function MessageReader({
                 <button
                   type="button"
                   onClick={() => setViewMode('text')}
-                  className={`px-2 py-0.5 rounded cursor-pointer ${
-                    viewMode === 'text' ? 'bg-[#1D4ED8] text-white font-medium' : 'text-[#475467]'
+                  className={`px-2 py-0.5 rounded-[var(--ds-radius-xs)] cursor-pointer ${
+                    viewMode === 'text' ? 'bg-ds-brand-fill text-ds-on-fill font-medium' : 'text-ds-ink-secondary hover:text-ds-ink'
                   }`}
                 >
                   纯文本
@@ -675,26 +675,36 @@ export function MessageReader({
           </div>
         )}
 
-        {/* Email Body (Strictly sandboxed <iframe sandbox=""> for HTML) */}
-        <div className="flex-1 min-h-[360px] flex flex-col">
-          {viewMode === 'html' && message.sanitized_html ? (
-            <iframe
-              title={`邮件正文 ${message.subject || message.id}`}
-              sandbox=""
-              srcDoc={sandboxDoc.srcDoc}
-              className="w-full flex-1 min-h-[420px] border-0 bg-white"
-            />
-          ) : (
-            <pre className="p-6 text-sm text-[#101828] whitespace-pre-wrap break-words font-sans leading-relaxed max-w-3xl">
+        {/* Email Body: Fixed Light Reading Paper for HTML (<iframe sandbox="">), Theme-Following Surface for Plain Text */}
+        {viewMode === 'html' && message.sanitized_html ? (
+          <div className="flex-1 min-h-[380px] p-4 sm:p-5 bg-ds-canvas flex flex-col">
+            <div
+              data-testid="html-reading-paper"
+              className="ds-reading-paper flex-1 min-h-[360px] flex flex-col overflow-hidden"
+            >
+              <iframe
+                title={`邮件正文 ${message.subject || message.id}`}
+                sandbox=""
+                srcDoc={sandboxDoc.srcDoc}
+                className="w-full flex-1 min-h-[340px] border-0 bg-white"
+              />
+            </div>
+          </div>
+        ) : (
+          <div
+            data-testid="plaintext-reading-surface"
+            className="flex-1 min-h-[360px] flex flex-col bg-ds-surface"
+          >
+            <pre className="p-6 text-sm text-ds-ink whitespace-pre-wrap break-words font-sans leading-relaxed max-w-3xl">
               {message.text_body || '(无文本正文)'}
             </pre>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* Attachments */}
         {message.attachments.length > 0 && (
-          <div className="px-6 py-4 border-t border-[#E4E7EC] bg-[#F7F8FA]/60 shrink-0">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#344054] mb-2.5">
+          <div className="px-6 py-4 border-t border-ds-border bg-ds-subtle/60 shrink-0">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-ds-ink mb-2.5 tabular-nums">
               <Paperclip className="w-3.5 h-3.5" />
               附件 ({message.attachments.length})
             </div>
@@ -702,13 +712,13 @@ export function MessageReader({
               {message.attachments.map((att) => (
                 <div
                   key={att.id}
-                  className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-[#E4E7EC] rounded-lg"
+                  className="flex items-center justify-between gap-2 px-3 py-2 bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)]"
                 >
                   <div className="min-w-0">
-                    <div className="text-xs font-medium text-[#101828] truncate" title={att.filename}>
+                    <div className="text-xs font-medium text-ds-ink truncate" title={att.filename}>
                       {att.filename || `part-${att.part_id}`}
                     </div>
-                    <div className="text-[11px] text-[#667085] tabular-nums">
+                    <div className="text-[11px] text-ds-ink-secondary tabular-nums">
                       {att.content_type} · {formatBytes(att.size)}
                     </div>
                   </div>
@@ -717,7 +727,7 @@ export function MessageReader({
                       <button
                         type="button"
                         onClick={() => setPreviewAttachment(att)}
-                        className="inline-flex items-center gap-1 px-2 py-1 text-xs text-[#344054] hover:bg-slate-100 rounded cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs text-ds-ink-secondary hover:text-ds-ink hover:bg-ds-subtle rounded-[var(--ds-radius-xs)] cursor-pointer"
                         title="预览图片"
                       >
                         <Eye className="w-3.5 h-3.5" />
@@ -727,7 +737,7 @@ export function MessageReader({
                     <a
                       href={api.attachmentUrl(message.id, att.id, false)}
                       download={att.filename || undefined}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-[#1D4ED8] hover:bg-blue-50 rounded"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-ds-brand hover:bg-ds-brand-soft rounded-[var(--ds-radius-xs)]"
                     >
                       <Download className="w-3.5 h-3.5" />
                       下载
@@ -741,8 +751,8 @@ export function MessageReader({
 
         {/* Thread Messages */}
         {message.thread.length > 1 && (
-          <div className="px-6 py-4 border-t border-[#E4E7EC] bg-white shrink-0">
-            <div className="text-xs font-semibold text-[#344054] mb-2">
+          <div className="px-6 py-4 border-t border-ds-border bg-ds-surface shrink-0">
+            <div className="text-xs font-semibold text-ds-ink mb-2 tabular-nums">
               同一会话 ({message.thread.length})
             </div>
             <div className="space-y-1.5">
@@ -751,19 +761,19 @@ export function MessageReader({
                   key={tm.id}
                   type="button"
                   onClick={() => onSelectThreadMessage(tm.id)}
-                  className={`w-full text-left px-3 py-2 rounded-lg border text-xs transition-colors cursor-pointer ${
+                  className={`w-full text-left px-3 py-2 rounded-[var(--ds-radius-sm)] border text-xs transition-colors cursor-pointer ${
                     tm.is_current
-                      ? 'bg-blue-50 border-blue-200 text-[#1D4ED8]'
-                      : 'bg-white border-[#E4E7EC] hover:bg-slate-50 text-[#344054]'
+                      ? 'bg-ds-brand-soft border-ds-brand/30 text-ds-brand'
+                      : 'bg-ds-surface border-ds-border hover:bg-ds-subtle text-ds-ink'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-medium truncate">{tm.from_text || '(未知)'}</span>
-                    <span className="text-[11px] text-[#667085] tabular-nums shrink-0">
+                    <span className="text-[11px] text-ds-ink-tertiary tabular-nums shrink-0">
                       {formatRelativeDate(tm.date_utc)}
                     </span>
                   </div>
-                  <div className="mt-0.5 text-[#667085] truncate">{tm.snippet || tm.subject}</div>
+                  <div className="mt-0.5 text-ds-ink-secondary truncate">{tm.snippet || tm.subject}</div>
                 </button>
               ))}
             </div>
@@ -774,39 +784,39 @@ export function MessageReader({
       {/* Inline Image Attachment Preview Modal */}
       {previewAttachment && (
         <div
-          className="fixed inset-0 bg-slate-900/60 flex items-center justify-center p-4 z-50"
+          className="fixed inset-0 bg-ds-scrim flex items-center justify-center p-4 z-50"
           onClick={() => setPreviewAttachment(null)}
         >
           <div
-            className="bg-white rounded-xl max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl"
+            className="bg-ds-elevated border border-ds-border-strong rounded-[var(--ds-radius-xl)] max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-4 py-2.5 border-b border-[#E4E7EC] flex items-center justify-between gap-4">
-              <span className="text-sm font-medium text-[#101828] truncate">
+            <div className="px-4 py-2.5 border-b border-ds-border flex items-center justify-between gap-4">
+              <span className="text-sm font-medium text-ds-ink truncate">
                 {previewAttachment.filename || '图片预览'}
               </span>
               <div className="flex items-center gap-2">
                 <a
                   href={api.attachmentUrl(message.id, previewAttachment.id, false)}
                   download={previewAttachment.filename || undefined}
-                  className="text-xs text-[#1D4ED8] hover:underline"
+                  className="text-xs text-ds-brand hover:underline"
                 >
                   下载原图
                 </a>
                 <button
                   type="button"
                   onClick={() => setPreviewAttachment(null)}
-                  className="p-1 text-[#667085] hover:text-[#101828] cursor-pointer"
+                  className="p-1 text-ds-ink-secondary hover:text-ds-ink cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
-            <div className="p-4 overflow-auto bg-[#F7F8FA] flex items-center justify-center">
+            <div className="p-4 overflow-auto bg-ds-canvas flex items-center justify-center">
               <img
                 src={api.attachmentUrl(message.id, previewAttachment.id, true)}
                 alt={previewAttachment.filename}
-                className="max-w-full max-h-[75vh] object-contain rounded"
+                className="max-w-full max-h-[75vh] object-contain rounded-[var(--ds-radius-sm)]"
               />
             </div>
           </div>

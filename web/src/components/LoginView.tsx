@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { Lock, Mail, ShieldCheck } from '../icons'
 import { api, ApiError } from '../api'
 import type { AuthMe } from '../types'
+import { ThemeToggle } from './ThemeToggle'
 
 interface LoginViewProps {
   totpRequired: boolean
@@ -42,21 +43,24 @@ export function LoginView({ totpRequired, onSuccess }: LoginViewProps) {
   }
 
   return (
-    <div className="min-h-full flex items-center justify-center bg-[#F7F8FA] px-4 py-12">
-      <div className="w-full max-w-sm bg-white border border-[#E4E7EC] rounded-xl p-7 shadow-xs">
+    <div className="min-h-full relative flex items-center justify-center bg-ds-canvas px-4 py-12">
+      <div className="absolute top-4 right-4">
+        <ThemeToggle compact />
+      </div>
+      <div className="w-full max-w-sm bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] p-7">
         <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 rounded-lg bg-[#1D4ED8] text-white flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-[var(--ds-radius-sm)] bg-ds-brand-fill text-ds-on-fill flex items-center justify-center shrink-0">
             <Mail className="w-5 h-5" />
           </div>
           <div>
-            <h1 className="text-lg font-semibold text-[#101828] leading-tight">LetterRoost（信巢）</h1>
-            <p className="text-xs text-[#667085] mt-0.5">本地优先多邮箱归档与分拣工作台</p>
+            <h1 className="text-lg font-semibold text-ds-ink leading-tight">LetterRoost（信巢）</h1>
+            <p className="text-xs text-ds-ink-secondary mt-0.5">本地优先多邮箱归档与分拣工作台</p>
           </div>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label htmlFor="login-user" className="block text-xs font-medium text-[#344054] mb-1.5">
+            <label htmlFor="login-user" className="block text-xs font-medium text-ds-ink-secondary mb-1.5">
               管理员账号
             </label>
             <input
@@ -66,16 +70,16 @@ export function LoginView({ totpRequired, onSuccess }: LoginViewProps) {
               required
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              className="w-full px-3 py-2 text-sm bg-white border border-[#D0D5DD] rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-[#1D4ED8]"
+              className="w-full px-3 py-2 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
             />
           </div>
 
           <div>
-            <label htmlFor="login-pass" className="block text-xs font-medium text-[#344054] mb-1.5">
+            <label htmlFor="login-pass" className="block text-xs font-medium text-ds-ink-secondary mb-1.5">
               口令
             </label>
             <div className="relative">
-              <Lock className="w-4 h-4 text-[#98A2B3] absolute left-3 top-2.5" />
+              <Lock className="w-4 h-4 text-ds-ink-tertiary absolute left-3 top-2.5" />
               <input
                 id="login-pass"
                 type="password"
@@ -84,18 +88,18 @@ export function LoginView({ totpRequired, onSuccess }: LoginViewProps) {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="输入管理员口令"
-                className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-[#D0D5DD] rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-[#1D4ED8]"
+                className="w-full pl-9 pr-3 py-2 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
               />
             </div>
           </div>
 
           {showTotp || totpRequired ? (
             <div>
-              <label htmlFor="login-totp" className="block text-xs font-medium text-[#344054] mb-1.5">
+              <label htmlFor="login-totp" className="block text-xs font-medium text-ds-ink-secondary mb-1.5">
                 两步验证码（TOTP 6 位）
               </label>
               <div className="relative">
-                <ShieldCheck className="w-4 h-4 text-[#98A2B3] absolute left-3 top-2.5" />
+                <ShieldCheck className="w-4 h-4 text-ds-ink-tertiary absolute left-3 top-2.5" />
                 <input
                   id="login-totp"
                   type="text"
@@ -106,7 +110,7 @@ export function LoginView({ totpRequired, onSuccess }: LoginViewProps) {
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
                   placeholder="6 位动态口令"
-                  className="w-full pl-9 pr-3 py-2 text-sm font-mono tracking-widest bg-white border border-[#D0D5DD] rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-[#1D4ED8]"
+                  className="w-full pl-9 pr-3 py-2 text-sm font-mono tabular-nums tracking-widest bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
                 />
               </div>
             </div>
@@ -114,14 +118,14 @@ export function LoginView({ totpRequired, onSuccess }: LoginViewProps) {
             <button
               type="button"
               onClick={() => setShowTotp(true)}
-              className="text-xs text-[#667085] hover:text-[#1D4ED8] transition-colors"
+              className="text-xs text-ds-ink-secondary hover:text-ds-brand transition-colors cursor-pointer"
             >
               填写 TOTP 动态验证码（如已开启 2FA）
             </button>
           )}
 
           {error && (
-            <div role="alert" className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+            <div role="alert" className="text-xs text-ds-danger bg-ds-danger-soft border border-ds-danger/25 rounded-[var(--ds-radius-sm)] px-3 py-2">
               {error}
             </div>
           )}
@@ -129,12 +133,14 @@ export function LoginView({ totpRequired, onSuccess }: LoginViewProps) {
           <button
             type="submit"
             disabled={submitting}
-            className="w-full py-2.5 px-4 text-sm font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+            className="w-full py-2.5 px-4 text-sm font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover disabled:opacity-50 rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
           >
             {submitting ? '正在验证...' : '登录工作台'}
           </button>
         </form>
-        <p className="mt-4 text-center text-xs text-[#475467]">AGPL-3.0-only · <a href="./source.tar.gz" download className="text-xs text-[#475467] underline">源码</a></p>
+        <p className="mt-4 text-center text-xs text-ds-ink-secondary">
+          AGPL-3.0-only · <a href="./source.tar.gz" download className="text-xs text-ds-ink-secondary hover:text-ds-brand underline">源码</a>
+        </p>
       </div>
     </div>
   )

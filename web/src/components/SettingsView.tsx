@@ -32,6 +32,7 @@ import type {
 } from '../types'
 import { formatFullDateTime, remoteRemoveModeLabel, syncLampClass } from '../utils'
 import { MCPSettingsPanel } from './MCPSettingsPanel'
+import { ThemeToggle } from './ThemeToggle'
 import { WebhookSettingsPanel } from './WebhookSettingsPanel'
 
 interface SettingsViewProps {
@@ -707,24 +708,24 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
   const activeOAuthReadiness = oauthProviders[activeOAuthKey]
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F7F8FA]">
+    <div className="h-full overflow-y-auto bg-ds-canvas">
       <div className="max-w-5xl mx-auto px-6 py-6">
-        <div className="flex items-center justify-between gap-4 flex-wrap mb-6">
+        <div className="flex items-center justify-between gap-4 flex-wrap mb-5">
           <div>
-            <h1 className="text-lg font-semibold text-[#101828]">设置</h1>
-            <div className="flex items-center gap-3 flex-wrap mt-0.5 text-xs text-[#667085]">
+            <h1 className="text-lg font-semibold text-ds-ink">设置</h1>
+            <div className="flex items-center gap-3 flex-wrap mt-0.5 text-xs text-ds-ink-secondary">
               <span>密码与授权令牌均加密保存，保存后不再回显。</span>
-              <a href="./api/auth/security" className="font-medium text-[#1D4ED8] hover:underline">
+              <a href="./api/auth/security" className="font-medium text-ds-brand hover:underline">
                 登录安全与验证器 ↗
               </a>
             </div>
           </div>
-          <div className="inline-flex flex-wrap bg-white border border-[#E4E7EC] rounded-lg p-1 gap-0.5">
+          <div className="inline-flex flex-wrap bg-ds-surface border border-ds-border-strong rounded-[var(--ds-radius-md)] p-1 gap-0.5">
             <button
               type="button"
               onClick={() => setTab('accounts')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-                tab === 'accounts' ? 'bg-[#1D4ED8] text-white' : 'text-[#475467] hover:text-[#101828]'
+              className={`px-3 py-1.5 text-xs font-medium rounded-[var(--ds-radius-xs)] cursor-pointer tabular-nums ${
+                tab === 'accounts' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
               }`}
             >
               邮箱账号 ({accounts.length})
@@ -732,8 +733,8 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             <button
               type="button"
               onClick={() => setTab('rules')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-                tab === 'rules' ? 'bg-[#1D4ED8] text-white' : 'text-[#475467] hover:text-[#101828]'
+              className={`px-3 py-1.5 text-xs font-medium rounded-[var(--ds-radius-xs)] cursor-pointer tabular-nums ${
+                tab === 'rules' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
               }`}
             >
               分拣规则 ({rules.length})
@@ -741,8 +742,8 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             <button
               type="button"
               onClick={() => setTab('webhooks')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-                tab === 'webhooks' ? 'bg-[#1D4ED8] text-white' : 'text-[#475467] hover:text-[#101828]'
+              className={`px-3 py-1.5 text-xs font-medium rounded-[var(--ds-radius-xs)] cursor-pointer ${
+                tab === 'webhooks' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
               }`}
             >
               事件推送
@@ -750,8 +751,8 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             <button
               type="button"
               onClick={() => setTab('mcp')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-                tab === 'mcp' ? 'bg-[#1D4ED8] text-white' : 'text-[#475467] hover:text-[#101828]'
+              className={`px-3 py-1.5 text-xs font-medium rounded-[var(--ds-radius-xs)] cursor-pointer ${
+                tab === 'mcp' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
               }`}
             >
               AI 接入
@@ -759,15 +760,29 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
           </div>
         </div>
 
+        {/* Appearance / Theme Preference Bar */}
+        <div
+          data-testid="settings-appearance-card"
+          className="mb-5 bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] px-4 py-3 flex items-center justify-between gap-4 flex-wrap"
+        >
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-ds-ink">显示与外观</h2>
+            <p className="text-xs text-ds-ink-secondary mt-0.5">
+              支持跟随系统、浅色与柔和炭黑深色切换（本机生效）；HTML 邮件正文固定保留独立浅色阅读纸以确保可读性。
+            </p>
+          </div>
+          <ThemeToggle />
+        </div>
+
         {loading ? (
-          <div className="text-sm text-[#667085] py-12 text-center">加载中...</div>
+          <div className="text-sm text-ds-ink-secondary py-12 text-center">加载中...</div>
         ) : tab === 'accounts' ? (
           <div className="space-y-4">
             <div className="flex justify-end">
               <button
                 type="button"
                 onClick={openCreateAccount}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
                 添加邮箱
@@ -777,10 +792,10 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             {accFormOpen && (
               <form
                 onSubmit={submitAccount}
-                className="bg-white border border-[#E4E7EC] rounded-xl p-5 space-y-4"
+                className="bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] p-5 space-y-4"
               >
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <h2 className="text-sm font-semibold text-[#101828]">
+                  <h2 className="text-sm font-semibold text-ds-ink">
                     {editingAccountId ? '编辑邮箱账号' : '添加邮箱账号'}
                   </h2>
                   {!editingAccountId && (
@@ -790,10 +805,10 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                           key={p.label}
                           type="button"
                           onClick={() => applyPreset(p)}
-                          className={`px-2 py-1 text-[11px] rounded border cursor-pointer transition-colors ${
+                          className={`px-2 py-1 text-[11px] rounded-[var(--ds-radius-xs)] border cursor-pointer transition-colors ${
                             accProvider === p.provider_type
-                              ? 'bg-blue-50 text-[#1D4ED8] border-blue-200 font-medium'
-                              : 'bg-[#F7F8FA] text-[#475467] border-[#E4E7EC] hover:bg-blue-50 hover:text-[#1D4ED8]'
+                              ? 'bg-ds-brand-soft text-ds-brand border-ds-brand/30 font-medium'
+                              : 'bg-ds-subtle text-ds-ink-secondary border-ds-border hover:bg-ds-brand-soft hover:text-ds-brand'
                           }`}
                         >
                           {p.label}
@@ -804,22 +819,22 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                 </div>
 
                 {accHint && (
-                  <p className="text-xs text-[#475467] bg-[#F7F8FA] px-3 py-2 rounded-lg">{accHint}</p>
+                  <p className="text-xs text-ds-ink-secondary bg-ds-subtle px-3 py-2 rounded-[var(--ds-radius-sm)]">{accHint}</p>
                 )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">显示名称</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">显示名称</label>
                     <input
                       required
                       value={accName}
                       onChange={(e) => setAccName(e.target.value)}
                       placeholder="如 个人邮箱 / 工作邮箱"
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">
                       邮箱地址 {editingAccountHasMessages ? '（已有归档不可改）' : ''}
                     </label>
                     <input
@@ -829,15 +844,15 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                       value={accEmail}
                       onChange={(e) => setAccEmail(e.target.value)}
                       placeholder="owner@example.com"
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg disabled:bg-slate-100 disabled:text-[#667085]"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] disabled:bg-ds-subtle disabled:text-ds-ink-tertiary"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">登录方式</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">登录方式</label>
                     <select
                       value={accAuthType}
                       onChange={(e) => setAccAuthType(e.target.value as 'password' | 'oauth2')}
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg bg-white"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     >
                       <option value="oauth2">OAuth2 授权（Gmail / Outlook）</option>
                       <option value="password">密码 / 应用授权码</option>
@@ -847,7 +862,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="col-span-2 sm:col-span-1">
-                    <label className="block text-xs font-medium text-[#344054] mb-1">
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">
                       IMAP 服务器 {editingAccountHasMessages ? '（锁定）' : ''}
                     </label>
                     <input
@@ -855,44 +870,44 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                       disabled={editingAccountHasMessages}
                       value={accImapHost}
                       onChange={(e) => setAccImapHost(e.target.value)}
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg font-mono disabled:bg-slate-100 disabled:text-[#667085]"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] font-mono disabled:bg-ds-subtle disabled:text-ds-ink-tertiary"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">IMAP 端口</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">IMAP 端口</label>
                     <input
                       type="number"
                       value={accImapPort}
                       onChange={(e) => setAccImapPort(Number(e.target.value))}
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] tabular-nums"
                     />
                   </div>
                   <div className="col-span-2 sm:col-span-1">
-                    <label className="block text-xs font-medium text-[#344054] mb-1">SMTP 服务器</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">SMTP 服务器</label>
                     <input
                       value={accSmtpHost}
                       onChange={(e) => setAccSmtpHost(e.target.value)}
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg font-mono"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] font-mono"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">SMTP 端口</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">SMTP 端口</label>
                     <input
                       type="number"
                       value={accSmtpPort}
                       onChange={(e) => setAccSmtpPort(Number(e.target.value))}
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] tabular-nums"
                     />
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">邮箱类型</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">邮箱类型</label>
                     <select
                       value={accSensitivity}
                       onChange={(e) => setAccSensitivity(e.target.value as 'personal' | 'work')}
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg bg-white"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     >
                       <option value="personal">个人邮箱</option>
                       <option value="work">工作邮箱（禁止 AI 直发、推送默认脱敏）</option>
@@ -900,7 +915,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                   </div>
                   {accAuthType === 'password' && (
                     <div>
-                      <label className="block text-xs font-medium text-[#344054] mb-1">
+                      <label className="block text-xs font-medium text-ds-ink-secondary mb-1">
                         密码 / 应用授权码 {editingAccountId ? '（留空保持不变）' : ''}
                       </label>
                       <input
@@ -908,25 +923,25 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                         value={accPassword}
                         onChange={(e) => setAccPassword(e.target.value)}
                         placeholder="输入密码或授权码"
-                        className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                       />
                     </div>
                   )}
                 </div>
 
                 {accAuthType === 'oauth2' && activeOAuthReadiness && (
-                  <div className="pt-3 border-t border-[#F2F4F7] space-y-2 text-xs">
+                  <div className="pt-3 border-t border-ds-border space-y-2 text-xs">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-medium text-[#344054]">
+                      <span className="font-medium text-ds-ink">
                         {activeOAuthKey === 'microsoft' ? 'Microsoft' : 'Google'} OAuth 配置状态：
                       </span>
                       {activeOAuthReadiness.configured ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                        <span className="inline-flex items-center gap-1 text-ds-success font-medium">
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           服务端已就绪（保存后点击「OAuth 授权」完成绑定）
                         </span>
                       ) : (
-                        <span className="text-amber-800">
+                        <span className="text-ds-warning">
                           服务端尚未配置{' '}
                           <code className="font-mono">
                             {activeOAuthKey === 'microsoft'
@@ -938,14 +953,14 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                     </div>
                     {activeOAuthReadiness.redirect_uri && (
                       <div className="flex items-center gap-2">
-                        <span className="text-[#667085] shrink-0">回调地址：</span>
-                        <code className="flex-1 min-w-0 px-2 py-1 bg-[#F7F8FA] rounded text-[11px] font-mono text-[#101828] truncate">
+                        <span className="text-ds-ink-secondary shrink-0">回调地址：</span>
+                        <code className="flex-1 min-w-0 px-2 py-1 bg-ds-subtle rounded-[var(--ds-radius-xs)] text-[11px] font-mono text-ds-ink truncate">
                           {activeOAuthReadiness.redirect_uri}
                         </code>
                         <button
                           type="button"
                           onClick={() => void copyRedirectURI(activeOAuthReadiness.redirect_uri)}
-                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#1D4ED8] hover:bg-blue-50 rounded cursor-pointer shrink-0"
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-ds-brand hover:bg-ds-brand-soft rounded-[var(--ds-radius-xs)] cursor-pointer shrink-0"
                         >
                           {copiedRedirect ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                           {copiedRedirect ? '已复制' : '复制'}
@@ -956,11 +971,11 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                 )}
 
                 {/* Collapsible Advanced Settings */}
-                <div className="pt-2 border-t border-[#F2F4F7]">
+                <div className="pt-2 border-t border-ds-border">
                   <button
                     type="button"
                     onClick={() => setAccAdvancedOpen((v) => !v)}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[#475467] hover:text-[#101828] cursor-pointer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-ds-ink-secondary hover:text-ds-ink cursor-pointer"
                   >
                     {accAdvancedOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                     高级设置（归档移出策略与动态发件别名）
@@ -970,24 +985,24 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                     <div className="mt-3 space-y-3">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
-                          <label className="block text-xs font-medium text-[#344054] mb-1">线上收件箱处理方式</label>
+                          <label className="block text-xs font-medium text-ds-ink-secondary mb-1">线上收件箱处理方式</label>
                           <select
                             value={accTrigger}
                             onChange={(e) => setAccTrigger(e.target.value as 'manual' | 'auto')}
-                            className="w-full px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg bg-white"
+                            className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                           >
                             <option value="manual">保留在线上，按需手动移出（推荐）</option>
                             <option value="auto">本地归档后自动移出线上收件箱</option>
                           </select>
                         </div>
                         <div>
-                          <label className="block text-xs font-medium text-[#344054] mb-1">移出线上时的操作</label>
+                          <label className="block text-xs font-medium text-ds-ink-secondary mb-1">移出线上时的操作</label>
                           <select
                             value={accRemoveMode}
                             onChange={(e) =>
                               setAccRemoveMode(e.target.value as 'remove_inbox_label' | 'expunge' | 'move_trash')
                             }
-                            className="w-full px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg bg-white"
+                            className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                           >
                             <option value="remove_inbox_label">仅移出收件箱（保留在 Gmail 全部邮件）</option>
                             <option value="expunge">归档后从线上收件箱删除</option>
@@ -997,21 +1012,21 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-5">
-                        <label className="inline-flex items-center gap-2 text-xs text-[#344054] cursor-pointer">
+                        <label className="inline-flex items-center gap-2 text-xs text-ds-ink cursor-pointer">
                           <input
                             type="checkbox"
                             checked={accAllowCustomFrom}
                             onChange={(e) => setAccAllowCustomFrom(e.target.checked)}
-                            className="rounded border-[#D0D5DD] text-[#1D4ED8]"
+                            className="rounded border-ds-border-strong accent-[var(--ds-brand-fill)]"
                           />
                           允许使用域名下任意发件别名
                         </label>
-                        <label className="inline-flex items-center gap-2 text-xs text-[#344054] cursor-pointer">
+                        <label className="inline-flex items-center gap-2 text-xs text-ds-ink cursor-pointer">
                           <input
                             type="checkbox"
                             checked={accAppendSentIMAP}
                             onChange={(e) => setAccAppendSentIMAP(e.target.checked)}
-                            className="rounded border-[#D0D5DD] text-[#1D4ED8]"
+                            className="rounded border-ds-border-strong accent-[var(--ds-brand-fill)]"
                           />
                           发信后同步一份到远端「已发送」
                         </label>
@@ -1019,7 +1034,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
 
                       {accAllowCustomFrom && (
                         <div>
-                          <label className="block text-xs font-medium text-[#344054] mb-1">
+                          <label className="block text-xs font-medium text-ds-ink-secondary mb-1">
                             允许的发件域名（逗号分隔）
                           </label>
                           <input
@@ -1027,7 +1042,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                             value={accAllowedDomainsText}
                             onChange={(e) => setAccAllowedDomainsText(e.target.value)}
                             placeholder="如 example.org"
-                            className="w-full max-w-md px-2.5 py-1.5 text-xs font-mono bg-white border border-[#D0D5DD] rounded-lg"
+                            className="w-full max-w-md px-2.5 py-1.5 text-xs font-mono bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                           />
                         </div>
                       )}
@@ -1037,10 +1052,10 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
 
                 {testResult && (
                   <div
-                    className={`px-3 py-2 rounded-lg text-xs border ${
+                    className={`px-3 py-2 rounded-[var(--ds-radius-md)] text-xs border tabular-nums ${
                       testResult.ok
-                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                        : 'bg-red-50 border-red-200 text-[#B91C1C]'
+                        ? 'bg-ds-success-soft border-ds-success/25 text-ds-success'
+                        : 'bg-ds-danger-soft border-ds-danger/25 text-ds-danger'
                     }`}
                   >
                     <div>
@@ -1054,12 +1069,12 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                   </div>
                 )}
 
-                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#F2F4F7] flex-wrap">
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-ds-border flex-wrap">
                   <button
                     type="button"
                     disabled={testingConn || !accImapHost.trim() || (accAuthType === 'oauth2' && !editingAccountId)}
                     onClick={() => void handleTestFormConnection()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ds-brand bg-ds-brand-soft hover:bg-ds-subtle border border-ds-brand/30 rounded-[var(--ds-radius-sm)] disabled:opacity-50 cursor-pointer"
                   >
                     {testingConn ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
                     {testingConn ? '测试连接中...' : '测试连接'}
@@ -1071,13 +1086,13 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                         setAccFormOpen(false)
                         setTestResult(null)
                       }}
-                      className="px-3 py-1.5 text-xs font-medium text-[#344054] border border-[#D0D5DD] rounded-lg hover:bg-slate-50 cursor-pointer"
+                      className="px-3 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong rounded-[var(--ds-radius-sm)] hover:bg-ds-subtle cursor-pointer"
                     >
                       取消
                     </button>
                     <button
                       type="submit"
-                      className="px-4 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
+                      className="px-4 py-1.5 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer"
                     >
                       保存账号
                     </button>
@@ -1087,9 +1102,9 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             )}
 
             {/* Flat Account List Surface */}
-            <div className="bg-white border border-[#E4E7EC] rounded-xl divide-y divide-[#F2F4F7]">
+            <div className="bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] divide-y divide-ds-border">
               {accounts.length === 0 ? (
-                <div className="p-8 text-center text-xs text-[#667085]">
+                <div className="p-8 text-center text-xs text-ds-ink-secondary">
                   尚未配置邮箱账号，点击右上角「添加邮箱」即可开始同步归档。
                 </div>
               ) : (
@@ -1103,35 +1118,35 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className={`w-2.5 h-2.5 rounded-full ${lamp.dot}`} title={lamp.label} />
-                          <span className="text-sm font-semibold text-[#101828]">{a.name}</span>
-                          <span className="text-xs text-[#475467]">{a.email || '(未填邮箱)'}</span>
+                          <span className="text-sm font-semibold text-ds-ink">{a.name}</span>
+                          <span className="text-xs text-ds-ink-secondary">{a.email || '(未填邮箱)'}</span>
                           {a.sensitivity === 'work' && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-medium bg-sky-50 text-sky-800 border border-sky-200 rounded">
+                            <span className="px-1.5 py-0.5 text-[10px] font-medium bg-ds-danger-soft text-ds-danger border border-ds-danger/25 rounded-[var(--ds-radius-xs)]">
                               工作邮箱
                             </span>
                           )}
                           {a.allow_custom_from && (
-                            <span className="px-1.5 py-0.5 text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-200 rounded">
+                            <span className="px-1.5 py-0.5 text-[10px] bg-ds-success-soft text-ds-success border border-ds-success/25 rounded-[var(--ds-radius-xs)]">
                               动态别名
                             </span>
                           )}
                         </div>
 
-                        <div className="text-xs text-[#667085] flex items-center flex-wrap gap-x-3 gap-y-1">
+                        <div className="text-xs text-ds-ink-secondary flex items-center flex-wrap gap-x-3 gap-y-1">
                           <span>
                             {a.auth_type === 'oauth2' ? (
                               a.oauth_connected ? (
-                                <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <span className="inline-flex items-center gap-1 text-ds-success font-medium">
                                   <CheckCircle2 className="w-3.5 h-3.5" />
                                   已授权
                                 </span>
                               ) : (
-                                <span className="text-amber-700">待授权</span>
+                                <span className="text-ds-warning">待授权</span>
                               )
                             ) : a.has_credentials ? (
-                              <span className="text-emerald-700">凭据已保存</span>
+                              <span className="text-ds-success">凭据已保存</span>
                             ) : (
-                              <span className="text-amber-700">未填密码</span>
+                              <span className="text-ds-warning">未填密码</span>
                             )}
                           </span>
                           <span>{remoteRemoveModeLabel(a.remote_remove_mode)}</span>
@@ -1139,7 +1154,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                             <span className="tabular-nums">上次同步：{formatFullDateTime(a.last_sync_at)}</span>
                           )}
                           {(a.skipped_count ?? 0) > 0 && (
-                            <span className="text-red-700">服务启动后已跳过 {a.skipped_count} 封异常邮件</span>
+                            <span className="text-ds-danger tabular-nums">服务启动后已跳过 {a.skipped_count} 封异常邮件</span>
                           )}
                           {a.message_count > 0 && (
                             <span className="tabular-nums">已归档 {a.message_count} 封</span>
@@ -1147,7 +1162,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                         </div>
 
                         {a.last_error && (
-                          <div className="inline-flex items-center gap-1.5 text-xs text-[#B91C1C] bg-red-50 rounded px-2 py-1 mt-1">
+                          <div className="inline-flex items-center gap-1.5 text-xs text-ds-danger bg-ds-danger-soft border border-ds-danger/25 rounded-[var(--ds-radius-xs)] px-2 py-1 mt-1">
                             <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
                             <span className="break-all">{a.last_error}</span>
                           </div>
@@ -1159,7 +1174,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                           <button
                             type="button"
                             onClick={() => handleStartOAuth(a)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-ds-brand bg-ds-brand-soft hover:bg-ds-subtle border border-ds-brand/30 rounded-[var(--ds-radius-sm)] cursor-pointer"
                           >
                             <KeyRound className="w-3.5 h-3.5" />
                             OAuth 授权
@@ -1170,7 +1185,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                             type="button"
                             disabled={testingRowId === a.id}
                             onClick={() => void handleTestSavedAccount(a)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer disabled:opacity-50"
                           >
                             {testingRowId === a.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
                             测试连接
@@ -1182,7 +1197,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                             await api.syncAccount(a.id)
                             onNotify(`已触发「${a.name}」立即同步`)
                           }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
                           同步
@@ -1190,15 +1205,15 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                         <button
                           type="button"
                           onClick={() => void openIdentityManager(a)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer tabular-nums"
                         >
-                          <AtSign className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                          <AtSign className="w-3.5 h-3.5 text-ds-brand" />
                           发件身份 ({a.identities?.length ?? 0})
                         </button>
                         <button
                           type="button"
                           onClick={() => openEditAccount(a)}
-                          className="px-2.5 py-1.5 text-xs text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer"
+                          className="px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
                         >
                           编辑
                         </button>
@@ -1206,7 +1221,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                           <button
                             type="button"
                             onClick={() => handleDisableAccount(a)}
-                            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-amber-800 hover:bg-amber-50 rounded-lg cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-ds-warning hover:bg-ds-warning-soft rounded-[var(--ds-radius-sm)] cursor-pointer"
                             title="停止同步并清除凭据，保留本地归档"
                           >
                             <Ban className="w-3.5 h-3.5" />
@@ -1217,7 +1232,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                           <button
                             type="button"
                             onClick={() => handleDeleteAccount(a)}
-                            className="p-1.5 text-[#667085] hover:text-[#B91C1C] hover:bg-red-50 rounded-lg cursor-pointer"
+                            className="p-1.5 text-ds-ink-secondary hover:text-ds-danger hover:bg-ds-danger-soft rounded-[var(--ds-radius-sm)] cursor-pointer"
                             title="删除空账号"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -1238,13 +1253,13 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
           /* Triage Rules Tab */
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-3">
-              <p className="text-xs text-[#667085]">
+              <p className="text-xs text-ds-ink-secondary">
                 新邮件到达时自动归入文件夹；也支持先试跑预览或一键回补近 30 天历史邮件。
               </p>
               <button
                 type="button"
                 onClick={openCreateRule}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer shrink-0"
               >
                 <Plus className="w-4 h-4" />
                 新建规则
@@ -1254,29 +1269,29 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             {ruleFormOpen && (
               <form
                 onSubmit={submitRule}
-                className="bg-white border border-[#E4E7EC] rounded-xl p-5 space-y-4"
+                className="bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] p-5 space-y-4"
               >
-                <h2 className="text-sm font-semibold text-[#101828]">
+                <h2 className="text-sm font-semibold text-ds-ink">
                   {editingRuleId ? '编辑分拣规则' : '新建分拣规则'}
                 </h2>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">规则名称</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">规则名称</label>
                     <input
                       required
                       value={ruleName}
                       onChange={(e) => setRuleName(e.target.value)}
                       placeholder="如：发票自动归入财务夹"
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">适用邮箱</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">适用邮箱</label>
                     <select
                       value={ruleAccountId}
                       onChange={(e) => setRuleAccountId(e.target.value)}
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg bg-white"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     >
                       <option value="">全部邮箱</option>
                       {accounts.map((a) => (
@@ -1287,72 +1302,72 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                     </select>
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">优先级（越小越先执行）</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">优先级（越小越先执行）</label>
                     <input
                       type="number"
                       value={rulePriority}
                       onChange={(e) => setRulePriority(Number(e.target.value))}
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg tabular-nums"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] tabular-nums"
                     />
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">发件人包含</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">发件人包含</label>
                     <input
                       value={ruleMatchFrom}
                       onChange={(e) => setRuleMatchFrom(e.target.value)}
                       placeholder="如 billing@example.com"
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">收件人或别名包含</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">收件人或别名包含</label>
                     <input
                       value={ruleMatchTo}
                       onChange={(e) => setRuleMatchTo(e.target.value)}
                       placeholder="如 finance@example.org"
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">主题包含</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">主题包含</label>
                     <input
                       value={ruleMatchSubject}
                       onChange={(e) => setRuleMatchSubject(e.target.value)}
                       placeholder="如 电子发票"
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                   <div>
-                    <label className="block text-xs font-medium text-[#344054] mb-1">复制到文件夹</label>
+                    <label className="block text-xs font-medium text-ds-ink-secondary mb-1">复制到文件夹</label>
                     <input
                       value={ruleCopyFolder}
                       onChange={(e) => setRuleCopyFolder(e.target.value)}
                       placeholder="如 Collect 或 Finance/Invoices"
-                      className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
+                      className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
                   <div className="flex items-center gap-5 pb-1.5 flex-wrap">
-                    <label className="inline-flex items-center gap-2 text-xs text-[#344054] cursor-pointer">
+                    <label className="inline-flex items-center gap-2 text-xs text-ds-ink cursor-pointer">
                       <input
                         type="checkbox"
                         checked={ruleAutoArchive}
                         onChange={(e) => setRuleAutoArchive(e.target.checked)}
-                        className="rounded border-[#D0D5DD] text-[#1D4ED8]"
+                        className="rounded border-ds-border-strong accent-[var(--ds-brand-fill)]"
                       />
                       命中后自动移出线上收件箱
                     </label>
-                    <label className="inline-flex items-center gap-2 text-xs text-[#344054] cursor-pointer">
+                    <label className="inline-flex items-center gap-2 text-xs text-ds-ink cursor-pointer">
                       <input
                         type="checkbox"
                         checked={ruleEnabled}
                         onChange={(e) => setRuleEnabled(e.target.checked)}
-                        className="rounded border-[#D0D5DD] text-[#1D4ED8]"
+                        className="rounded border-ds-border-strong accent-[var(--ds-brand-fill)]"
                       />
                       启用规则
                     </label>
@@ -1360,13 +1375,13 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                 </div>
 
                 {formDryRunResult && (
-                  <div className="p-3 bg-[#F7F8FA] rounded-lg text-xs space-y-1.5">
-                    <div className="font-medium text-[#101828]">
+                  <div className="p-3 bg-ds-subtle rounded-[var(--ds-radius-md)] text-xs space-y-1.5">
+                    <div className="font-medium text-ds-ink tabular-nums">
                       近 {formDryRunResult.days} 天试跑结果：扫描 {formDryRunResult.total_scanned} 封，命中{' '}
-                      <span className="text-[#1D4ED8]">{formDryRunResult.matched_count}</span> 封
+                      <span className="text-ds-brand">{formDryRunResult.matched_count}</span> 封
                     </div>
                     {formDryRunResult.samples.length > 0 && (
-                      <ul className="space-y-1 text-[11px] text-[#475467]">
+                      <ul className="space-y-1 text-[11px] text-ds-ink-secondary">
                         {formDryRunResult.samples.map((s) => (
                           <li key={s.id} className="truncate">
                             · {s.subject || '(无主题)'} — {s.from_text}
@@ -1377,12 +1392,12 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                   </div>
                 )}
 
-                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#F2F4F7]">
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-ds-border">
                   <button
                     type="button"
                     disabled={formDryRunLoading || (!ruleMatchFrom.trim() && !ruleMatchTo.trim() && !ruleMatchSubject.trim())}
                     onClick={() => void handleDryRunRuleForm()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ds-brand bg-ds-brand-soft hover:bg-ds-subtle border border-ds-brand/30 rounded-[var(--ds-radius-sm)] disabled:opacity-50 cursor-pointer"
                   >
                     {formDryRunLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3 h-3" />}
                     试跑近 30 天
@@ -1391,13 +1406,13 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                     <button
                       type="button"
                       onClick={() => setRuleFormOpen(false)}
-                      className="px-3 py-1.5 text-xs font-medium text-[#344054] border border-[#D0D5DD] rounded-lg hover:bg-slate-50 cursor-pointer"
+                      className="px-3 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong rounded-[var(--ds-radius-sm)] hover:bg-ds-subtle cursor-pointer"
                     >
                       取消
                     </button>
                     <button
                       type="submit"
-                      className="px-4 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
+                      className="px-4 py-1.5 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer"
                     >
                       保存规则
                     </button>
@@ -1406,9 +1421,9 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
               </form>
             )}
 
-            <div className="bg-white border border-[#E4E7EC] rounded-xl divide-y divide-[#F2F4F7]">
+            <div className="bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] divide-y divide-ds-border">
               {rules.length === 0 ? (
-                <div className="p-8 text-center text-xs text-[#667085]">尚未配置分拣规则。</div>
+                <div className="p-8 text-center text-xs text-ds-ink-secondary">尚未配置分拣规则。</div>
               ) : (
                 rules.map((r) => {
                   const preview = ruleDryRuns[r.id]
@@ -1417,24 +1432,24 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                       <div className="flex items-center justify-between gap-4 flex-wrap">
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
-                            <Filter className="w-3.5 h-3.5 text-[#1D4ED8]" />
-                            <span className="text-sm font-semibold text-[#101828]">{r.name}</span>
-                            <span className="text-[11px] font-mono text-[#667085]">P{r.priority}</span>
+                            <Filter className="w-3.5 h-3.5 text-ds-brand" />
+                            <span className="text-sm font-semibold text-ds-ink">{r.name}</span>
+                            <span className="text-[11px] font-mono tabular-nums text-ds-ink-tertiary">P{r.priority}</span>
                             {!r.enabled && (
-                              <span className="px-1.5 py-0.5 text-[10px] bg-slate-100 text-[#667085] rounded">
+                              <span className="px-1.5 py-0.5 text-[10px] bg-ds-subtle text-ds-ink-secondary rounded-[var(--ds-radius-xs)]">
                                 已停用
                               </span>
                             )}
                           </div>
-                          <div className="mt-1 text-xs text-[#475467] flex flex-wrap gap-x-3 gap-y-1">
+                          <div className="mt-1 text-xs text-ds-ink-secondary flex flex-wrap gap-x-3 gap-y-1">
                             {r.match_from && <span>发件人包含：{r.match_from}</span>}
                             {r.match_to && <span>收件人包含：{r.match_to}</span>}
                             {r.match_subject && <span>主题包含：{r.match_subject}</span>}
                             {r.action_copy_folder_path && (
-                              <span className="text-[#1D4ED8] font-medium">→ 复制到 {r.action_copy_folder_path}</span>
+                              <span className="text-ds-brand font-medium">→ 复制到 {r.action_copy_folder_path}</span>
                             )}
                             {r.action_auto_archive && (
-                              <span className="text-emerald-700 font-medium">→ 自动移出线上</span>
+                              <span className="text-ds-success font-medium">→ 自动移出线上</span>
                             )}
                           </div>
                         </div>
@@ -1443,7 +1458,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                             type="button"
                             disabled={dryRunRuleId === r.id}
                             onClick={() => void handleDryRunSavedRule(r)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-ds-brand bg-ds-brand-soft hover:bg-ds-subtle border border-ds-brand/30 rounded-[var(--ds-radius-sm)] cursor-pointer disabled:opacity-50"
                           >
                             {dryRunRuleId === r.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
                             试跑预览
@@ -1452,7 +1467,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                             type="button"
                             disabled={replayingRuleId === r.id}
                             onClick={() => void handleReplaySavedRule(r)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer disabled:opacity-50"
                           >
                             {replayingRuleId === r.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <History className="w-3.5 h-3.5" />}
                             回补近 30 天
@@ -1460,14 +1475,14 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                           <button
                             type="button"
                             onClick={() => openEditRule(r)}
-                            className="px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer"
+                            className="px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
                           >
                             编辑
                           </button>
                           <button
                             type="button"
                             onClick={() => handleDeleteRule(r)}
-                            className="p-1.5 text-[#667085] hover:text-[#B91C1C] hover:bg-red-50 rounded-lg cursor-pointer"
+                            className="p-1.5 text-ds-ink-secondary hover:text-ds-danger hover:bg-ds-danger-soft rounded-[var(--ds-radius-sm)] cursor-pointer"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -1475,11 +1490,11 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                       </div>
 
                       {preview && (
-                        <div className="pt-2 border-t border-[#F2F4F7] text-xs text-[#475467] space-y-1">
+                        <div className="pt-2 border-t border-ds-border text-xs text-ds-ink-secondary space-y-1">
                           <div className="flex items-center justify-between">
-                            <span>
+                            <span className="tabular-nums">
                               近 {preview.days} 天扫描 {preview.total_scanned} 封，命中{' '}
-                              <strong className="text-[#1D4ED8]">{preview.matched_count}</strong> 封
+                              <strong className="text-ds-brand">{preview.matched_count}</strong> 封
                             </span>
                             <button
                               type="button"
@@ -1490,13 +1505,13 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                                   return next
                                 })
                               }
-                              className="text-[11px] text-[#667085] hover:text-[#101828] cursor-pointer"
+                              className="text-[11px] text-ds-ink-secondary hover:text-ds-ink cursor-pointer"
                             >
                               收起
                             </button>
                           </div>
                           {preview.samples.map((s) => (
-                            <div key={s.id} className="text-[11px] text-[#667085] truncate">
+                            <div key={s.id} className="text-[11px] text-ds-ink-tertiary truncate">
                               · {s.subject || '(无主题)'} — {s.from_text}
                             </div>
                           ))}
@@ -1514,38 +1529,38 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
       {/* OAuth Start + Manual Callback Paste Modal */}
       {oauthModalAccount && oauthStart && (
         <div
-          className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50"
+          className="fixed inset-0 bg-ds-scrim flex items-center justify-center p-4 z-50"
           onClick={() => setOAuthModalAccount(null)}
         >
           <div
-            className="bg-white border border-[#E4E7EC] rounded-xl max-w-lg w-full p-5 space-y-4 shadow-xl"
+            className="bg-ds-elevated border border-ds-border-strong rounded-[var(--ds-radius-xl)] max-w-lg w-full p-5 space-y-4 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div>
-              <h3 className="text-base font-semibold text-[#101828]">
+              <h3 className="text-base font-semibold text-ds-ink">
                 OAuth2 授权：{oauthModalAccount.name}
               </h3>
-              <p className="text-xs text-[#667085] mt-1">
-                目标邮箱：<span className="font-mono text-[#101828]">{oauthModalAccount.email}</span>
+              <p className="text-xs text-ds-ink-secondary mt-1">
+                目标邮箱：<span className="font-mono text-ds-ink">{oauthModalAccount.email}</span>
                 （系统会核对授权返回的邮箱地址，防止绑定错账号）。
               </p>
             </div>
 
             <div className="space-y-2">
-              <div className="text-xs font-medium text-[#344054]">方式 1：打开授权页完成登录</div>
+              <div className="text-xs font-medium text-ds-ink">方式 1：打开授权页完成登录</div>
               <a
                 href={oauthStart.auth_url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)]"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 打开 {oauthStart.provider === 'google' ? 'Google' : 'Microsoft'} 授权页面
               </a>
             </div>
 
-            <form onSubmit={submitManualCallback} className="space-y-2 pt-3 border-t border-[#E4E7EC]">
-              <label className="block text-xs font-medium text-[#344054]">
+            <form onSubmit={submitManualCallback} className="space-y-2 pt-3 border-t border-ds-border">
+              <label className="block text-xs font-medium text-ds-ink-secondary">
                 方式 2：手动粘贴回调地址（在其他浏览器授权或无法直达回调端口时使用）
               </label>
               <input
@@ -1554,19 +1569,19 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                 value={manualCallbackUrl}
                 onChange={(e) => setManualCallbackUrl(e.target.value)}
                 placeholder="https://.../api/oauth/google/callback?code=...&state=..."
-                className="w-full px-3 py-2 text-xs font-mono border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                className="w-full px-3 py-2 text-xs font-mono bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
               />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setOAuthModalAccount(null)}
-                  className="px-3 py-1.5 text-xs font-medium text-[#344054] border border-[#D0D5DD] rounded-lg hover:bg-slate-50 cursor-pointer"
+                  className="px-3 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong rounded-[var(--ds-radius-sm)] hover:bg-ds-subtle cursor-pointer"
                 >
                   关闭
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
+                  className="px-4 py-1.5 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer"
                 >
                   完成绑定
                 </button>
@@ -1579,35 +1594,35 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
       {/* Account Identities / Aliases Management Modal */}
       {identityModalAccount && (
         <div
-          className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50"
+          className="fixed inset-0 bg-ds-scrim flex items-center justify-center p-4 z-50"
           onClick={() => setIdentityModalAccount(null)}
         >
           <div
-            className="bg-white border border-[#E4E7EC] rounded-xl max-w-2xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-xl"
+            className="bg-ds-elevated border border-ds-border-strong rounded-[var(--ds-radius-xl)] max-w-2xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-3.5 border-b border-[#E4E7EC] flex items-center justify-between gap-3 bg-[#F7F8FA]">
+            <div className="px-5 py-3.5 border-b border-ds-border flex items-center justify-between gap-3 bg-ds-subtle">
               <div>
-                <h3 className="text-sm font-semibold text-[#101828]">
+                <h3 className="text-sm font-semibold text-ds-ink">
                   发件身份与别名：{identityModalAccount.name}
                 </h3>
-                <p className="text-[11px] text-[#667085] mt-0.5">
+                <p className="text-[11px] text-ds-ink-secondary mt-0.5">
                   配置常用别名、显示名与签名，回复邮件时自动匹配原收件地址。
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setIdentityModalAccount(null)}
-                className="p-1 text-[#667085] hover:text-[#101828] rounded cursor-pointer"
+                className="p-1 text-ds-ink-secondary hover:text-ds-ink rounded-[var(--ds-radius-xs)] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4">
-              <div className="divide-y divide-[#F2F4F7]">
+              <div className="divide-y divide-ds-border">
                 {identities.length === 0 ? (
-                  <div className="text-xs text-[#667085] py-4 text-center">
+                  <div className="text-xs text-ds-ink-secondary py-4 text-center">
                     暂无预设发件身份（默认使用账号主邮箱 {identityModalAccount.email}）。
                   </div>
                 ) : (
@@ -1615,22 +1630,22 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                     <div key={idn.id} className="py-3 flex items-start justify-between gap-3">
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-xs font-mono font-semibold text-[#101828]">{idn.email}</span>
+                          <span className="text-xs font-mono font-semibold text-ds-ink">{idn.email}</span>
                           {idn.display_name && (
-                            <span className="text-xs text-[#475467]">({idn.display_name})</span>
+                            <span className="text-xs text-ds-ink-secondary">({idn.display_name})</span>
                           )}
                           {idn.is_default && (
-                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-blue-50 text-[#1D4ED8] border border-blue-200 rounded">
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-ds-brand-soft text-ds-brand border border-ds-brand/25 rounded-[var(--ds-radius-xs)]">
                               <Star className="w-2.5 h-2.5 fill-current" />
                               默认
                             </span>
                           )}
                         </div>
                         {idn.reply_to && (
-                          <div className="text-[11px] text-[#667085]">回复地址：{idn.reply_to}</div>
+                          <div className="text-[11px] text-ds-ink-secondary">回复地址：{idn.reply_to}</div>
                         )}
                         {idn.signature && (
-                          <div className="text-[11px] text-[#667085] truncate max-w-md">
+                          <div className="text-[11px] text-ds-ink-secondary truncate max-w-md">
                             签名：{idn.signature.replace(/\n/g, ' / ')}
                           </div>
                         )}
@@ -1641,7 +1656,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                           <button
                             type="button"
                             onClick={() => void handleSetDefaultIdentity(idn)}
-                            className="px-2 py-1 text-[11px] text-[#1D4ED8] hover:bg-blue-50 rounded cursor-pointer"
+                            className="px-2 py-1 text-[11px] text-ds-brand hover:bg-ds-brand-soft rounded-[var(--ds-radius-xs)] cursor-pointer"
                           >
                             设为默认
                           </button>
@@ -1649,14 +1664,14 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                         <button
                           type="button"
                           onClick={() => startEditIdentity(idn)}
-                          className="px-2 py-1 text-[11px] text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded cursor-pointer"
+                          className="px-2 py-1 text-[11px] text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-xs)] cursor-pointer"
                         >
                           编辑
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleDeleteIdentity(idn)}
-                          className="p-1 text-[#667085] hover:text-[#B91C1C] hover:bg-red-50 rounded cursor-pointer"
+                          className="p-1 text-ds-ink-secondary hover:text-ds-danger hover:bg-ds-danger-soft rounded-[var(--ds-radius-xs)] cursor-pointer"
                           title="删除发件身份"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -1667,16 +1682,16 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                 )}
               </div>
 
-              <form onSubmit={submitIdentity} className="pt-4 border-t border-[#E4E7EC] space-y-3">
+              <form onSubmit={submitIdentity} className="pt-4 border-t border-ds-border space-y-3">
                 <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-semibold text-[#101828]">
+                  <h4 className="text-xs font-semibold text-ds-ink">
                     {editingIdentityId ? '编辑发件身份' : '添加发件身份 / 别名'}
                   </h4>
                   {editingIdentityId && (
                     <button
                       type="button"
                       onClick={resetIdentityForm}
-                      className="text-[11px] text-[#667085] hover:text-[#101828] cursor-pointer"
+                      className="text-[11px] text-ds-ink-secondary hover:text-ds-ink cursor-pointer"
                     >
                       取消编辑
                     </button>
@@ -1685,65 +1700,65 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
-                    <label className="block text-[11px] font-medium text-[#344054] mb-1">发件邮箱地址</label>
+                    <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">发件邮箱地址</label>
                     <input
                       required
                       type="email"
                       value={idnEmail}
                       onChange={(e) => setIdnEmail(e.target.value)}
                       placeholder="如 alias@example.org"
-                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-[#D0D5DD] rounded-md"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-medium text-[#344054] mb-1">显示名（可选）</label>
+                    <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">显示名（可选）</label>
                     <input
                       type="text"
                       value={idnDisplayName}
                       onChange={(e) => setIdnDisplayName(e.target.value)}
                       placeholder="如 示例用户"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D0D5DD] rounded-md"
+                      className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
                   <div>
-                    <label className="block text-[11px] font-medium text-[#344054] mb-1">回复地址（可选）</label>
+                    <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">回复地址（可选）</label>
                     <input
                       type="email"
                       value={idnReplyTo}
                       onChange={(e) => setIdnReplyTo(e.target.value)}
                       placeholder="留空则回复到本发件地址"
-                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-[#D0D5DD] rounded-md"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                     />
                   </div>
-                  <label className="inline-flex items-center gap-2 text-xs text-[#344054] pb-1.5 cursor-pointer">
+                  <label className="inline-flex items-center gap-2 text-xs text-ds-ink pb-1.5 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={idnIsDefault}
                       onChange={(e) => setIdnIsDefault(e.target.checked)}
-                      className="rounded border-[#D0D5DD] text-[#1D4ED8]"
+                      className="rounded border-ds-border-strong accent-[var(--ds-brand-fill)]"
                     />
                     设为默认发件人
                   </label>
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-medium text-[#344054] mb-1">邮件签名（可选）</label>
+                  <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">邮件签名（可选）</label>
                   <textarea
                     rows={2}
                     value={idnSignature}
                     onChange={(e) => setIdnSignature(e.target.value)}
                     placeholder="发信或回复时自动附加的签名"
-                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D0D5DD] rounded-md resize-y"
+                    className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] resize-y"
                   />
                 </div>
 
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    className="px-3.5 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
+                    className="px-3.5 py-1.5 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer"
                   >
                     {editingIdentityId ? '保存修改' : '添加身份'}
                   </button>

@@ -44,6 +44,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-user-static
+          node design-tokens/scripts/generate-tokens.mjs --product letterroost --check
+          cmp -s design-tokens/dist/tokens.css web/src/styles/ds-tokens.css
+          node design-tokens/scripts/check-wcag.mjs --product letterroost --quiet
+          node --test design-tokens/scripts/design-tokens.test.mjs
           (cd web && npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run lint && npm run build)
           python3 ci/test_latest.py
           go vet ./...

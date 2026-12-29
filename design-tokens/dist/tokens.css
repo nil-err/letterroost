@@ -1,0 +1,271 @@
+/* Generated from W3C DTCG 2025.10 tokens.json (v1.0.0) for LetterRoost. */
+/* Do not edit by hand. Regenerate via generate-tokens.mjs. */
+
+:root {
+  color-scheme: light;
+
+  /* Colors (Light Mode default) */
+  --ds-bg-canvas: #F6F7F9;
+  --ds-bg-surface: #FFFFFF;
+  --ds-bg-elevated: #FFFFFF;
+  --ds-bg-subtle: #F0F2F5;
+  --ds-bg-scrim: rgba(20, 24, 31, 0.36);
+  --ds-text-primary: #14181F;
+  --ds-text-secondary: #4E5969;
+  --ds-text-tertiary: #606B7C;
+  --ds-text-on-fill: #FFFFFF;
+  --ds-border-subtle: #E5E8EE;
+  --ds-border-strong: #818B9A;
+  --ds-border-focus: #1D4ED8;
+  --ds-success: #146C43;
+  --ds-success-soft: #E9F6EF;
+  --ds-warning: #9A5B0C;
+  --ds-warning-soft: #FEF5E7;
+  --ds-warning-badge-bg: #B45309;
+  --ds-warning-badge-fg: #FFFFFF;
+  --ds-danger: #B42318;
+  --ds-danger-fill: #B42318;
+  --ds-danger-soft: #FDECEC;
+  --ds-info: #1D4ED8;
+  --ds-info-soft: #EBF2FE;
+  --ds-brand: #1D4ED8;
+  --ds-brand-fill: #1D4ED8;
+  --ds-brand-hover: #1E40AF;
+  --ds-brand-soft: #EAF1FE;
+  --ds-domain-star: #B05008;
+  --ds-domain-star-icon: #BD7504;
+  --ds-domain-collect: #4338CA;
+  --ds-domain-collect-soft: #EEF2FF;
+  --ds-domain-archive: #C2410C;
+  --ds-domain-ai: #6D28D9;
+  --ds-domain-ai-soft: #F3EEFE;
+  --ds-domain-avatar-0-bg: #DBEAFE;
+  --ds-domain-avatar-0-fg: #1E40AF;
+  --ds-domain-avatar-1-bg: #E0E7FF;
+  --ds-domain-avatar-1-fg: #3730A3;
+  --ds-domain-avatar-2-bg: #CCFBF1;
+  --ds-domain-avatar-2-fg: #115E59;
+  --ds-domain-avatar-3-bg: #D1FAE5;
+  --ds-domain-avatar-3-fg: #065F46;
+  --ds-domain-avatar-4-bg: #FEF3C7;
+  --ds-domain-avatar-4-fg: #92400E;
+  --ds-domain-avatar-5-bg: #FFE4E6;
+  --ds-domain-avatar-5-fg: #9F1239;
+  --ds-domain-avatar-6-bg: #EDE9FE;
+  --ds-domain-avatar-6-fg: #5B21B6;
+  --ds-domain-avatar-7-bg: #CFFAFE;
+  --ds-domain-avatar-7-fg: #155E75;
+  --ds-domain-avatar-8-bg: #FFEDD5;
+  --ds-domain-avatar-8-fg: #9A3412;
+  --ds-domain-avatar-9-bg: #E5E7EB;
+  --ds-domain-avatar-9-fg: #374151;
+
+  /* Corner Radius */
+  --ds-radius-xs: 6px;
+  --ds-radius-sm: 8px;
+  --ds-radius-md: 10px;
+  --ds-radius-lg: 12px;
+  --ds-radius-xl: 14px;
+  --ds-radius-pill: 9999px;
+
+  /* Spacing Scale (4px baseline) */
+  --ds-space-1: 4px;
+  --ds-space-2: 8px;
+  --ds-space-3: 12px;
+  --ds-space-4: 16px;
+  --ds-space-5: 20px;
+  --ds-space-6: 24px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --ds-bg-canvas: #14161A;
+    --ds-bg-surface: #1C1F25;
+    --ds-bg-elevated: #242830;
+    --ds-bg-subtle: #20242B;
+    --ds-bg-scrim: rgba(0, 0, 0, 0.58);
+    --ds-text-primary: #EDF0F5;
+    --ds-text-secondary: #9CA5B4;
+    --ds-text-tertiary: #8B95A6;
+    --ds-text-on-fill: #FFFFFF;
+    --ds-border-subtle: #2B303A;
+    --ds-border-strong: #6B7483;
+    --ds-border-focus: #6CA0FF;
+    --ds-success: #5FD19A;
+    --ds-success-soft: #172E24;
+    --ds-warning: #F0B45A;
+    --ds-warning-soft: #302514;
+    --ds-warning-badge-bg: #F0B45A;
+    --ds-warning-badge-fg: #14161A;
+    --ds-danger: #F5867F;
+    --ds-danger-fill: #C9362C;
+    --ds-danger-soft: #341C1D;
+    --ds-info: #6EA8FE;
+    --ds-info-soft: #1B2942;
+    --ds-brand: #6CA0FF;
+    --ds-brand-fill: #245CE0;
+    --ds-brand-hover: #2E68EB;
+    --ds-brand-soft: #1A2947;
+    --ds-domain-star: #FBBF24;
+    --ds-domain-star-icon: #FBBF24;
+    --ds-domain-collect: #8C95FA;
+    --ds-domain-collect-soft: #222544;
+    --ds-domain-archive: #C64B0C;
+    --ds-domain-ai: #B396FA;
+    --ds-domain-ai-soft: #2B2044;
+    --ds-domain-avatar-0-bg: #1E3A5F;
+    --ds-domain-avatar-0-fg: #93C5FD;
+    --ds-domain-avatar-1-bg: #272959;
+    --ds-domain-avatar-1-fg: #A5B4FC;
+    --ds-domain-avatar-2-bg: #133F3D;
+    --ds-domain-avatar-2-fg: #5EEAD4;
+    --ds-domain-avatar-3-bg: #143D2F;
+    --ds-domain-avatar-3-fg: #6EE7B7;
+    --ds-domain-avatar-4-bg: #453112;
+    --ds-domain-avatar-4-fg: #FCD34D;
+    --ds-domain-avatar-5-bg: #4A1D28;
+    --ds-domain-avatar-5-fg: #FDA4AF;
+    --ds-domain-avatar-6-bg: #332057;
+    --ds-domain-avatar-6-fg: #C4B5FD;
+    --ds-domain-avatar-7-bg: #163B47;
+    --ds-domain-avatar-7-fg: #67E8F9;
+    --ds-domain-avatar-8-bg: #472716;
+    --ds-domain-avatar-8-fg: #FDBA74;
+    --ds-domain-avatar-9-bg: #2E3440;
+    --ds-domain-avatar-9-fg: #D1D5DB;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ds-bg-canvas: #14161A;
+  --ds-bg-surface: #1C1F25;
+  --ds-bg-elevated: #242830;
+  --ds-bg-subtle: #20242B;
+  --ds-bg-scrim: rgba(0, 0, 0, 0.58);
+  --ds-text-primary: #EDF0F5;
+  --ds-text-secondary: #9CA5B4;
+  --ds-text-tertiary: #8B95A6;
+  --ds-text-on-fill: #FFFFFF;
+  --ds-border-subtle: #2B303A;
+  --ds-border-strong: #6B7483;
+  --ds-border-focus: #6CA0FF;
+  --ds-success: #5FD19A;
+  --ds-success-soft: #172E24;
+  --ds-warning: #F0B45A;
+  --ds-warning-soft: #302514;
+  --ds-warning-badge-bg: #F0B45A;
+  --ds-warning-badge-fg: #14161A;
+  --ds-danger: #F5867F;
+  --ds-danger-fill: #C9362C;
+  --ds-danger-soft: #341C1D;
+  --ds-info: #6EA8FE;
+  --ds-info-soft: #1B2942;
+  --ds-brand: #6CA0FF;
+  --ds-brand-fill: #245CE0;
+  --ds-brand-hover: #2E68EB;
+  --ds-brand-soft: #1A2947;
+  --ds-domain-star: #FBBF24;
+  --ds-domain-star-icon: #FBBF24;
+  --ds-domain-collect: #8C95FA;
+  --ds-domain-collect-soft: #222544;
+  --ds-domain-archive: #C64B0C;
+  --ds-domain-ai: #B396FA;
+  --ds-domain-ai-soft: #2B2044;
+  --ds-domain-avatar-0-bg: #1E3A5F;
+  --ds-domain-avatar-0-fg: #93C5FD;
+  --ds-domain-avatar-1-bg: #272959;
+  --ds-domain-avatar-1-fg: #A5B4FC;
+  --ds-domain-avatar-2-bg: #133F3D;
+  --ds-domain-avatar-2-fg: #5EEAD4;
+  --ds-domain-avatar-3-bg: #143D2F;
+  --ds-domain-avatar-3-fg: #6EE7B7;
+  --ds-domain-avatar-4-bg: #453112;
+  --ds-domain-avatar-4-fg: #FCD34D;
+  --ds-domain-avatar-5-bg: #4A1D28;
+  --ds-domain-avatar-5-fg: #FDA4AF;
+  --ds-domain-avatar-6-bg: #332057;
+  --ds-domain-avatar-6-fg: #C4B5FD;
+  --ds-domain-avatar-7-bg: #163B47;
+  --ds-domain-avatar-7-fg: #67E8F9;
+  --ds-domain-avatar-8-bg: #472716;
+  --ds-domain-avatar-8-fg: #FDBA74;
+  --ds-domain-avatar-9-bg: #2E3440;
+  --ds-domain-avatar-9-fg: #D1D5DB;
+}
+
+@supports (color: light-dark(white, black)) {
+  :root:not([data-theme="light"]):not([data-theme="dark"]) {
+    color-scheme: light dark;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+  }
+  :root,
+  :root:not([data-theme="light"]),
+  :root[data-theme="light"],
+  :root[data-theme="dark"] {
+    --ds-bg-canvas: light-dark(#F6F7F9, #14161A);
+    --ds-bg-surface: light-dark(#FFFFFF, #1C1F25);
+    --ds-bg-elevated: light-dark(#FFFFFF, #242830);
+    --ds-bg-subtle: light-dark(#F0F2F5, #20242B);
+    --ds-bg-scrim: light-dark(rgba(20, 24, 31, 0.36), rgba(0, 0, 0, 0.58));
+    --ds-text-primary: light-dark(#14181F, #EDF0F5);
+    --ds-text-secondary: light-dark(#4E5969, #9CA5B4);
+    --ds-text-tertiary: light-dark(#606B7C, #8B95A6);
+    --ds-text-on-fill: light-dark(#FFFFFF, #FFFFFF);
+    --ds-border-subtle: light-dark(#E5E8EE, #2B303A);
+    --ds-border-strong: light-dark(#818B9A, #6B7483);
+    --ds-border-focus: light-dark(#1D4ED8, #6CA0FF);
+    --ds-success: light-dark(#146C43, #5FD19A);
+    --ds-success-soft: light-dark(#E9F6EF, #172E24);
+    --ds-warning: light-dark(#9A5B0C, #F0B45A);
+    --ds-warning-soft: light-dark(#FEF5E7, #302514);
+    --ds-warning-badge-bg: light-dark(#B45309, #F0B45A);
+    --ds-warning-badge-fg: light-dark(#FFFFFF, #14161A);
+    --ds-danger: light-dark(#B42318, #F5867F);
+    --ds-danger-fill: light-dark(#B42318, #C9362C);
+    --ds-danger-soft: light-dark(#FDECEC, #341C1D);
+    --ds-info: light-dark(#1D4ED8, #6EA8FE);
+    --ds-info-soft: light-dark(#EBF2FE, #1B2942);
+    --ds-brand: light-dark(#1D4ED8, #6CA0FF);
+    --ds-brand-fill: light-dark(#1D4ED8, #245CE0);
+    --ds-brand-hover: light-dark(#1E40AF, #2E68EB);
+    --ds-brand-soft: light-dark(#EAF1FE, #1A2947);
+    --ds-domain-star: light-dark(#B05008, #FBBF24);
+    --ds-domain-star-icon: light-dark(#BD7504, #FBBF24);
+    --ds-domain-collect: light-dark(#4338CA, #8C95FA);
+    --ds-domain-collect-soft: light-dark(#EEF2FF, #222544);
+    --ds-domain-archive: light-dark(#C2410C, #C64B0C);
+    --ds-domain-ai: light-dark(#6D28D9, #B396FA);
+    --ds-domain-ai-soft: light-dark(#F3EEFE, #2B2044);
+    --ds-domain-avatar-0-bg: light-dark(#DBEAFE, #1E3A5F);
+    --ds-domain-avatar-0-fg: light-dark(#1E40AF, #93C5FD);
+    --ds-domain-avatar-1-bg: light-dark(#E0E7FF, #272959);
+    --ds-domain-avatar-1-fg: light-dark(#3730A3, #A5B4FC);
+    --ds-domain-avatar-2-bg: light-dark(#CCFBF1, #133F3D);
+    --ds-domain-avatar-2-fg: light-dark(#115E59, #5EEAD4);
+    --ds-domain-avatar-3-bg: light-dark(#D1FAE5, #143D2F);
+    --ds-domain-avatar-3-fg: light-dark(#065F46, #6EE7B7);
+    --ds-domain-avatar-4-bg: light-dark(#FEF3C7, #453112);
+    --ds-domain-avatar-4-fg: light-dark(#92400E, #FCD34D);
+    --ds-domain-avatar-5-bg: light-dark(#FFE4E6, #4A1D28);
+    --ds-domain-avatar-5-fg: light-dark(#9F1239, #FDA4AF);
+    --ds-domain-avatar-6-bg: light-dark(#EDE9FE, #332057);
+    --ds-domain-avatar-6-fg: light-dark(#5B21B6, #C4B5FD);
+    --ds-domain-avatar-7-bg: light-dark(#CFFAFE, #163B47);
+    --ds-domain-avatar-7-fg: light-dark(#155E75, #67E8F9);
+    --ds-domain-avatar-8-bg: light-dark(#FFEDD5, #472716);
+    --ds-domain-avatar-8-fg: light-dark(#9A3412, #FDBA74);
+    --ds-domain-avatar-9-bg: light-dark(#E5E7EB, #2E3440);
+    --ds-domain-avatar-9-fg: light-dark(#374151, #D1D5DB);
+  }
+}
