@@ -176,7 +176,7 @@ export default function App() {
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '未找到目标草稿或已被发送', true)
     }
-  }, [notify])
+  }, [notify, bumpViewAndClearSelection])
 
   useEffect(() => {
     const onHash = () => {
