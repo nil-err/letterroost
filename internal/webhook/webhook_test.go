@@ -896,3 +896,35 @@ func TestWebhookPreSignPolicyReenforcementLegacyBacklogAndReplay(t *testing.T) {
 }
 
 func newIntPtr(v int) *int { return &v }
+
+func TestLegacyDeliveryBackfillsOnlyVisibleParts(t *testing.T) {
+	ctx := context.Background()
+	store, files, cipher, engine, _ := setupWebhookTestEnv(t)
+	worker := NewWorker(store, cipher, Config{Storage: files})
+	acc := &db.Account{Name: "Fixture", Email: "owner@example.invalid"}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	res, err := engine.IngestLocal(ctx, archive.IngestRequest{AccountID: acc.ID, Raw: strings.NewReader("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\nfixture\r\n--x--\r\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts, err := db.ListAttachmentsByMessage(ctx, store.DB(), res.Message.ID)
+	if err != nil || len(parts) != 1 {
+		t.Fatal("missing fixture")
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE attachments SET content_sha256=''`); err != nil {
+		t.Fatal(err)
+	}
+	d := &db.WebhookDelivery{MessageID: res.Message.ID, AccountID: acc.ID, EventType: archive.EventMailReceived, PayloadJSON: `{"message":{"id":"` + res.Message.ID + `","attachments":[{"id":"` + parts[0].ID + `"}]}}`}
+	sub := &db.WebhookSubscription{Enabled: true, EventsJSON: `["mail.received"]`, BodyMode: db.WebhookBodyModeMetadataOnly}
+	raw, reason, err := worker.prepareDeliveryPayload(ctx, sub, d)
+	if err != nil || reason != "" || strings.Contains(string(raw), "attachments") {
+		t.Fatal("redaction lost")
+	}
+	sub.BodyMode = db.WebhookBodyModeFull
+	raw, reason, err = worker.prepareDeliveryPayload(ctx, sub, d)
+	if err != nil || reason != "" || !strings.Contains(string(raw), `"sha256":"`+parts[0].ContentSHA256+`"`) {
+		t.Fatalf("legacy repair failed: %s %v", reason, err)
+	}
+}

@@ -439,11 +439,11 @@ func (e *Engine) IngestLocal(ctx context.Context, req IngestRequest) (*IngestRes
 			if evType == "" {
 				evType = EventMailReceived
 			}
-			if err := enqueueWebhookEventsTx(ctx, tx, evType, account, msg, matchedFolders, now); err != nil {
+			if err := e.enqueueWebhookEventsTx(ctx, tx, evType, account, msg, matchedFolders, now); err != nil {
 				return err
 			}
 			if len(matchedFolders) > 0 {
-				if err := enqueueWebhookEventsTx(ctx, tx, EventMailCollected, account, msg, matchedFolders, now); err != nil {
+				if err := e.enqueueWebhookEventsTx(ctx, tx, EventMailCollected, account, msg, matchedFolders, now); err != nil {
 					return err
 				}
 			}
@@ -516,7 +516,7 @@ func (e *Engine) CopyToFolder(ctx context.Context, messageID, folderPath, note s
 		for _, fl := range folders {
 			folderPaths = append(folderPaths, fl.Path)
 		}
-		return enqueueWebhookEventsTx(ctx, tx, EventMailCollected, account, msg, folderPaths, now)
+		return e.enqueueWebhookEventsTx(ctx, tx, EventMailCollected, account, msg, folderPaths, now)
 	})
 	if err != nil {
 		return nil, err
@@ -602,7 +602,7 @@ func (e *Engine) ReplayCopyToFolder(ctx context.Context, messageID, folderPath, 
 			return err
 		}
 		for _, sub := range subs {
-			ok, err := EnqueueReplayWebhookEventTx(ctx, tx, sub, EventMailCollected, account, msg, folderPaths, atts, now)
+			ok, err := e.EnqueueReplayWebhookEventTx(ctx, tx, sub, EventMailCollected, account, msg, folderPaths, atts, now)
 			if err != nil {
 				return err
 			}
@@ -729,7 +729,7 @@ func (e *Engine) RequestArchive(ctx context.Context, req ArchiveRequest) (*db.Me
 			for _, fl := range folders {
 				folderPaths = append(folderPaths, fl.Path)
 			}
-			if err := enqueueWebhookEventsTx(ctx, tx, EventMailCollected, account, curMsg, folderPaths, now); err != nil {
+			if err := e.enqueueWebhookEventsTx(ctx, tx, EventMailCollected, account, curMsg, folderPaths, now); err != nil {
 				return err
 			}
 		}
@@ -999,7 +999,7 @@ WHERE id = ? AND state = ? AND remote_remove_claim_token = ?`,
 			for _, fl := range folders {
 				folderPaths = append(folderPaths, fl.Path)
 			}
-			return enqueueWebhookEventsTx(ctx, tx, EventMailArchived, account, msg, folderPaths, doneAt)
+			return e.enqueueWebhookEventsTx(ctx, tx, EventMailArchived, account, msg, folderPaths, doneAt)
 		})
 		if err != nil {
 			return report, err

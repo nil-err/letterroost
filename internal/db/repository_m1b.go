@@ -8,6 +8,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/nil-err/letterroost/internal/crypto"
 )
 
 // ---------- Account Extensions ----------
@@ -36,13 +38,27 @@ func CountMessagesByAccount(ctx context.Context, q DBTX, accountID string) (int,
 
 // DisableAndClearAccountCredentials stops synchronization and clears stored credentials while
 // preserving the account shell, all archived messages, FTS5 entries, attachments, and folder_items.
-func DisableAndClearAccountCredentials(ctx context.Context, s *Store, accountID string) (*Account, error) {
+func DisableAndClearAccountCredentials(ctx context.Context, s *Store, accountID string, cipher *crypto.Cipher) (*Account, error) {
 	var out *Account
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		// Retain a non-default login binding, never a password or OAuth token.
+		acc, err := GetAccountByID(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		binding := ""
+		if cipher != nil && acc.AuthType == "password" && acc.EncryptedCredentials != "" {
+			if creds, err := cipher.DecryptCredentials(acc.EncryptedCredentials); err == nil && creds.Username != "" && creds.Username != acc.Email {
+				binding, err = cipher.EncryptCredentials(&crypto.AccountCredentials{Username: creds.Username})
+				if err != nil {
+					return err
+				}
+			}
+		}
 		res, err := tx.ExecContext(ctx, `
 UPDATE accounts
-SET encrypted_credentials = '', sync_status = 'disabled', last_error = '', updated_at = ?
-WHERE id = ?`, FormatTime(time.Now()), accountID)
+SET encrypted_credentials = ?, sync_status = 'disabled', last_error = '', updated_at = ?
+WHERE id = ?`, binding, FormatTime(time.Now()), accountID)
 		if err != nil {
 			return fmt.Errorf("disable account %q: %w", accountID, err)
 		}

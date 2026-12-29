@@ -328,7 +328,7 @@ export const api = {
       method: 'POST',
       body: '{}',
     }),
-  replayWebhookHistory: (id: string, payload: { days?: number; event_type?: string; limit?: number }) =>
+  replayWebhookHistory: (id: string, payload: { days?: number; event_type?: string; limit?: number; cursor?: string }) =>
     apiFetch<WebhookHistoryReplayResponse>(`webhooks/${encodeURIComponent(id)}/replay-history`, {
       method: 'POST',
       body: JSON.stringify(payload),

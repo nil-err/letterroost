@@ -43,6 +43,7 @@ type accountDTO struct {
 	OAuthProvider      string        `json:"oauth_provider,omitempty"`
 	OAuthExpiry        *time.Time    `json:"oauth_expiry,omitempty"`
 	MessageCount       int           `json:"message_count"`
+	SkippedCount       int           `json:"skipped_count"`
 	SyncStatus         string        `json:"sync_status"`
 	LastSyncAt         *time.Time    `json:"last_sync_at,omitempty"`
 	LastError          string        `json:"last_error"`
@@ -79,7 +80,7 @@ func (s *Server) toAccountDTO(a *db.Account, messageCount int, identities ...*db
 		AllowedFromDomains: domains,
 		AppendSentIMAP:     a.AppendSentIMAP,
 		Identities:         idnDTOs,
-		HasCredentials:     strings.TrimSpace(a.EncryptedCredentials) != "",
+		HasCredentials:     a.SyncStatus != "disabled" && strings.TrimSpace(a.EncryptedCredentials) != "",
 		MessageCount:       messageCount,
 		SyncStatus:         a.SyncStatus,
 		LastSyncAt:         a.LastSyncAt,
@@ -88,6 +89,9 @@ func (s *Server) toAccountDTO(a *db.Account, messageCount int, identities ...*db
 		UpdatedAt:          a.UpdatedAt,
 	}
 
+	if s.syncMgr != nil {
+		dto.SkippedCount = s.syncMgr.SkippedCount(a.ID)
+	}
 	if dto.HasCredentials && s.cipher != nil {
 		if creds, err := s.cipher.DecryptCredentials(a.EncryptedCredentials); err == nil {
 			if creds.HasOAuthToken() {
@@ -790,14 +794,12 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		newProvider := strings.TrimSpace(req.ProviderType)
 		newAuthType := strings.TrimSpace(req.AuthType)
 
+		upgradeOAuth := existing.AuthType == "password" && newAuthType == "oauth2"
 		identityChanged := (newEmail != "" && !strings.EqualFold(newEmail, existing.Email)) ||
 			(newIMAPHost != "" && !strings.EqualFold(newIMAPHost, existing.IMAPHost)) ||
 			(req.IMAPPort > 0 && req.IMAPPort != existing.IMAPPort) ||
 			(newProvider != "" && !strings.EqualFold(newProvider, existing.ProviderType)) ||
-			(newAuthType != "" && newAuthType != existing.AuthType)
-		smtpEndpointChanged := (newSMTPHost != "" && !strings.EqualFold(newSMTPHost, existing.SMTPHost)) ||
-			(req.SMTPPort > 0 && req.SMTPPort != existing.SMTPPort)
-
+			(newAuthType != "" && newAuthType != existing.AuthType && !upgradeOAuth)
 		username := strings.TrimSpace(req.Username)
 		if req.Password != "" {
 			if s.cipher == nil {
@@ -812,10 +814,6 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 				if stored := strings.TrimSpace(creds.Username); stored != "" {
 					currentUsername = stored
 				}
-			} else if msgCount > 0 && existing.SyncStatus == "disabled" {
-				// Disabling used to clear the credentials, including the login name.
-				// With no stored binding, there is no way to verify a proposed login.
-				return errAccountIdentityLocked
 			}
 			if username == "" {
 				username = currentUsername
@@ -826,7 +824,8 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			identityChanged = identityChanged || username != currentUsername
 		}
 
-		if (identityChanged || smtpEndpointChanged) && msgCount > 0 {
+		smtpHostChanged := newSMTPHost != "" && !strings.EqualFold(newSMTPHost, existing.SMTPHost)
+		if (identityChanged || smtpHostChanged) && msgCount > 0 {
 			return errAccountIdentityLocked
 		}
 
@@ -903,8 +902,9 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Only replace credentials when a new password is explicitly supplied.
-		if req.Password != "" {
+		if upgradeOAuth {
+			existing.EncryptedCredentials = ""
+		} else if req.Password != "" {
 			enc, err := s.cipher.EncryptCredentials(&crypto.AccountCredentials{
 				Username: username,
 				Password: req.Password,
@@ -956,7 +956,7 @@ func (s *Server) handleDisableAccount(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
 
-	acc, err := db.DisableAndClearAccountCredentials(ctx, s.store, id)
+	acc, err := db.DisableAndClearAccountCredentials(ctx, s.store, id, s.cipher)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "account not found")

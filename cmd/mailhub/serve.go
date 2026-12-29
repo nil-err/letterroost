@@ -310,6 +310,7 @@ func serveWithContext(ctx context.Context, opts serveOptions, stdout, stderr io.
 
 	webhookAllowPrivate := opts.WebhookAllowPrivate
 	webhookWorker := webhook.NewWorker(store, cipher, webhook.Config{
+		Storage:              storageMgr,
 		PublicBaseURL:        opts.PublicBaseURL,
 		AllowPrivateNetworks: &webhookAllowPrivate,
 		Logger:               logger,

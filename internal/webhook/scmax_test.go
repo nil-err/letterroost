@@ -119,9 +119,13 @@ func TestSCMaxFormattingAndLimits(t *testing.T) {
 		t.Fatalf("unexpected auth notification: %+v", out)
 	}
 	for _, base := range []string{
-		"http://1.1.1.1", "https://127.0.0.1", "https://[::1]", "https://10.1.1.1", "https://169.254.0.1",
-		"https://[fe80::1]", "https://mailhub.local.", "https://user@1.1.1.1", "https://localhost",
+		"http://127.0.0.1", "https://[::1]", "https://mail.internal", "http://localhost", "https://mail.invalid",
 	} {
+		if out := render(archive.EventAccountAuthError, base); !strings.Contains(out.Desp, "sc.button") {
+			t.Fatalf("missing local button for %q", base)
+		}
+	}
+	for _, base := range []string{"file:///tmp", "https://user@localhost", "https:///missing", "javascript:alert(1)"} {
 		if out := render(archive.EventAccountAuthError, base); strings.Contains(out.Desp, "sc.button") {
 			t.Fatalf("emitted button for %q", base)
 		}

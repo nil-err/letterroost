@@ -66,6 +66,8 @@ type Manager struct {
 	rootCancel    context.CancelFunc
 	started       bool
 	workers       map[string]*accountWorker
+	failures      map[mailboxKey]fetchFailure
+	skipped       map[string]int
 	removalWakeCh chan struct{}
 	removalDoneCh chan struct{}
 }
@@ -113,6 +115,8 @@ func NewManager(store *db.Store, engine *archive.Engine, dialer Dialer, resolver
 		logger:        logger,
 		now:           clock,
 		workers:       make(map[string]*accountWorker),
+		failures:      make(map[mailboxKey]fetchFailure),
+		skipped:       make(map[string]int),
 		removalWakeCh: make(chan struct{}, 1),
 	}
 }
@@ -641,6 +645,50 @@ func (m *Manager) SyncAccountOnce(ctx context.Context, accountID string) error {
 	return nil
 }
 
+const maxMessageFailures = 5
+
+type mailboxKey struct{ account, mailbox string }
+type fetchFailure struct {
+	validity, generation int64
+	uid                  uint32
+	attempts             int
+}
+
+// Only count errors tied to a particular message. Connection, disk and
+// database failures must never advance a cursor past unarchived mail.
+func (m *Manager) shouldSkip(acc *db.Account, mailbox string, validity int64, uid uint32, err error) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := mailboxKey{acc.ID, mailbox}
+	if !errors.Is(err, errEmptyBody) && !errors.Is(err, ErrTruncatedFetch) {
+		delete(m.failures, key)
+		return false
+	}
+	f := m.failures[key]
+	if f.uid != uid || f.validity != validity || f.generation != acc.RemoteBindingGen {
+		f = fetchFailure{uid: uid, validity: validity, generation: acc.RemoteBindingGen}
+	}
+	f.attempts++
+	m.failures[key] = f
+	return f.attempts >= maxMessageFailures
+}
+
+func (m *Manager) recordSkip(account, mailbox string, validity int64, uid uint32, err error) {
+	m.mu.Lock()
+	delete(m.failures, mailboxKey{account, mailbox})
+	m.skipped[account]++
+	m.mu.Unlock()
+	m.logger.Error("imap message skipped after repeated failures", "account_id", account, "mailbox", mailbox,
+		"uid_validity", validity, "uid", uid, "attempts", maxMessageFailures, "error_type", classifyIMAPError(err))
+}
+
+// SkippedCount reports messages skipped since this manager started.
+func (m *Manager) SkippedCount(account string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.skipped[account]
+}
+
 func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, accountID string) error {
 	acc, err := db.GetAccountByID(ctx, m.store.DB(), accountID)
 	if err != nil {
@@ -742,7 +790,8 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 				res = r
 				return nil
 			})
-			if err != nil {
+			skip := m.shouldSkip(acc, "INBOX", uidValidity, uid, err)
+			if err != nil && !skip {
 				stageErr := wrapIMAPStage("fetch INBOX", err)
 				m.logger.Warn("imap sync stage failed",
 					"account_id", acc.ID,
@@ -760,6 +809,9 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 			now := m.now().UTC()
 			if err := db.UpdateAccountSyncCursor(ctx, m.store.DB(), acc.ID, uidValidity, lastUID, sentUIDValidity, sentLastUID, &now); err != nil {
 				return err
+			}
+			if skip {
+				m.recordSkip(acc.ID, "INBOX", uidValidity, uid, err)
 			}
 		}
 	}
@@ -869,7 +921,8 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 					})
 					return ierr
 				})
-				if err != nil {
+				skip := m.shouldSkip(acc, sentName, sentUIDValidity, uid, err)
+				if err != nil && !skip {
 					stageErr := wrapIMAPStage("fetch Sent", err)
 					m.logger.Warn("imap sync stage failed",
 						"account_id", acc.ID,
@@ -881,6 +934,13 @@ func (m *Manager) syncSessionOnce(ctx context.Context, sess IMAPSession, account
 					return stageErr
 				}
 				sentLastUID = int64(uid)
+				now := m.now().UTC()
+				if err := db.UpdateAccountSyncCursor(ctx, m.store.DB(), acc.ID, uidValidity, lastUID, sentUIDValidity, sentLastUID, &now); err != nil {
+					return err
+				}
+				if skip {
+					m.recordSkip(acc.ID, sentName, sentUIDValidity, uid, err)
+				}
 			}
 		}
 	}
@@ -1050,6 +1110,9 @@ func classifyIMAPError(err error) string {
 	}
 	if errors.Is(err, ErrAccountUnconfigured) {
 		return "account_unconfigured"
+	}
+	if errors.Is(err, errEmptyBody) {
+		return "empty_body"
 	}
 	if errors.Is(err, ErrTruncatedFetch) {
 		return "truncated_fetch"

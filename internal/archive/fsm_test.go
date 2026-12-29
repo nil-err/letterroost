@@ -784,3 +784,43 @@ func TestMatchesTriageRuleMessageMatchesLiveMatcherAndIgnoresJSONKeys(t *testing
 		})
 	}
 }
+
+func TestFullWebhookBodyTruncation(t *testing.T) {
+	ctx := context.Background()
+	store, _, engine, now := setupArchiveTestEnv(t, nil)
+	acc := &db.Account{Name: "Fixture", Email: "owner@example.invalid"}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, kind, body string
+		truncated        bool
+	}{
+		{"short", "html", "<p>short</p>", false},
+		{"exact", "html", strings.Repeat("a", mimeparse.MaxIndexedHTMLTextBytes), false},
+		{"split-rune", "html", strings.Repeat("a", mimeparse.MaxIndexedHTMLTextBytes-1) + "末", true},
+		{"plain", "plain", strings.Repeat("b", 70000), false},
+		{"escaped", "plain", strings.Repeat("&", 400000), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := engine.IngestLocal(ctx, IngestRequest{AccountID: acc.ID, Raw: strings.NewReader("Content-Type: text/" + tc.kind + "; charset=utf-8\r\n\r\n" + tc.body)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []string{db.WebhookBodyModeFull, db.WebhookBodyModeMetadataOnly, db.WebhookBodyModeSnippet200} {
+				raw, err := engine.marshalWebhookEvent(ctx, store.DB(), "event", EventMailReceived, false, acc, res.Message, nil, nil, mode, *now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var p webhookEventPayload
+				if err := json.Unmarshal(raw, &p); err != nil {
+					t.Fatal(err)
+				}
+				want := tc.truncated && mode == db.WebhookBodyModeFull
+				if len(raw) > 2<<20 || p.Message.TextBodyTruncated != want || strings.Contains(string(raw), `"text_body_truncated"`) != want {
+					t.Fatalf("mode=%s size=%d truncated=%v", mode, len(raw), p.Message.TextBodyTruncated)
+				}
+			}
+		})
+	}
+}

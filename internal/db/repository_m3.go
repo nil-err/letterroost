@@ -1067,66 +1067,56 @@ ORDER BY fl.path ASC`, messageID)
 	return out, rows.Err()
 }
 
-// ListRecentMessagesForWebhookReplay queries messages matching the real domain fact and timestamp
-// window of eventType ("mail.received", "mail.archived", or "mail.collected"), returning each
-// message at most once ordered newest event first.
-func ListRecentMessagesForWebhookReplay(ctx context.Context, q DBTX, eventType string, since time.Time, limit int) ([]*Message, error) {
-	if limit <= 0 {
-		limit = 200
+// WebhookReplayCandidate keeps large message bodies out of the scan.
+type WebhookReplayCandidate struct {
+	ID, AccountID, Subject, FromText, ToText, EventTime string
+}
+
+// ListRecentMessagesForWebhookReplay pages by event timestamp and message ID.
+func ListRecentMessagesForWebhookReplay(ctx context.Context, q DBTX, eventType string, since time.Time,
+	accountIDs []string, beforeTime, beforeID string, limit int) ([]WebhookReplayCandidate, error) {
+	if len(accountIDs) == 0 {
+		return nil, nil
 	}
-	if limit > 2000 {
-		limit = 2000
-	}
-	sinceStr := FormatTime(since.UTC())
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	switch strings.TrimSpace(eventType) {
+	var eventTime, join, condition string
+	var args []any
+	switch eventType {
 	case "mail.received":
-		rows, err = q.QueryContext(ctx, `
-SELECT `+messageSelectCols+`
-FROM messages m
-WHERE m.is_sent = 0
-  AND m.received_at >= ?
-ORDER BY m.received_at DESC, m.id DESC
-LIMIT ?`, sinceStr, limit)
+		eventTime = "m.received_at"
 	case "mail.archived":
-		rows, err = q.QueryContext(ctx, `
-SELECT `+messageSelectCols+`
-FROM messages m
-WHERE m.is_sent = 0
-  AND m.state = ?
-  AND m.remote_removed_at IS NOT NULL
-  AND m.remote_removed_at >= ?
-ORDER BY m.remote_removed_at DESC, m.id DESC
-LIMIT ?`, StateRemoteRemoved, sinceStr, limit)
+		eventTime = "m.remote_removed_at"
+		condition = " AND m.state = ?"
+		args = append(args, StateRemoteRemoved)
 	case "mail.collected":
-		rows, err = q.QueryContext(ctx, `
-SELECT `+messageSelectCols+`
-FROM messages m
-INNER JOIN (
-	SELECT fi.message_id, MAX(fi.copied_at) AS latest_copied_at
-	FROM folder_items fi
-	INNER JOIN folders fl ON fl.id = fi.folder_id
-	WHERE fl.kind = ? AND fi.copied_at >= ?
-	GROUP BY fi.message_id
-) c ON c.message_id = m.id
-WHERE m.is_sent = 0
-ORDER BY c.latest_copied_at DESC, m.id DESC
-LIMIT ?`, FolderKindCollection, sinceStr, limit)
+		eventTime = "c.latest_copied_at"
+		join = ` INNER JOIN (
+			SELECT fi.message_id, MAX(fi.copied_at) AS latest_copied_at
+			FROM folder_items fi INNER JOIN folders fl ON fl.id = fi.folder_id
+			WHERE fl.kind = ? AND fi.copied_at >= ? GROUP BY fi.message_id
+		) c ON c.message_id = m.id`
+		args = append(args, FolderKindCollection, FormatTime(since))
 	default:
 		return nil, fmt.Errorf("unsupported replay event_type %q", eventType)
 	}
+	ph, ids := inPlaceholders(accountIDs)
+	query := `SELECT m.id,m.account_id,m.subject,m.from_text,m.to_text,` + eventTime + `
+		FROM messages m` + join + ` WHERE m.is_sent = 0` + condition + ` AND m.account_id IN (` + ph + `) AND ` + eventTime + ` >= ?`
+	args = append(args, ids...)
+	args = append(args, FormatTime(since))
+	if beforeTime != "" {
+		query += " AND (" + eventTime + ",m.id) < (?,?)"
+		args = append(args, beforeTime, beforeID)
+	}
+	query += " ORDER BY " + eventTime + " DESC,m.id DESC LIMIT ?"
+	rows, err := q.QueryContext(ctx, query, append(args, limit)...)
 	if err != nil {
-		return nil, fmt.Errorf("list replay messages for %q: %w", eventType, err)
+		return nil, err
 	}
 	defer rows.Close()
-
-	var out []*Message
+	var out []WebhookReplayCandidate
 	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
+		var m WebhookReplayCandidate
+		if err := rows.Scan(&m.ID, &m.AccountID, &m.Subject, &m.FromText, &m.ToText, &m.EventTime); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

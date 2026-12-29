@@ -19,6 +19,7 @@ import (
 	"github.com/nil-err/letterroost/internal/archive"
 	"github.com/nil-err/letterroost/internal/crypto"
 	"github.com/nil-err/letterroost/internal/db"
+	"github.com/nil-err/letterroost/internal/storage"
 )
 
 const (
@@ -40,6 +41,7 @@ var DefaultRetryBackoffs = []time.Duration{
 
 // Config configures the background Outbox webhook delivery worker.
 type Config struct {
+	Storage       *storage.Manager
 	PublicBaseURL string
 	// SCMaxEndpointBuilder overrides the endpoint for tests.
 	SCMaxEndpointBuilder func(uid string) string
@@ -66,6 +68,7 @@ type BatchReport struct {
 // Worker drains the webhook outbox with lease claims, retries, dead-letter
 // transitions, replay and test dispatch for both webhook target types.
 type Worker struct {
+	storage              *storage.Manager
 	publicBaseURL        string
 	scmaxEndpointBuilder func(string) string
 	store                *db.Store
@@ -131,6 +134,7 @@ func NewWorker(store *db.Store, cipher *crypto.Cipher, cfg Config) *Worker {
 	}
 
 	return &Worker{
+		storage:              cfg.Storage,
 		publicBaseURL:        cfg.PublicBaseURL,
 		scmaxEndpointBuilder: endpointBuilder,
 		store:                store,
@@ -620,6 +624,9 @@ func (w *Worker) prepareDeliveryPayload(ctx context.Context, sub *db.WebhookSubs
 	delete(msgObj, "html_body")
 	delete(msgObj, "body")
 	delete(msgObj, "raw")
+	if effectiveBodyMode != db.WebhookBodyModeFull {
+		delete(msgObj, "text_body_truncated")
+	}
 	switch effectiveBodyMode {
 	case db.WebhookBodyModeFull:
 		msgObj["body_mode"] = db.WebhookBodyModeFull
@@ -642,6 +649,35 @@ func (w *Worker) prepareDeliveryPayload(ctx context.Context, sub *db.WebhookSubs
 		delete(msgObj, "text_body")
 		delete(msgObj, "attachments")
 		msgObj["body_mode"] = db.WebhookBodyModeMetadataOnly
+	}
+
+	// A retry can carry an old v11 payload even after the database was
+	// backfilled. Only enrich attachments still present after redaction.
+	items, _ := msgObj["attachments"].([]any)
+	for _, item := range items {
+		att, ok := item.(map[string]any)
+		if !ok || w.storage == nil || d.MessageID == "" || (att["sha256"] != nil && att["sha256"] != "") {
+			continue
+		}
+		id, _ := att["id"].(string)
+		if id == "" {
+			continue
+		}
+		msg, err := db.GetMessageByID(ctx, w.store.DB(), d.MessageID)
+		if err != nil {
+			return nil, "", err
+		}
+		if msg.AccountID != account.ID || msgObj["id"] != msg.ID {
+			return nil, "blocked: inconsistent archived message identity", nil
+		}
+		part, err := db.GetAttachmentByID(ctx, w.store.DB(), msg.ID, id)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := archive.BackfillWebhookDigests(ctx, w.store.DB(), w.storage, msg, []*db.Attachment{part}); err != nil {
+			return nil, "", err
+		}
+		att["sha256"] = part.ContentSHA256
 	}
 
 	if d.EventID != "" {

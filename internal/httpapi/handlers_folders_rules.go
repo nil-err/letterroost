@@ -565,6 +565,7 @@ func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
 	archived := 0
 	webhooksEnqueued := 0
 	skippedLimit := 0
+	failed, applied := 0, 0
 
 	for _, m := range msgs {
 		if !archive.MatchesTriageRuleMessage(rule, m) {
@@ -578,8 +579,9 @@ func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
 		if fp := strings.TrimSpace(rule.ActionCopyFolderPath); fp != "" {
 			newlyCopied, enq, cerr := s.archive.ReplayCopyToFolder(ctx, m.ID, fp, "triage-replay:"+rule.Name, emitWebhooks)
 			if cerr != nil {
-				writeError(w, http.StatusInternalServerError, "rule replay copy failed: "+cerr.Error())
-				return
+				s.logger.Error("rule replay copy failed", "rule_id", rule.ID, "message_id", m.ID, "error", cerr)
+				failed++
+				continue
 			}
 			if newlyCopied {
 				copied++
@@ -589,10 +591,14 @@ func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
 			webhooksEnqueued += enq
 		}
 		if req.ApplyAutoArchive && rule.ActionAutoArchive && m.InboxActive && m.State == db.StateArchivedLocal {
-			if _, aerr := s.archive.RequestArchive(ctx, archive.ArchiveRequest{MessageID: m.ID}); aerr == nil {
-				archived++
+			if _, aerr := s.archive.RequestArchive(ctx, archive.ArchiveRequest{MessageID: m.ID}); aerr != nil {
+				s.logger.Error("rule replay archive failed", "rule_id", rule.ID, "message_id", m.ID, "error", aerr)
+				failed++
+				continue
 			}
+			archived++
 		}
+		applied++
 	}
 
 	if archived > 0 && s.syncMgr != nil {
@@ -604,6 +610,8 @@ func (s *Server) handleReplayRule(w http.ResponseWriter, r *http.Request) {
 		"days":              days,
 		"total_scanned":     len(msgs),
 		"matched_count":     matched,
+		"applied_count":     applied,
+		"failed_count":      failed,
 		"copied_count":      copied,
 		"already_linked":    alreadyLinked,
 		"archived_count":    archived,
