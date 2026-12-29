@@ -1,12 +1,13 @@
 import SwiftUI
 
 /// Safe read-only preview for rich HTML drafts inside a Light Reading Paper card.
-/// Replaces the legacy blocking error alert with two clear paths:
-/// 1) Convert to plain text and continue editing natively (submitting `html_body: ""` with `If-Match`)
-/// 2) Edit in Full Web View preserving rich HTML formatting.
+/// - P1-8 fix: Resets state on `draftSummary.id` switch, checks `draftSummary.id == requestedDraftID`
+///   and `session.isCurrentScope` after fetch, and passes `loadedDraft.content_digest` into `MailDraftSeed`
+///   so plain-text conversion never pairs an old previewed body with a mutated digest.
+/// - P1-9 fix: Accepts `SessionCoordinator` directly so both inbox list and Composer draft drawer route here.
 @MainActor
 public struct RichDraftPreviewView: View {
-    let store: MailStore
+    let session: SessionCoordinator
     let draftSummary: MailDraftSummary
     let onConvertToPlainText: (MailDraftSeed) -> Void
     let onOpenFullWeb: () -> Void
@@ -25,19 +26,46 @@ public struct RichDraftPreviewView: View {
     }
 
     public init(
-        store: MailStore,
+        session: SessionCoordinator,
         draftSummary: MailDraftSummary,
         onConvertToPlainText: @escaping (MailDraftSeed) -> Void,
         onOpenFullWeb: @escaping () -> Void
     ) {
-        self.store = store
+        self.session = session
         self.draftSummary = draftSummary
         self.onConvertToPlainText = onConvertToPlainText
         self.onOpenFullWeb = onOpenFullWeb
     }
 
+    public init(
+        store: MailStore,
+        draftSummary: MailDraftSummary,
+        onConvertToPlainText: @escaping (MailDraftSeed) -> Void,
+        onOpenFullWeb: @escaping () -> Void
+    ) {
+        self.init(
+            session: store.session,
+            draftSummary: draftSummary,
+            onConvertToPlainText: onConvertToPlainText,
+            onOpenFullWeb: onOpenFullWeb
+        )
+    }
+
     private var activeHTML: String {
-        loadedDraft?.html_body ?? draftSummary.htmlBody
+        if let loadedDraft, loadedDraft.id == draftSummary.id {
+            return loadedDraft.html_body
+        }
+        return draftSummary.htmlBody
+    }
+
+    private var canConvertToPlainText: Bool {
+        guard !isLoading,
+              let loadedDraft,
+              loadedDraft.id == draftSummary.id,
+              !loadedDraft.content_digest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        return true
     }
 
     public var body: some View {
@@ -61,14 +89,25 @@ public struct RichDraftPreviewView: View {
                                 isOverflowing: $isOverflowing,
                                 externalLink: $externalLink
                             )
-                            .id(activeHTML)
+                            .id("\(draftSummary.id)-\(activeHTML.hashValue)")
                             .frame(height: htmlHeight)
                             .frame(maxWidth: .infinity)
                         }
                         if let errorMessage, !errorMessage.isEmpty {
-                            Text(errorMessage)
-                                .font(.footnote)
-                                .foregroundStyle(DesignTokens.danger)
+                            HStack(spacing: DesignTokens.Spacing.sm) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(DesignTokens.danger)
+                                Text(errorMessage)
+                                    .font(.footnote)
+                                    .foregroundStyle(DesignTokens.danger)
+                                Spacer()
+                                Button("重试") {
+                                    Task { await loadFullDraft(for: draftSummary.id) }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
                         }
                     }
                     .padding(DesignTokens.Spacing.lg)
@@ -87,7 +126,7 @@ public struct RichDraftPreviewView: View {
         .navigationTitle("富文本草稿预览")
         .lrInlineNavigationTitle()
         .task(id: draftSummary.id) {
-            await loadFullDraft()
+            await loadFullDraft(for: draftSummary.id)
         }
         .confirmationDialog("转为纯文本在此继续编辑？", isPresented: $confirmConvert, titleVisibility: .visible) {
             Button("转为纯文本编辑", role: .destructive) {
@@ -126,9 +165,10 @@ public struct RichDraftPreviewView: View {
     }
 
     private var metadataCard: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+        let matchedLoaded = loadedDraft?.id == draftSummary.id ? loadedDraft : nil
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             HStack(spacing: 6) {
-                Text(loadedDraft?.subject.isEmpty == false ? (loadedDraft?.subject ?? draftSummary.title) : draftSummary.title)
+                Text(matchedLoaded?.subject.isEmpty == false ? (matchedLoaded?.subject ?? draftSummary.title) : draftSummary.title)
                     .font(.headline)
                     .foregroundStyle(DesignTokens.textPrimary)
                 Spacer()
@@ -151,7 +191,7 @@ public struct RichDraftPreviewView: View {
             }
             metaLine("发件账号", draftSummary.accountName.isEmpty ? draftSummary.accountEmail : "\(draftSummary.accountName) (\(draftSummary.accountEmail))")
             metaLine("收件人", draftSummary.recipientSummary)
-            if let attachments = loadedDraft?.attachments, !attachments.isEmpty {
+            if let attachments = matchedLoaded?.attachments, !attachments.isEmpty {
                 metaLine("附件", attachments.map { "\($0.filename) (\(ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file)))" }.joined(separator: "、"))
             }
         }
@@ -178,9 +218,9 @@ public struct RichDraftPreviewView: View {
             Button {
                 confirmConvert = true
             } label: {
-                Text("转为纯文本在此继续编辑")
+                Text(isLoading ? "正在核验草稿…" : "转为纯文本在此继续编辑")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(DesignTokens.textPrimary)
+                    .foregroundStyle(canConvertToPlainText ? DesignTokens.textPrimary : DesignTokens.textTertiary)
                     .frame(maxWidth: .infinity, minHeight: 40)
                     .background(
                         DesignTokens.bgSurface,
@@ -192,6 +232,7 @@ public struct RichDraftPreviewView: View {
                     )
             }
             .buttonStyle(.plain)
+            .disabled(!canConvertToPlainText)
 
             Button(action: onOpenFullWeb) {
                 Text("在完整网页版中编辑")
@@ -210,34 +251,61 @@ public struct RichDraftPreviewView: View {
         .background(DesignTokens.bgElevated)
     }
 
-    private func loadFullDraft() async {
-        isLoading = true
+    private func loadFullDraft(for requestedID: String) async {
+        // P1-8: Immediately clear stale state when switching drafts.
+        loadedDraft = nil
         errorMessage = nil
-        defer { isLoading = false }
+        htmlHeight = 240
+        isOverflowing = false
+        isLoading = true
+        let capturedScope = session.currentScope
+        defer {
+            if draftSummary.id == requestedID {
+                isLoading = false
+            }
+        }
         do {
-            let data = try await store.session.request("/api/drafts/" + mailSegment(draftSummary.id))
+            let data = try await session.request("/api/drafts/" + mailSegment(requestedID), expectedScope: capturedScope)
+            guard !Task.isCancelled,
+                  draftSummary.id == requestedID,
+                  let capturedScope,
+                  session.isCurrentScope(capturedScope) else {
+                return
+            }
             let decoded = try JSONDecoder().decode(DraftEnvelope.self, from: data)
+            guard decoded.draft.id == requestedID else { return }
             loadedDraft = decoded.draft
         } catch let apiError as APIError where apiError == .cancelled {
             return
+        } catch is CancellationError {
+            return
         } catch {
-            errorMessage = error.localizedDescription
+            if !Task.isCancelled && draftSummary.id == requestedID {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     private func convertAndEdit() {
+        guard let current = loadedDraft,
+              current.id == draftSummary.id,
+              !current.content_digest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            errorMessage = "尚未获取到最新草稿摘要，请稍候重试。"
+            return
+        }
         let plainBody: String
-        let existingText = (loadedDraft?.text_body ?? draftSummary.textBody).trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingText = current.text_body.trimmingCharacters(in: .whitespacesAndNewlines)
         if !existingText.isEmpty {
             plainBody = existingText
         } else {
-            plainBody = HTMLToPlainText.convert(activeHTML)
+            plainBody = HTMLToPlainText.convert(current.html_body)
         }
         let seed = MailDraftSeed(
-            account: draftSummary.accountId,
-            initialDraftId: draftSummary.id,
+            account: current.account_id,
+            initialDraftId: current.id,
             body: plainBody,
-            forceConvertHTMLToPlainText: true
+            forceConvertHTMLToPlainText: true,
+            expectedDraftDigest: current.content_digest
         )
         onConvertToPlainText(seed)
     }

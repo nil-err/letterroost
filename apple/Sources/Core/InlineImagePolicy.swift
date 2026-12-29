@@ -84,14 +84,32 @@ public enum InlineImagePolicy: Sendable {
     }
 }
 
+/// Token representing an atomically reserved slot + byte budget in `InlineImageBudget`.
+public struct InlineImageReservation: Equatable, Hashable, Sendable {
+    public let id: UUID
+    public let attachmentID: String
+    public let reservedBytes: Int64
+
+    public init(id: UUID = UUID(), attachmentID: String, reservedBytes: Int64) {
+        self.id = id
+        self.attachmentID = attachmentID
+        self.reservedBytes = reservedBytes
+    }
+}
+
 /// Thread-safe cumulative budget tracker for inline `lr-inline://` images in a single message render.
+/// P1-7 fix: Atomically reserves count + byte slots BEFORE starting network downloads,
+/// releases reservations on cancel/failure, and enforces strict actual-byte caps on commit.
 public final class InlineImageBudget: @unchecked Sendable {
     private let lock = NSLock()
     private let maxSingleBytes: Int64
     private let maxTotalBytes: Int64
     private let maxCount: Int
-    private var usedBytes: Int64 = 0
-    private var loadedCount: Int = 0
+    private var committedBytes: Int64 = 0
+    private var committedCount: Int = 0
+    private var reservedBytes: Int64 = 0
+    private var reservedCount: Int = 0
+    private var activeReservations: [UUID: InlineImageReservation] = [:]
     private var cachedByAttachmentID: [String: (Data, String)] = [:]
 
     public init(
@@ -110,38 +128,68 @@ public final class InlineImageBudget: @unchecked Sendable {
         return cachedByAttachmentID[attachmentID]
     }
 
-    public func canReserveSlot(estimatedBytes: Int64) -> Bool {
+    /// Atomically reserves a slot and estimated byte budget BEFORE initiating a download.
+    /// Returns `nil` immediately if single-image size, total bytes (committed + reserved), or total count would exceed caps.
+    public func tryReserve(attachmentID: String, estimatedBytes: Int64) -> InlineImageReservation? {
         lock.lock()
         defer { lock.unlock() }
         guard estimatedBytes > 0,
               estimatedBytes <= maxSingleBytes,
-              loadedCount < maxCount,
-              usedBytes + estimatedBytes <= maxTotalBytes else {
+              committedCount + reservedCount < maxCount,
+              committedBytes + reservedBytes + estimatedBytes <= maxTotalBytes else {
+            return nil
+        }
+        let token = InlineImageReservation(attachmentID: attachmentID, reservedBytes: estimatedBytes)
+        activeReservations[token.id] = token
+        reservedBytes += estimatedBytes
+        reservedCount += 1
+        return token
+    }
+
+    /// Releases an unfinalized reservation (idempotent; safe to call on cancel, stop, or network failure).
+    public func release(_ reservation: InlineImageReservation) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let removed = activeReservations.removeValue(forKey: reservation.id) else { return }
+        reservedBytes = max(0, reservedBytes - removed.reservedBytes)
+        reservedCount = max(0, reservedCount - 1)
+    }
+
+    /// Finalizes a reservation using actual downloaded bytes, strictly enforcing single-image and cumulative caps.
+    public func finalize(_ reservation: InlineImageReservation, data: Data, mimeType: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let removed = activeReservations.removeValue(forKey: reservation.id) else {
             return false
         }
+        reservedBytes = max(0, reservedBytes - removed.reservedBytes)
+        reservedCount = max(0, reservedCount - 1)
+
+        let actualSize = Int64(data.count)
+        guard actualSize > 0,
+              actualSize <= maxSingleBytes,
+              committedCount < maxCount,
+              committedBytes + actualSize <= maxTotalBytes else {
+            return false
+        }
+        committedBytes += actualSize
+        committedCount += 1
+        cachedByAttachmentID[reservation.attachmentID] = (data, mimeType)
         return true
     }
 
+    /// Direct commit helper (reserves + finalizes atomically for already-fetched bytes).
     public func commit(attachmentID: String, data: Data, mimeType: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let size = Int64(data.count)
-        guard size > 0,
-              size <= maxSingleBytes,
-              loadedCount < maxCount,
-              usedBytes + size <= maxTotalBytes else {
+        guard let reservation = tryReserve(attachmentID: attachmentID, estimatedBytes: Int64(data.count)) else {
             return false
         }
-        usedBytes += size
-        loadedCount += 1
-        cachedByAttachmentID[attachmentID] = (data, mimeType)
-        return true
+        return finalize(reservation, data: data, mimeType: mimeType)
     }
 
-    public var snapshot: (usedBytes: Int64, loadedCount: Int) {
+    public var snapshot: (usedBytes: Int64, loadedCount: Int, reservedBytes: Int64, reservedCount: Int) {
         lock.lock()
         defer { lock.unlock() }
-        return (usedBytes, loadedCount)
+        return (committedBytes, committedCount, reservedBytes, reservedCount)
     }
 }
 

@@ -312,6 +312,18 @@ public enum ComposeSecurity: Sendable {
         "ios-draft-" + id
     }
 
+    /// P1-8 guard: prevents pairing stale plain-text extracted during rich-draft preview with a
+    /// newer `content_digest` after remote changes occurred between preview and opening the composer.
+    public static func validateRichDraftConversion(expectedDigest: String, fetchedDraft: ComposeDraft) throws {
+        let trimmedExpected = expectedDigest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedExpected.isEmpty else {
+            throw ComposeProblem("尚未加载完整草稿校验摘要，请返回草稿箱重新预览后再转为纯文本编辑。")
+        }
+        guard fetchedDraft.content_digest == trimmedExpected else {
+            throw ComposeProblem("草稿内容在预览后已发生变化，请返回草稿箱重新预览确认后再转为纯文本编辑。")
+        }
+    }
+
     public static func encodeMultipartFile(url: URL, boundary: String) throws -> Data {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }

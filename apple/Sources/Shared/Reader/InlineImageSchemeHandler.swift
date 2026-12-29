@@ -3,16 +3,22 @@ import WebKit
 
 /// Controlled `WKURLSchemeHandler` serving `lr-inline://message/<msgID>/attachment/<attID>` inline images
 /// directly into `WKWebView` without any second-pass HTML reload flicker.
-/// Enforces message ID match, attachment allowlist, safe MIME types, and 5 MiB / 8 MiB / 24-image budgets.
+/// P1-7 fix: Atomically reserves count & byte budget BEFORE issuing network fetch, releases reservations
+/// on stop/cancel/failure, and enforces strict actual-byte caps on commit.
 @MainActor
 public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
+    private struct ActiveFetch {
+        let task: Task<Void, Never>
+        let reservation: InlineImageReservation
+    }
+
     private let session: SessionCoordinator?
     private let messageID: String
     private let attachments: [MailItem.Attachment]
     private let budget: InlineImageBudget
     private let onImageLoaded: (@MainActor () -> Void)?
 
-    private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var activeFetches: [ObjectIdentifier: ActiveFetch] = [:]
     private var stoppedTasks = Set<ObjectIdentifier>()
 
     public init(
@@ -50,19 +56,25 @@ public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         guard let att = attachments.first(where: { $0.id == resolution.attachmentID }),
-              budget.canReserveSlot(estimatedBytes: att.size),
-              let session else {
+              let session,
+              let capturedScope = session.currentScope,
+              let reservation = budget.tryReserve(attachmentID: resolution.attachmentID, estimatedBytes: att.size) else {
             failNotFound(urlSchemeTask, url: url)
             return
         }
 
         let task = Task { @MainActor [weak self] in
-            defer { self?.activeTasks.removeValue(forKey: taskKey) }
+            defer {
+                if let self {
+                    self.activeFetches.removeValue(forKey: taskKey)
+                    self.budget.release(reservation)
+                }
+            }
             guard let self else { return }
             do {
-                let data = try await session.request(resolution.apiPath)
+                let data = try await session.request(resolution.apiPath, expectedScope: capturedScope)
                 guard !Task.isCancelled, !self.stoppedTasks.contains(taskKey) else { return }
-                guard self.budget.commit(attachmentID: resolution.attachmentID, data: data, mimeType: resolution.mimeType) else {
+                guard self.budget.finalize(reservation, data: data, mimeType: resolution.mimeType) else {
                     self.failNotFound(urlSchemeTask, url: url)
                     return
                 }
@@ -73,20 +85,25 @@ public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
                 self.failNotFound(urlSchemeTask, url: url)
             }
         }
-        activeTasks[taskKey] = task
+        activeFetches[taskKey] = ActiveFetch(task: task, reservation: reservation)
     }
 
     public func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
         let taskKey = ObjectIdentifier(urlSchemeTask as AnyObject)
         stoppedTasks.insert(taskKey)
-        activeTasks.removeValue(forKey: taskKey)?.cancel()
+        if let active = activeFetches.removeValue(forKey: taskKey) {
+            active.task.cancel()
+            budget.release(active.reservation)
+        }
     }
 
     public func cancelAll() {
-        for (_, task) in activeTasks {
-            task.cancel()
+        let items = activeFetches.values
+        activeFetches.removeAll()
+        for item in items {
+            item.task.cancel()
+            budget.release(item.reservation)
         }
-        activeTasks.removeAll()
     }
 
     private func deliver(data: Data, mimeType: String, url: URL, to task: any WKURLSchemeTask) {

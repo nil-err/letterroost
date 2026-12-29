@@ -112,6 +112,7 @@ public struct MessageReaderView: View {
         }
         .sheet(item: $localComposeSeed, onDismiss: { Task { await store.refresh() } }) { seed in
             ComposerView(session: store.session, seed: seed)
+                .lrSecurityOverlay()
         }
         .fileExporter(
             isPresented: $showFileExporter,
@@ -599,9 +600,16 @@ public struct MessageReaderView: View {
             Task { await store.markReadSilently(id: messageID) }
         }
 
+        let capturedScope = store.session.currentScope
         do {
-            let response = try await store.session.get(MailDetailResponse.self, "/api/messages/" + mailSegment(messageID))
-            guard !Task.isCancelled, response.message.id == messageID else { return }
+            let (response, responseScope) = try await store.session.getWithScope(
+                MailDetailResponse.self,
+                "/api/messages/" + mailSegment(messageID),
+                expectedScope: capturedScope
+            )
+            guard !Task.isCancelled,
+                  response.message.id == messageID,
+                  store.session.isCurrentScope(responseScope) else { return }
             item = response.message
             let hasHTML = !(response.message.sanitizedHtml ?? "").isEmpty
             showPlainText = !hasHTML || preferences.defaultBodyViewMode == .plainText
@@ -609,8 +617,8 @@ public struct MessageReaderView: View {
                 item?.isRead = true
                 Task { await store.markReadSilently(id: response.message.id) }
             }
-            if let scope = store.session.currentScope {
-                await store.session.contactIndex.ingest(messages: [response.message], scope: scope, now: store.session.clock())
+            if store.session.isCurrentScope(responseScope) {
+                await store.session.contactIndex.ingest(messages: [response.message], scope: responseScope, now: store.session.clock())
             }
         } catch let apiError as APIError where apiError == .cancelled {
             return

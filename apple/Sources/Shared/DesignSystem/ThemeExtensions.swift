@@ -226,3 +226,105 @@ public enum BiometricAuthenticator: Sendable {
         }
     }
 }
+
+// MARK: - Environment-Propagated Security Overlay (P1-5) & Host-Scoped Reauth Sheet (P1-4)
+
+private struct SecurityOverlayEnvKey: EnvironmentKey {
+    static let defaultValue: AppSecurityOverlayState? = nil
+}
+
+private struct SecurityAuthenticatedEnvKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct SecurityUnlockActionEnvKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () -> Void)? = nil
+}
+
+public extension EnvironmentValues {
+    var lrSecurityOverlayState: AppSecurityOverlayState? {
+        get { self[SecurityOverlayEnvKey.self] }
+        set { self[SecurityOverlayEnvKey.self] = newValue }
+    }
+
+    var lrIsAuthenticated: Bool {
+        get { self[SecurityAuthenticatedEnvKey.self] }
+        set { self[SecurityAuthenticatedEnvKey.self] = newValue }
+    }
+
+    var lrBiometricUnlockAction: (@MainActor () -> Void)? {
+        get { self[SecurityUnlockActionEnvKey.self] }
+        set { self[SecurityUnlockActionEnvKey.self] = newValue }
+    }
+}
+
+private struct SecurityOverlayModifier: ViewModifier {
+    @Environment(\.lrSecurityOverlayState) private var overlayState
+    @Environment(\.lrIsAuthenticated) private var isAuthenticated
+    @Environment(\.lrBiometricUnlockAction) private var unlockAction
+
+    func body(content: Content) -> some View {
+        ZStack {
+            content
+            if isAuthenticated, let overlayState {
+                if overlayState.isBiometricLocked {
+                    PrivacyOverlayView(
+                        isBiometricLocked: true,
+                        unlockError: overlayState.biometricUnlockError,
+                        onUnlock: unlockAction
+                    )
+                    .zIndex(100)
+                } else if overlayState.isPrivacyMaskActive {
+                    PrivacyOverlayView(isBiometricLocked: false)
+                        .allowsHitTesting(false)
+                        .zIndex(90)
+                }
+            }
+        }
+    }
+}
+
+private struct ReauthHostModifier: ViewModifier {
+    let session: SessionCoordinator
+    let preferences: AppPreferences
+    let hostID: String
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                session.pushReauthHost(hostID)
+            }
+            .onDisappear {
+                session.popReauthHost(hostID)
+            }
+            .sheet(
+                item: Binding(
+                    get: { session.pendingReauth?.hostID == hostID ? session.pendingReauth : nil },
+                    set: { next in
+                        if next == nil && session.pendingReauth?.hostID == hostID {
+                            session.finishReauthPrompt(succeeded: false)
+                        }
+                    }
+                ),
+                onDismiss: {
+                    if session.pendingReauth?.hostID == hostID {
+                        session.finishReauthPrompt(succeeded: false)
+                    }
+                }
+            ) { req in
+                ReauthSheet(session: session, request: req)
+                    .preferredColorScheme(preferences.appearanceMode.colorScheme)
+                    .lrSecurityOverlay()
+            }
+    }
+}
+
+public extension View {
+    func lrSecurityOverlay() -> some View {
+        modifier(SecurityOverlayModifier())
+    }
+
+    func lrReauthPresenter(session: SessionCoordinator, preferences: AppPreferences, hostID: String) -> some View {
+        modifier(ReauthHostModifier(session: session, preferences: preferences, hostID: hostID))
+    }
+}

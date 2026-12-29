@@ -74,3 +74,97 @@ public final class QuickLookTempStore: Sendable {
         }
     }
 }
+
+/// P1-6 fix: Generation-guarded QuickLook download & lifecycle controller.
+/// On leave / message switch, immediately increments generation, rotates `viewerSessionID`,
+/// cancels every in-flight download task, deletes the previous directory, and re-checks generation
+/// before AND after writing temp files so late responses can NEVER recreate cleaned directories.
+@MainActor
+@Observable
+public final class QuickLookSessionController {
+    public let store: QuickLookTempStore
+    public private(set) var generation: UInt64 = 1
+    public private(set) var viewerSessionID: String = UUID().uuidString
+    public private(set) var downloadingIDs = Set<String>()
+    public private(set) var downloadedURLs: [String: URL] = [:]
+    public var previewURL: URL?
+
+    private var inFlightTasks: [String: Task<Void, Never>] = [:]
+
+    public init(store: QuickLookTempStore) {
+        self.store = store
+    }
+
+    public func openOrDownload(
+        attachmentID: String,
+        filename: String,
+        fetcher: @escaping @Sendable () async throws -> Data,
+        onError: @escaping @MainActor (String) -> Void
+    ) {
+        if let existing = downloadedURLs[attachmentID], FileManager.default.fileExists(atPath: existing.path) {
+            previewURL = existing
+            return
+        }
+        guard downloadingIDs.insert(attachmentID).inserted else { return }
+
+        let capturedGen = generation
+        let capturedSessionID = viewerSessionID
+
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.generation == capturedGen {
+                    self.downloadingIDs.remove(attachmentID)
+                    self.inFlightTasks.removeValue(forKey: attachmentID)
+                }
+            }
+            do {
+                let data = try await fetcher()
+                guard !Task.isCancelled,
+                      let self,
+                      self.generation == capturedGen,
+                      self.viewerSessionID == capturedSessionID else {
+                    return
+                }
+                let localURL = try self.store.writeAttachment(
+                    viewerSessionID: capturedSessionID,
+                    attachmentID: attachmentID,
+                    filename: filename.isEmpty ? "attachment.bin" : filename,
+                    data: data
+                )
+                // Re-check generation after disk write in case cleanup interleaved.
+                guard !Task.isCancelled,
+                      self.generation == capturedGen,
+                      self.viewerSessionID == capturedSessionID else {
+                    self.store.cleanupViewerSession(capturedSessionID)
+                    return
+                }
+                self.downloadedURLs[attachmentID] = localURL
+                self.previewURL = localURL
+            } catch let apiError as APIError where apiError == .cancelled {
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, self.generation == capturedGen else { return }
+                onError("无法预览附件：\(error.localizedDescription)")
+            }
+        }
+        inFlightTasks[attachmentID] = task
+    }
+
+    /// Cancels all in-flight downloads, advances generation, rotates `viewerSessionID`, and deletes the old temp directory.
+    public func invalidateAndCleanup() {
+        generation &+= 1
+        let tasks = inFlightTasks.values
+        inFlightTasks.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
+        let oldSessionID = viewerSessionID
+        viewerSessionID = UUID().uuidString
+        previewURL = nil
+        downloadedURLs.removeAll()
+        downloadingIDs.removeAll()
+        store.cleanupViewerSession(oldSessionID)
+    }
+}

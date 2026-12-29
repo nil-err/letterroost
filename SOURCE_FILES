@@ -58,6 +58,7 @@ apple/Sources/iOS/iOSRootView.swift
 apple/Sources/macOS/HTMLWebView+macOS.swift
 apple/Sources/macOS/MacRootView.swift
 apple/Sources/macOS/MailboxSidebarView.swift
+apple/Tests/CoreTests/AuditFixRegressionTests.swift
 apple/Tests/CoreTests/CorePoliciesTests.swift
 apple/Tests/CoreTests/RedTeamC1SessionTests.swift
 apple/Tools/icon.py

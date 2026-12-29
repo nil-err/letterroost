@@ -127,7 +127,14 @@ public struct ReauthSheet: View {
         #endif
         .interactiveDismissDisabled(isSubmitting)
         .onAppear { passwordFocused = true }
-        .onDisappear { countdownTask?.cancel() }
+        .onDisappear {
+            countdownTask?.cancel()
+            // P1-4 safeguard: if dismissed externally (window close / swipe / parent teardown),
+            // always resume continuation so callers never hang permanently.
+            if session.pendingReauth?.id == request.id {
+                session.finishReauthPrompt(succeeded: false)
+            }
+        }
     }
 
     private func submit() {

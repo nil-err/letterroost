@@ -1,17 +1,32 @@
 import Foundation
 
-public struct PendingReauthRequest: Identifiable, Sendable {
-    public let id = UUID()
+public struct PendingReauthRequest: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let hostID: String
     public let reason: String
     public let windowSeconds: Int
+
+    public init(id: UUID = UUID(), hostID: String = "root", reason: String, windowSeconds: Int) {
+        self.id = id
+        self.hostID = hostID
+        self.reason = reason
+        self.windowSeconds = windowSeconds
+    }
 }
 
 /// Central authentication, token lifecycle, 401 semantic separation, and Red-Team C1 `(origin, subjectId, sessionGen)` coordinator.
+/// - P0 fix: Supports explicit `expectedScope` enforcement + registered cancellable external tasks (e.g. composer uploads).
+/// - P1-1 fix: Monotonic `loginSequence` guards concurrent logins/logouts so older responses never overwrite Keychain or session.
+/// - P1-2 fix: Tracks `tokenVersion` + coalesced `activeRotationTask` so new requests await rotation and pre-rotation 401 never wipes rotated token.
+/// - P1-3 fix: Reauth `401 session_expired` / `session_invalid` triggers terminal session invalidation instead of "wrong password".
+/// - P1-4 fix: Topmost presentation host stack (`reauthHostStack`) prevents sheet collision inside Settings & supports macOS standalone Settings window.
+/// - P1-11 fix: Calls `cacheStore.revoke(scope:)` & `contactIndex.revoke(scope:)` on logout/invalidation.
 @MainActor
 @Observable
 public final class SessionCoordinator {
     public private(set) var session: NativeSessionRecord?
     public private(set) var sessionGen: UInt64 = 0
+    public private(set) var tokenVersion: UInt64 = 0
     public private(set) var sessionExpiredNotice: String?
     public private(set) var pendingReauth: PendingReauthRequest?
     public private(set) var isRefreshingToken = false
@@ -30,11 +45,18 @@ public final class SessionCoordinator {
     /// Optional test/UI hook overriding the interactive ReauthSheet prompt.
     public var customReauthPrompter: (@MainActor (Int) async -> Bool)?
 
+    private var loginSequence: UInt64 = 0
     private var activeTaskCancels: [UUID: @Sendable () -> Void] = [:]
+    private var activeRotationTask: Task<Void, Never>?
+    private var reauthHostStack: [String] = ["root"]
     private var reauthContinuation: CheckedContinuation<Bool, Never>?
     private var expirationTask: Task<Void, Never>?
 
     public var isAuthenticated: Bool { session != nil }
+
+    public var currentReauthHostID: String {
+        reauthHostStack.last ?? "root"
+    }
 
     public var currentScope: SessionScope? {
         guard let session else { return nil }
@@ -68,12 +90,13 @@ public final class SessionCoordinator {
 
         if let restored = keychain.load(now: clock()) {
             self.sessionGen = 1
+            self.tokenVersion = 1
             self.session = restored
             scheduleLocalExpirationCheck(for: restored, gen: 1)
         }
     }
 
-    // MARK: - Scope Verification (Red-Team C1)
+    // MARK: - Scope & Task Tracking (P0 / Red-Team C1)
 
     public func isCurrentScope(_ scope: SessionScope) -> Bool {
         guard let session else { return false }
@@ -83,7 +106,35 @@ public final class SessionCoordinator {
                scope.sessionId == session.sessionId
     }
 
-    // MARK: - Native Direct Login (`lr_app_`)
+    @discardableResult
+    public func registerCancellableTask(_ cancel: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        activeTaskCancels[id] = cancel
+        return id
+    }
+
+    public func unregisterCancellableTask(_ id: UUID) {
+        activeTaskCancels.removeValue(forKey: id)
+    }
+
+    // MARK: - Reauth Presentation Host Stack (P1-4)
+
+    public func pushReauthHost(_ hostID: String) {
+        reauthHostStack.removeAll { $0 == hostID }
+        reauthHostStack.append(hostID)
+    }
+
+    public func popReauthHost(_ hostID: String) {
+        reauthHostStack.removeAll { $0 == hostID }
+        if reauthHostStack.isEmpty {
+            reauthHostStack = ["root"]
+        }
+        if pendingReauth?.hostID == hostID {
+            finishReauthPrompt(succeeded: false)
+        }
+    }
+
+    // MARK: - Native Direct Login (`lr_app_`) with Monotonic Sequence Guard (P1-1)
 
     public static func defaultDeviceLabel() -> String {
         #if os(macOS)
@@ -125,6 +176,7 @@ public final class SessionCoordinator {
 
     /// Native direct login against `POST /api/mobile/auth/login`.
     /// - `401 totp_required` / `totp_invalid` / `invalid_credentials` NEVER clear existing session state.
+    /// - P1-1: Monotonic `loginSequence` ensures superseded concurrent logins NEVER write Keychain or overwrite newer sessions.
     @discardableResult
     public func login(
         address: String,
@@ -137,6 +189,9 @@ public final class SessionCoordinator {
     ) async throws -> NativeSessionRecord {
         let site = try SiteURL(address)
         let url = try site.api("/api/mobile/auth/login")
+
+        loginSequence &+= 1
+        let attemptSeq = loginSequence
 
         var payload: [String: String] = [
             "username": username.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -160,7 +215,30 @@ public final class SessionCoordinator {
         req.setValue(site.origin, forHTTPHeaderField: "Origin")
         req.httpBody = try JSONEncoder().encode(payload)
 
-        let (data, response) = try await transport.send(req)
+        let innerTask = Task<(Data, HTTPURLResponse), Error> { [transport] in
+            try await transport.send(req)
+        }
+        let taskID = registerCancellableTask { innerTask.cancel() }
+        defer { unregisterCancellableTask(taskID) }
+
+        let (data, response): (Data, HTTPURLResponse)
+        do {
+            (data, response) = try await innerTask.value
+        } catch let apiError as APIError {
+            guard attemptSeq == loginSequence else { throw APIError.cancelled }
+            throw apiError
+        } catch is CancellationError {
+            throw APIError.cancelled
+        } catch {
+            guard attemptSeq == loginSequence else { throw APIError.cancelled }
+            throw APIError.networkFailure(message: error.localizedDescription)
+        }
+
+        // P1-1 gate: discard any superseded concurrent login BEFORE touching Keychain or session!
+        guard attemptSeq == loginSequence, !Task.isCancelled else {
+            throw APIError.cancelled
+        }
+
         guard (200..<300).contains(response.statusCode) else {
             throw APIError.fromHTTP(
                 status: response.statusCode,
@@ -199,35 +277,92 @@ public final class SessionCoordinator {
             reauthExpiresAt: RFC3339Date.parse(profile.reauthExpiresAt)
         )
 
+        guard attemptSeq == loginSequence, !Task.isCancelled else {
+            throw APIError.cancelled
+        }
+
+        // Revoke any previous session's in-flight work before committing the new session.
+        let previousScope = currentScope
         try keychain.save(record)
         preferences.lastServerURL = site.base.absoluteString
 
-        // Switch session generation atomically & cancel prior in-flight tasks.
+        finishReauthPrompt(succeeded: false)
         cancelTrackedTasks()
+        activeRotationTask?.cancel()
+        activeRotationTask = nil
         expirationTask?.cancel()
         sessionGen &+= 1
+        tokenVersion &+= 1
         let activeGen = sessionGen
         session = record
         sessionExpiredNotice = nil
         scheduleLocalExpirationCheck(for: record, gen: activeGen)
+        if let previousScope, previousScope.sessionId != record.sessionId {
+            await cacheStore.revoke(scope: previousScope)
+            await contactIndex.revoke(scope: previousScope)
+        }
         onSessionReset?()
         return record
     }
 
-    // MARK: - Authenticated Requests with Generation & Origin Guard
+    // MARK: - Authenticated Requests with Scope, Origin & Token-Version Guard (P0, P1-2, P1-3)
 
-    /// Executes an authenticated API request bound to the captured `(origin, subjectId, sessionGen)` scope.
+    /// Executes an authenticated API request bound to `(origin, subjectId, sessionGen, tokenVersion)`.
+    /// - P0: When `expectedScope` is supplied, validates `isCurrentScope(expectedScope)` before building/sending.
+    /// - P1-2: Awaits any in-flight token rotation before dispatching AND before acting on terminal 401;
+    ///   old-`tokenVersion` late 401 NEVER invalidates the newer rotated token.
     public func requestWithScope(
         _ path: String,
         method: String = "GET",
         body: Data? = nil,
         contentType: String = "application/json",
         draftDigest: String? = nil,
+        expectedScope: SessionScope? = nil,
         isAuthChallengeEndpoint: Bool = false
     ) async throws -> (data: Data, response: HTTPURLResponse, scope: SessionScope) {
+        try await performRequestWithScope(
+            path,
+            method: method,
+            body: body,
+            contentType: contentType,
+            draftDigest: draftDigest,
+            expectedScope: expectedScope,
+            isAuthChallengeEndpoint: isAuthChallengeEndpoint,
+            isTokenRefreshRequest: false,
+            allowRotationRetry: true
+        )
+    }
+
+    private func performRequestWithScope(
+        _ path: String,
+        method: String,
+        body: Data?,
+        contentType: String,
+        draftDigest: String?,
+        expectedScope: SessionScope?,
+        isAuthChallengeEndpoint: Bool,
+        isTokenRefreshRequest: Bool,
+        allowRotationRetry: Bool
+    ) async throws -> (data: Data, response: HTTPURLResponse, scope: SessionScope) {
+        // P1-2: Coalesce new requests behind any in-flight token rotation so they use the fresh token.
+        if !isTokenRefreshRequest, let rotation = activeRotationTask {
+            await rotation.value
+        }
+
+        if let expectedScope {
+            guard isCurrentScope(expectedScope) else {
+                throw APIError.cancelled
+            }
+        }
+
         guard let record = session, let scope = currentScope else {
             throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
         }
+        if let expectedScope, scope != expectedScope {
+            throw APIError.cancelled
+        }
+
+        let capturedTokenVersion = tokenVersion
         let now = clock()
         guard record.isValid(at: now) else {
             await invalidateCurrentSession(expectedScope: scope, message: "登录已过期，请重新登录。")
@@ -253,12 +388,11 @@ public final class SessionCoordinator {
             req.setValue("\"\(draftDigest)\"", forHTTPHeaderField: "If-Match")
         }
 
-        let taskID = UUID()
         let innerTask = Task<(Data, HTTPURLResponse), Error> { [transport] in
             try await transport.send(req)
         }
-        activeTaskCancels[taskID] = { innerTask.cancel() }
-        defer { activeTaskCancels.removeValue(forKey: taskID) }
+        let taskID = registerCancellableTask { innerTask.cancel() }
+        defer { unregisterCancellableTask(taskID) }
 
         let data: Data
         let response: HTTPURLResponse
@@ -290,11 +424,34 @@ public final class SessionCoordinator {
             isAuthChallengeEndpoint: isAuthChallengeEndpoint
         )
 
-        // Red-Team C1 semantic separation:
-        // - 401 totp_required / totp_invalid / invalid_credentials -> DO NOT clear session/cache
-        // - 403 reauth_required -> DO NOT clear session/cache
-        // - ONLY current-generation terminal 401 session_expired/revoked invalidates session & clears cache.
         if apiError.isTerminalSessionExpiry {
+            // P1-2 critical gate: if a token rotation is currently in flight, wait for it to finish
+            // before deciding whether this 401 was caused by the rotated-away old token!
+            if !isTokenRefreshRequest, let rotation = activeRotationTask {
+                await rotation.value
+            }
+            guard isCurrentScope(scope) else {
+                throw APIError.cancelled
+            }
+            // If tokenVersion advanced while this request was in flight, this 401 belongs to the
+            // OLD token that Go's in-place refresh replaced -> NEVER invalidate the new token!
+            if !isTokenRefreshRequest && capturedTokenVersion != tokenVersion {
+                let upper = method.uppercased()
+                if allowRotationRetry && (upper == "GET" || upper == "HEAD") {
+                    return try await performRequestWithScope(
+                        path,
+                        method: method,
+                        body: body,
+                        contentType: contentType,
+                        draftDigest: draftDigest,
+                        expectedScope: expectedScope ?? scope,
+                        isAuthChallengeEndpoint: isAuthChallengeEndpoint,
+                        isTokenRefreshRequest: false,
+                        allowRotationRetry: false
+                    )
+                }
+                throw APIError.cancelled
+            }
             await invalidateCurrentSession(expectedScope: scope, message: apiError.errorDescription ?? "登录已失效，请重新登录。")
         }
         throw apiError
@@ -305,65 +462,99 @@ public final class SessionCoordinator {
         method: String = "GET",
         body: Data? = nil,
         contentType: String = "application/json",
-        draftDigest: String? = nil
+        draftDigest: String? = nil,
+        expectedScope: SessionScope? = nil
     ) async throws -> Data {
         try await requestWithScope(
             path,
             method: method,
             body: body,
             contentType: contentType,
-            draftDigest: draftDigest
+            draftDigest: draftDigest,
+            expectedScope: expectedScope
         ).data
     }
 
-    public func get<T: Decodable & Sendable>(_ type: T.Type, _ path: String) async throws -> T {
-        let (data, _, _) = try await requestWithScope(path)
+    public func get<T: Decodable & Sendable>(_ type: T.Type, _ path: String, expectedScope: SessionScope? = nil) async throws -> T {
+        let (data, _, _) = try await requestWithScope(path, expectedScope: expectedScope)
         return try Self.makeDecoder().decode(type, from: data)
     }
 
-    public func getWithScope<T: Decodable & Sendable>(_ type: T.Type, _ path: String) async throws -> (T, SessionScope) {
-        let (data, _, scope) = try await requestWithScope(path)
+    public func getWithScope<T: Decodable & Sendable>(_ type: T.Type, _ path: String, expectedScope: SessionScope? = nil) async throws -> (T, SessionScope) {
+        let (data, _, scope) = try await requestWithScope(path, expectedScope: expectedScope)
         let decoded = try Self.makeDecoder().decode(type, from: data)
         return (decoded, scope)
     }
 
-    public func writeJSON(_ path: String, _ fields: [String: Any], method: String = "POST") async throws -> Data {
+    public func writeJSON(
+        _ path: String,
+        _ fields: [String: Any],
+        method: String = "POST",
+        expectedScope: SessionScope? = nil
+    ) async throws -> Data {
         let body = try JSONSerialization.data(withJSONObject: fields)
-        return try await request(path, method: method, body: body)
+        return try await request(path, method: method, body: body, expectedScope: expectedScope)
     }
 
-    // MARK: - 7-Day Foreground Silent Token Rotation
+    // MARK: - 7-Day Foreground Silent Token Rotation (P1-2 Coalesced)
 
     public func refreshTokenIfNeeded(force: Bool = false) async {
-        guard !isRefreshingToken, let record = session, currentScope != nil else { return }
+        if let existing = activeRotationTask {
+            await existing.value
+            return
+        }
+        guard let record = session, let scope = currentScope else { return }
         let now = clock()
         guard force || record.needsSilentRotation(at: now) else { return }
 
+        let capturedTokenVersion = tokenVersion
         isRefreshingToken = true
-        defer { isRefreshingToken = false }
+        let rotationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRefreshingToken = false
+                self.activeRotationTask = nil
+            }
+            do {
+                let (data, _, returnedScope) = try await self.performRequestWithScope(
+                    "/api/mobile/auth/refresh",
+                    method: "POST",
+                    body: nil,
+                    contentType: "application/json",
+                    draftDigest: nil,
+                    expectedScope: scope,
+                    isAuthChallengeEndpoint: false,
+                    isTokenRefreshRequest: true,
+                    allowRotationRetry: false
+                )
+                guard self.isCurrentScope(returnedScope),
+                      self.tokenVersion == capturedTokenVersion,
+                      var current = self.session else {
+                    return
+                }
+                let profile = try Self.makeDecoder().decode(NativeAuthProfileDTO.self, from: data)
+                guard let rotatedToken = profile.token, rotatedToken.hasPrefix("lr_app_") else { return }
 
-        do {
-            let (data, _, returnedScope) = try await requestWithScope("/api/mobile/auth/refresh", method: "POST")
-            guard isCurrentScope(returnedScope), var current = session else { return }
-            let profile = try Self.makeDecoder().decode(NativeAuthProfileDTO.self, from: data)
-            guard let rotatedToken = profile.token, rotatedToken.hasPrefix("lr_app_") else { return }
+                let rotateTime = self.clock()
+                let parsedExpires = RFC3339Date.parse(profile.expiresAt) ?? rotateTime.addingTimeInterval(30 * 86_400)
+                // Enforce absolute 90-day hard cap locally in addition to server clamping.
+                current.token = rotatedToken
+                current.expiresAt = min(parsedExpires, current.absoluteExpiresAt)
+                current.lastRotatedAt = rotateTime
+                current.totpEnabled = profile.totpEnabled ?? current.totpEnabled
+                current.remainingRecoveryCodes = profile.remainingRecoveryCodes ?? current.remainingRecoveryCodes
+                current.reauthExpiresAt = RFC3339Date.parse(profile.reauthExpiresAt)
 
-            let rotateTime = clock()
-            let parsedExpires = RFC3339Date.parse(profile.expiresAt) ?? rotateTime.addingTimeInterval(30 * 86_400)
-            // Enforce absolute 90-day hard cap locally in addition to server clamping.
-            current.token = rotatedToken
-            current.expiresAt = min(parsedExpires, current.absoluteExpiresAt)
-            current.lastRotatedAt = rotateTime
-            current.totpEnabled = profile.totpEnabled ?? current.totpEnabled
-            current.remainingRecoveryCodes = profile.remainingRecoveryCodes ?? current.remainingRecoveryCodes
-            current.reauthExpiresAt = RFC3339Date.parse(profile.reauthExpiresAt)
-
-            try keychain.save(current)
-            session = current
-            scheduleLocalExpirationCheck(for: current, gen: sessionGen)
-        } catch {
-            // Transient network failures keep the current valid token; terminal 401 was already handled by requestWithScope.
+                try self.keychain.save(current)
+                self.tokenVersion &+= 1
+                self.session = current
+                self.scheduleLocalExpirationCheck(for: current, gen: self.sessionGen)
+            } catch {
+                // Transient network failures keep the current valid token; terminal 401 was already handled.
+            }
         }
+        activeRotationTask = rotationTask
+        await rotationTask.value
     }
 
     public func refreshProfile() async throws -> NativeAuthProfileDTO {
@@ -381,10 +572,11 @@ public final class SessionCoordinator {
         return profile
     }
 
-    // MARK: - 10-Minute Reauth Window & Automatic Replay
+    // MARK: - 10-Minute Reauth Window & Automatic Replay (P1-3, P1-4)
 
     /// Submits `POST /api/auth/reauth` for the active session.
-    /// Wrong password returns `401 invalid_credentials` without clearing the session.
+    /// - Wrong password (`401 invalid_credentials`) throws `.invalidCredentials` without clearing session.
+    /// - Revoked/expired session (`401 session_expired` / `session_invalid`) triggers terminal session invalidation!
     @discardableResult
     public func reauthenticate(password: String) async throws -> Date {
         let body = try JSONEncoder().encode(["password": password])
@@ -406,7 +598,7 @@ public final class SessionCoordinator {
     }
 
     /// Executes a high-privilege action. On `403 reauth_required`, opens the 10-minute Reauth Sheet
-    /// (preserving session and form state) and replays the operation ONCE after successful verification.
+    /// on the topmost presentation host and replays the operation ONCE after successful verification.
     public func withReauthRetry<T: Sendable>(
         reason: String = "请验证当前账户密码以继续敏感安全操作（10 分钟内有效）。",
         _ operation: @MainActor () async throws -> T
@@ -434,7 +626,11 @@ public final class SessionCoordinator {
             existing.resume(returning: false)
             reauthContinuation = nil
         }
-        pendingReauth = PendingReauthRequest(reason: reason, windowSeconds: windowSeconds)
+        pendingReauth = PendingReauthRequest(
+            hostID: currentReauthHostID,
+            reason: reason,
+            windowSeconds: windowSeconds
+        )
         return await withCheckedContinuation { continuation in
             self.reauthContinuation = continuation
         }
@@ -555,23 +751,27 @@ public final class SessionCoordinator {
         }
     }
 
-    // MARK: - Logout & Atomic Invalidation
+    // MARK: - Logout & Atomic Invalidation (P1-1, P1-11)
 
     public func logout() async {
         let previous = session
         let previousScope = currentScope
 
+        loginSequence &+= 1
         finishReauthPrompt(succeeded: false)
         cancelTrackedTasks()
+        activeRotationTask?.cancel()
+        activeRotationTask = nil
         expirationTask?.cancel()
         sessionGen &+= 1
+        tokenVersion &+= 1
         session = nil
         sessionExpiredNotice = nil
         keychain.clear()
         quickLookStore.cleanupAll()
         if let previousScope {
-            await cacheStore.clearPartition(origin: previousScope.origin, subjectId: previousScope.subjectId)
-            await contactIndex.clearPartition(origin: previousScope.origin, subjectId: previousScope.subjectId)
+            await cacheStore.revoke(scope: previousScope)
+            await contactIndex.revoke(scope: previousScope)
         }
         onSessionReset?()
 
@@ -591,16 +791,20 @@ public final class SessionCoordinator {
         // Strict C1 check: never invalidate if session has already rotated/switched.
         guard isCurrentScope(expectedScope) else { return }
 
+        loginSequence &+= 1
         finishReauthPrompt(succeeded: false)
         cancelTrackedTasks()
+        activeRotationTask?.cancel()
+        activeRotationTask = nil
         expirationTask?.cancel()
         sessionGen &+= 1
+        tokenVersion &+= 1
         session = nil
         sessionExpiredNotice = message
         keychain.clear()
         quickLookStore.cleanupAll()
-        await cacheStore.clearPartition(origin: expectedScope.origin, subjectId: expectedScope.subjectId)
-        await contactIndex.clearPartition(origin: expectedScope.origin, subjectId: expectedScope.subjectId)
+        await cacheStore.revoke(scope: expectedScope)
+        await contactIndex.revoke(scope: expectedScope)
         onSessionReset?()
     }
 

@@ -2,17 +2,18 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Cross-platform native composer preserving 100% of LetterRoost's outbound security invariants:
-/// - Work email red warning banner + destructive confirmation + live work-upgrade interruption
-/// - Double real-time `GET /api/accounts` sensitivity & sender-allowance verification before & after save
-/// - Draft concurrency `If-Match: "<content_digest>"` + attachment set verification
-/// - Mandatory `POST /api/drafts/{id}/send` with fixed `idempotency_key` (`ios-draft-<id>`) & `expected_content_digest`
-/// - Tokenized recipient chip input + local contact autocomplete
-/// - Streaming 25 MiB multipart attachment upload + macOS drag-and-drop & `⌘↵` send shortcut
+/// - P0 fix: Captures `boundScope` at init, tracks & cancels all async tasks (including detached file reads)
+///   on logout / session switch / disappear, and enforces `expectedScope` on EVERY request so an attachment
+///   read can NEVER leak to a different server or account.
+/// - P1-8 fix: Validates `expectedDraftDigest` before pairing converted plain text with fetched draft.
+/// - P1-9 fix: Both draft drawer and `initialDraftID` entry points route rich HTML drafts to `RichDraftPreviewView`.
+/// - P1-5 fix: Inner sheets carry `.lrSecurityOverlay()`.
 @MainActor
 public struct ComposerView: View {
     @Environment(\.dismiss) private var dismiss
 
     private let session: SessionCoordinator
+    private let boundScope: SessionScope?
     private let preferredID: String
     private let initialDraftID: String
     private let preferredFrom: String
@@ -20,6 +21,7 @@ public struct ComposerView: View {
     private let preferredReplyTo: String
     private let forceConvertHTMLToPlainText: Bool
     private let convertedPlainBody: String
+    private let expectedDraftDigest: String
     private let onComplete: (() -> Void)?
 
     @State private var fields: ComposeFields
@@ -28,6 +30,8 @@ public struct ComposerView: View {
     @State private var draft: ComposeDraft?
     @State private var drafts = [ComposeDraft]()
     @State private var showingDrafts = false
+    @State private var previewingRichDraft: MailDraftSummary?
+    @State private var showFullWeb = false
     @State private var showCopies = false
     @State private var importing = false
     @State private var confirmingClose = false
@@ -38,6 +42,8 @@ public struct ComposerView: View {
     @State private var sent = false
     @State private var completed = false
     @State private var isDropTargeted = false
+    @State private var activeTask: Task<Void, Never>?
+    @State private var activeCancelID: UUID?
 
     private struct AccountList: Decodable, Sendable { let accounts: [ComposeAccount] }
     private struct DraftList: Decodable, Sendable { let drafts: [ComposeDraft] }
@@ -48,6 +54,7 @@ public struct ComposerView: View {
 
     public init(session: SessionCoordinator, seed: MailDraftSeed, onComplete: (() -> Void)? = nil) {
         self.session = session
+        self.boundScope = session.currentScope
         self.preferredID = seed.account
         self.initialDraftID = seed.initialDraftId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.preferredFrom = seed.from.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,6 +62,7 @@ public struct ComposerView: View {
         self.preferredReplyTo = seed.replyTo.trimmingCharacters(in: .whitespacesAndNewlines)
         self.forceConvertHTMLToPlainText = seed.forceConvertHTMLToPlainText
         self.convertedPlainBody = seed.body
+        self.expectedDraftDigest = seed.expectedDraftDigest
         self.onComplete = onComplete
 
         _fields = State(initialValue: ComposeFields(
@@ -74,7 +82,7 @@ public struct ComposerView: View {
     }
 
     private var dirty: Bool {
-        if forceConvertHTMLToPlainText && draft != nil && fields.forceClearHTML {
+        if fields.forceClearHTML && draft != nil {
             return true
         }
         return draft == nil ? fields.hasContent : fields != saved
@@ -152,7 +160,53 @@ public struct ComposerView: View {
             .toolbar { composerToolbar }
             .interactiveDismissDisabled(dirty || busy)
             .task { await loadAccounts() }
-            .sheet(isPresented: $showingDrafts) { draftDrawer }
+            .onChange(of: session.sessionGen) { _, _ in
+                cancelOngoingWork()
+                if let boundScope, !session.isCurrentScope(boundScope) {
+                    dismiss()
+                }
+            }
+            .onChange(of: session.isAuthenticated) { _, authenticated in
+                if !authenticated {
+                    cancelOngoingWork()
+                    dismiss()
+                }
+            }
+            .onDisappear {
+                cancelOngoingWork()
+            }
+            .sheet(isPresented: $showingDrafts) {
+                draftDrawer
+                    .lrSecurityOverlay()
+            }
+            .sheet(item: $previewingRichDraft) { summary in
+                NavigationStack {
+                    RichDraftPreviewView(
+                        session: session,
+                        draftSummary: summary,
+                        onConvertToPlainText: { seed in
+                            previewingRichDraft = nil
+                            perform("正在载入草稿") {
+                                try await loadAndConvertRichDraft(seed)
+                            }
+                        },
+                        onOpenFullWeb: {
+                            previewingRichDraft = nil
+                            showFullWeb = true
+                        }
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { previewingRichDraft = nil }
+                        }
+                    }
+                }
+                .lrSecurityOverlay()
+            }
+            .sheet(isPresented: $showFullWeb) {
+                FullWebView(session: session)
+                    .lrSecurityOverlay()
+            }
             .fileImporter(
                 isPresented: $importing,
                 allowedContentTypes: [.data],
@@ -493,7 +547,8 @@ public struct ComposerView: View {
         HStack(spacing: DesignTokens.Spacing.md) {
             Button {
                 perform("正在读取草稿") {
-                    let data = try await session.request("/api/drafts")
+                    let scope = try requireActiveScope()
+                    let data = try await session.request("/api/drafts", expectedScope: scope)
                     drafts = try JSONDecoder().decode(DraftList.self, from: data).drafts
                     showingDrafts = true
                 }
@@ -572,16 +627,29 @@ public struct ComposerView: View {
             List(drafts) { item in
                 Button {
                     if !item.html_body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        problem = "该草稿包含 HTML 富文本，请先在草稿箱中预览后选择「转为纯文本编辑」或前往网页版编辑。"
+                        // P1-9: Route rich HTML draft uniformly to RichDraftPreviewView instead of error alert.
+                        showingDrafts = false
+                        previewingRichDraft = makeSummary(from: item)
                     } else {
                         open(item)
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(item.subject.isEmpty ? "（无主题）" : item.subject)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(DesignTokens.textPrimary)
-                            .lineLimit(1)
+                        HStack {
+                            Text(item.subject.isEmpty ? "（无主题）" : item.subject)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DesignTokens.textPrimary)
+                                .lineLimit(1)
+                            Spacer()
+                            if !item.html_body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Text("HTML 预览")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(DesignTokens.Domain.ai)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(DesignTokens.Domain.aiSoft, in: Capsule())
+                            }
+                        }
                         Text(item.account_email)
                             .font(.caption)
                             .foregroundStyle(DesignTokens.textSecondary)
@@ -591,7 +659,7 @@ public struct ComposerView: View {
                                 .foregroundStyle(DesignTokens.textSecondary)
                                 .lineLimit(2)
                         } else {
-                            Text("包含 HTML 富文本排版 · 请从草稿箱预览")
+                            Text("包含 HTML 富文本排版 · 点击预览并选择编辑方式")
                                 .font(.caption)
                                 .foregroundStyle(DesignTokens.Domain.ai)
                         }
@@ -618,6 +686,44 @@ public struct ComposerView: View {
         #endif
     }
 
+    // MARK: - Scope Enforcement & Task Cancellation (P0)
+
+    private func requireActiveScope() throws -> SessionScope {
+        guard let boundScope, session.isCurrentScope(boundScope) else {
+            throw APIError.cancelled
+        }
+        return boundScope
+    }
+
+    private func cancelOngoingWork() {
+        activeTask?.cancel()
+        activeTask = nil
+        if let id = activeCancelID {
+            session.unregisterCancellableTask(id)
+            activeCancelID = nil
+        }
+    }
+
+    private func makeSummary(from draft: ComposeDraft) -> MailDraftSummary {
+        let matchedAcc = accounts.first(where: { $0.id == draft.account_id })
+        return MailDraftSummary(
+            id: draft.id,
+            accountId: draft.account_id,
+            accountName: matchedAcc?.name ?? "",
+            accountEmail: draft.account_email.isEmpty ? (matchedAcc?.email ?? "") : draft.account_email,
+            accountSensitivity: draft.account_sensitivity ?? matchedAcc?.sensitivity,
+            subject: draft.subject,
+            textBody: draft.text_body,
+            htmlBody: draft.html_body,
+            updatedAt: "",
+            createdBy: nil,
+            to: draft.to.map { MailAddress(address: $0.address, name: $0.name) },
+            cc: draft.cc.map { MailAddress(address: $0.address, name: $0.name) },
+            bcc: draft.bcc.map { MailAddress(address: $0.address, name: $0.name) },
+            attachments: draft.attachments.map { MailDraftSummary.Attachment(id: $0.id, filename: $0.filename, size: $0.size) }
+        )
+    }
+
     // MARK: - Actions & Security Verification
 
     private func validateAndPrepareSend() {
@@ -637,20 +743,34 @@ public struct ComposerView: View {
     private func perform(_ title: String, action: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         progress = title
-        Task { @MainActor in
-            defer { progress = nil }
+        let task = Task { @MainActor in
+            defer {
+                progress = nil
+                activeTask = nil
+            }
             do {
                 try await action()
+            } catch let apiError as APIError where apiError == .cancelled {
+                return
+            } catch is CancellationError {
+                return
             } catch let apiError as APIError where apiError.isConflict {
                 problem = "草稿或附件已在其他位置变更。请先复制未保存的文字，再从草稿箱重新打开核对。"
             } catch {
                 problem = error.localizedDescription
             }
         }
+        activeTask = task
+        let regID = session.registerCancellableTask { task.cancel() }
+        if let prev = activeCancelID {
+            session.unregisterCancellableTask(prev)
+        }
+        activeCancelID = regID
     }
 
     private func fetchAccounts() async throws -> [ComposeAccount] {
-        let data = try await session.request("/api/accounts")
+        let scope = try requireActiveScope()
+        let data = try await session.request("/api/accounts", expectedScope: scope)
         return try JSONDecoder().decode(AccountList.self, from: data).accounts
     }
 
@@ -659,17 +779,29 @@ public struct ComposerView: View {
         progress = "正在读取账号"
         defer { progress = nil }
         do {
+            let scope = try requireActiveScope()
             accounts = try await fetchAccounts()
             guard !accounts.isEmpty else {
                 throw ComposeProblem("暂无发件账号，请先在完整网页版中添加邮箱。")
             }
             if !initialDraftID.isEmpty && draft == nil {
-                let data = try await session.request("/api/drafts/\(try safeID(initialDraftID))")
+                let data = try await session.request("/api/drafts/\(try safeID(initialDraftID))", expectedScope: scope)
                 let loaded = try JSONDecoder().decode(DraftResponse.self, from: data).draft
-                if !loaded.html_body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !forceConvertHTMLToPlainText {
-                    throw ComposeProblem("该草稿包含富文本 HTML 正文，请从草稿箱预览后转为纯文本或前往完整网页版编辑。")
+                if !loaded.html_body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if forceConvertHTMLToPlainText {
+                        // P1-8: Ensure remote draft digest did not drift between preview and composer open.
+                        try ComposeSecurity.validateRichDraftConversion(
+                            expectedDigest: expectedDraftDigest,
+                            fetchedDraft: loaded
+                        )
+                        open(loaded, overridePlainBody: convertedPlainBody)
+                    } else {
+                        // P1-9: Route rich HTML draft uniformly to RichDraftPreviewView!
+                        previewingRichDraft = makeSummary(from: loaded)
+                    }
+                    return
                 }
-                open(loaded, overridePlainBody: forceConvertHTMLToPlainText ? convertedPlainBody : nil)
+                open(loaded)
                 return
             }
 
@@ -690,9 +822,24 @@ public struct ComposerView: View {
                     select(selected, identity)
                 }
             }
+        } catch let apiError as APIError where apiError == .cancelled {
+            return
+        } catch is CancellationError {
+            return
         } catch {
             problem = error.localizedDescription
         }
+    }
+
+    private func loadAndConvertRichDraft(_ seed: MailDraftSeed) async throws {
+        let scope = try requireActiveScope()
+        let data = try await session.request("/api/drafts/\(try safeID(seed.initialDraftId))", expectedScope: scope)
+        let loaded = try JSONDecoder().decode(DraftResponse.self, from: data).draft
+        try ComposeSecurity.validateRichDraftConversion(
+            expectedDigest: seed.expectedDraftDigest,
+            fetchedDraft: loaded
+        )
+        open(loaded, overridePlainBody: seed.body)
     }
 
     private func select(_ item: ComposeAccount, _ identity: ComposeAccount.Identity) {
@@ -728,8 +875,10 @@ public struct ComposerView: View {
         showCopies = !item.cc.isEmpty || !item.bcc.isEmpty
         showingDrafts = false
         if accounts.first(where: { $0.id == item.account_id }) == nil {
+            let capturedScope = boundScope
             Task { @MainActor in
-                if let refreshed = try? await fetchAccounts() {
+                guard let capturedScope, session.isCurrentScope(capturedScope) else { return }
+                if let refreshed = try? await fetchAccounts(), session.isCurrentScope(capturedScope) {
                     accounts = refreshed
                 }
             }
@@ -744,6 +893,7 @@ public struct ComposerView: View {
     }
 
     private func save() async throws -> ComposeDraft {
+        let scope = try requireActiveScope()
         guard canSave else { throw ComposeProblem("请选择发件账号。") }
         var endpoint = "/api/drafts"
         if let existing = draft {
@@ -755,7 +905,8 @@ public struct ComposerView: View {
             endpoint,
             method: draft == nil ? "POST" : "PUT",
             body: body,
-            draftDigest: draft?.content_digest
+            draftDigest: draft?.content_digest,
+            expectedScope: scope
         )
         let result = try JSONDecoder().decode(DraftResponse.self, from: data).draft
         let reviewedFiles = Set((draft?.attachments ?? []).map(\.id))
@@ -789,6 +940,7 @@ public struct ComposerView: View {
     }
 
     private func send(confirmedWork: Bool) async throws {
+        let scope = try requireActiveScope()
         let latestAccounts = try await fetchAccounts()
         accounts = latestAccounts
         guard let latestAccount = latestAccounts.first(where: { $0.id == fields.account }) else {
@@ -830,11 +982,11 @@ public struct ComposerView: View {
             "expected_content_digest": current.content_digest
         ])
         do {
-            let result = try await session.request(endpoint, method: "POST", body: body)
+            let result = try await session.request(endpoint, method: "POST", body: body, expectedScope: scope)
             guard try JSONDecoder().decode(SendResponse.self, from: result).sent else {
                 throw ComposeProblem("服务器未确认发送。")
             }
-            if let scope = session.currentScope {
+            if session.isCurrentScope(scope) {
                 let sentAddresses = fields.recipients.map { RecipientParser.parseOne($0) }
                     .filter(\.isValid)
                     .map { MailAddress(address: $0.address, name: $0.displayName) }
@@ -842,6 +994,8 @@ public struct ComposerView: View {
             }
             completed = true
             sent = true
+        } catch let apiError as APIError where apiError == .cancelled {
+            throw apiError
         } catch let apiError as APIError where apiError.isConflict {
             throw ComposeProblem("未确认发送成功，请先检查已发送邮件，避免重复发送。请复制未保存的文字，再从草稿箱重新打开核对。")
         } catch {
@@ -850,21 +1004,45 @@ public struct ComposerView: View {
     }
 
     private func upload(_ urls: [URL]) async throws {
+        // P0 fix: Capture bound scope before save & off-main file read; cancel detached read on logout/switch;
+        // re-verify scope before constructing/sending the multipart POST request.
+        let scope = try requireActiveScope()
         let current = try await save()
         let endpoint = "/api/drafts/\(try safeID(current.id))/attachments"
+
         for (index, url) in urls.enumerated() {
+            try Task.checkCancellation()
+            guard session.isCurrentScope(scope) else { throw APIError.cancelled }
+
             progress = "正在添加 \(index + 1)/\(urls.count)"
             let boundary = UUID().uuidString
-            let body = try await Task.detached(priority: .userInitiated) {
-                try ComposeSecurity.encodeMultipartFile(url: url, boundary: boundary)
-            }.value
+            let readTask = Task.detached(priority: .userInitiated) { () throws -> Data in
+                try Task.checkCancellation()
+                return try ComposeSecurity.encodeMultipartFile(url: url, boundary: boundary)
+            }
+            let readCancelID = session.registerCancellableTask { readTask.cancel() }
+            let body: Data
+            do {
+                body = try await readTask.value
+                session.unregisterCancellableTask(readCancelID)
+            } catch {
+                session.unregisterCancellableTask(readCancelID)
+                throw error
+            }
+
+            try Task.checkCancellation()
+            guard session.isCurrentScope(scope) else { throw APIError.cancelled }
+
             let data = try await session.request(
                 endpoint,
                 method: "POST",
                 body: body,
                 contentType: "multipart/form-data; boundary=\(boundary)",
-                draftDigest: draft?.content_digest
+                draftDigest: draft?.content_digest,
+                expectedScope: scope
             )
+            guard session.isCurrentScope(scope) else { throw APIError.cancelled }
+
             let response = try JSONDecoder().decode(UploadResponse.self, from: data)
             draft?.attachments.append(response.attachment)
             draft?.content_digest = response.content_digest
@@ -872,9 +1050,15 @@ public struct ComposerView: View {
     }
 
     private func remove(_ file: ComposeFile) async throws {
+        let scope = try requireActiveScope()
         guard let existing = draft else { return }
         let endpoint = "/api/drafts/\(try safeID(existing.id))/attachments/\(try safeID(file.id))"
-        let data = try await session.request(endpoint, method: "DELETE", draftDigest: existing.content_digest)
+        let data = try await session.request(
+            endpoint,
+            method: "DELETE",
+            draftDigest: existing.content_digest,
+            expectedScope: scope
+        )
         let response = try JSONDecoder().decode(RemovalResponse.self, from: data)
         guard response.deleted else { throw ComposeProblem("未能移除附件。") }
         draft?.attachments.removeAll { $0.id == file.id }

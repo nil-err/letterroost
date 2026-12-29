@@ -452,6 +452,7 @@ public struct MailDraftSeed: Identifiable, Equatable, Sendable {
     public var replyToMessageId: String
     public var forwardSourceMessageId: String
     public var forceConvertHTMLToPlainText: Bool
+    public var expectedDraftDigest: String
 
     public init(
         id: UUID = UUID(),
@@ -470,7 +471,8 @@ public struct MailDraftSeed: Identifiable, Equatable, Sendable {
         references: [String] = [],
         replyToMessageId: String = "",
         forwardSourceMessageId: String = "",
-        forceConvertHTMLToPlainText: Bool = false
+        forceConvertHTMLToPlainText: Bool = false,
+        expectedDraftDigest: String = ""
     ) {
         self.id = id
         self.account = account
@@ -489,6 +491,7 @@ public struct MailDraftSeed: Identifiable, Equatable, Sendable {
         self.replyToMessageId = replyToMessageId
         self.forwardSourceMessageId = forwardSourceMessageId
         self.forceConvertHTMLToPlainText = forceConvertHTMLToPlainText
+        self.expectedDraftDigest = expectedDraftDigest
     }
 }
 

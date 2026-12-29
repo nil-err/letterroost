@@ -9,6 +9,9 @@ public struct BatchOperationSummary: Equatable, Sendable {
 }
 
 /// Primary mailbox, list, pagination, cache-first, and optimistic mutation store.
+/// - P1-10 fix: Every optimistic mutation captures `(loadGeneration, filter, scope)` and performs
+///   surgical per-ID rollback/cache write ONLY if the store is still on the exact same view & generation.
+/// - P1-11 fix: Re-checks `session.isCurrentScope` before EVERY cache write AND contact ingest.
 @MainActor
 @Observable
 public final class MailStore {
@@ -57,6 +60,13 @@ public final class MailStore {
         filter.box == .drafts ? drafts.isEmpty : rows.isEmpty
     }
 
+    private func isSameView(gen: UInt64, filter capturedFilter: MailFilter, scope: SessionScope) -> Bool {
+        gen == loadGeneration &&
+        capturedFilter == self.filter &&
+        loadedFilter == capturedFilter &&
+        session.isCurrentScope(scope)
+    }
+
     public func resetInMemoryState() {
         loadGeneration &+= 1
         activeLoadTask?.cancel()
@@ -83,7 +93,6 @@ public final class MailStore {
 
     public func bootstrap() async {
         guard let scope = session.currentScope else { return }
-        // Instant cold-start read from partitioned disk snapshot (<50ms).
         async let cachedNav = session.cacheStore.loadNavigation(scope: scope)
         async let cachedBucket = session.cacheStore.loadBucket(filter: filter, scope: scope, now: session.clock())
         await session.contactIndex.load(scope: scope)
@@ -211,10 +220,11 @@ public final class MailStore {
             guard gen == loadGeneration, session.isCurrentScope(scope), !Task.isCancelled else { return }
 
             if nav == nil || !debounce || requested.search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let (tree, navScope) = try await session.getWithScope(MailNavigation.self, "/api/nav/tree")
+                let (tree, navScope) = try await session.getWithScope(MailNavigation.self, "/api/nav/tree", expectedScope: scope)
                 guard gen == loadGeneration, session.isCurrentScope(navScope), !Task.isCancelled else { return }
                 nav = tree
                 await session.cacheStore.saveNavigation(tree, scope: navScope, now: session.clock())
+                guard gen == loadGeneration, session.isCurrentScope(navScope), !Task.isCancelled else { return }
 
                 if !requested.account.isEmpty && !tree.accounts.contains(where: { $0.id == requested.account }) {
                     filter = MailFilter()
@@ -232,7 +242,7 @@ public final class MailStore {
                 let path = requested.account.isEmpty
                     ? "/api/drafts"
                     : "/api/drafts?account_id=" + mailSegment(requested.account)
-                let (res, draftScope) = try await session.getWithScope(MailDraftListResponse.self, path)
+                let (res, draftScope) = try await session.getWithScope(MailDraftListResponse.self, path, expectedScope: scope)
                 guard gen == loadGeneration, requested == filter, session.isCurrentScope(draftScope), !Task.isCancelled else {
                     return
                 }
@@ -253,7 +263,7 @@ public final class MailStore {
                 return
             }
 
-            let (page, pageScope) = try await session.getWithScope(MailPage.self, requested.path(offset: 0))
+            let (page, pageScope) = try await session.getWithScope(MailPage.self, requested.path(offset: 0), expectedScope: scope)
             // Red-Team C1 critical gate: never write late success response into memory or disk after session/filter change.
             guard gen == loadGeneration, requested == filter, session.isCurrentScope(pageScope), !Task.isCancelled else {
                 return
@@ -270,6 +280,7 @@ public final class MailStore {
             lastRefreshedAt = session.clock()
 
             if requested.isCacheable {
+                guard session.isCurrentScope(pageScope), !Task.isCancelled else { return }
                 let workIDs = nav?.workAccountIDs ?? []
                 await session.cacheStore.saveBucket(
                     filter: requested,
@@ -280,6 +291,8 @@ public final class MailStore {
                     now: session.clock()
                 )
             }
+            // P1-11 gate: re-verify scope AFTER awaiting disk cache write before ingesting contacts!
+            guard gen == loadGeneration, session.isCurrentScope(pageScope), !Task.isCancelled else { return }
             await session.contactIndex.ingest(messages: deduped, scope: pageScope, now: session.clock())
         } catch let apiError as APIError where apiError == .cancelled {
             return
@@ -318,7 +331,7 @@ public final class MailStore {
         }
 
         do {
-            let (page, pageScope) = try await session.getWithScope(MailPage.self, requested.path(offset: start))
+            let (page, pageScope) = try await session.getWithScope(MailPage.self, requested.path(offset: start), expectedScope: scope)
             guard gen == loadGeneration, requested == filter, session.isCurrentScope(pageScope), !Task.isCancelled else {
                 return
             }
@@ -327,6 +340,7 @@ public final class MailStore {
             rows.append(contentsOf: appended)
             total = page.total
             offset = page.items.isEmpty ? page.total : start + page.items.count
+            guard session.isCurrentScope(pageScope), !Task.isCancelled else { return }
             await session.contactIndex.ingest(messages: appended, scope: pageScope, now: session.clock())
         } catch let apiError as APIError where apiError == .cancelled {
             return
@@ -338,63 +352,77 @@ public final class MailStore {
         }
     }
 
-    // MARK: - Optimistic Mutations with Rollback & Cache Write-Back
+    // MARK: - Optimistic Mutations with Generation-Bound Surgical Rollback (P1-10)
 
     /// Silent optimistic mark-read used when opening an unread email in the reader (zero modal spinner).
     /// Keeps the row visible in `unreadOnly` view until next refresh so navigating back doesn't jump.
     public func markReadSilently(id: String) async {
         guard let scope = session.currentScope else { return }
         guard let idx = rows.firstIndex(where: { $0.id == id }) else {
-            _ = try? await session.writeJSON("/api/messages/" + mailSegment(id) + "/flags", ["is_read": true])
+            _ = try? await session.writeJSON(
+                "/api/messages/" + mailSegment(id) + "/flags",
+                ["is_read": true],
+                expectedScope: scope
+            )
             return
         }
         guard !rows[idx].isRead else { return }
 
-        let previousRows = rows
-        let previousNav = nav
+        let capturedGen = loadGeneration
+        let capturedFilter = filter
         let item = rows[idx]
         rows[idx].isRead = true
         adjustUnreadCount(accountID: item.accountId, delta: -1)
 
         do {
-            _ = try await session.writeJSON(item.path + "/flags", ["is_read": true])
+            _ = try await session.writeJSON(item.path + "/flags", ["is_read": true], expectedScope: scope)
             guard session.isCurrentScope(scope) else { return }
-            await persistCurrentBucketSnapshot(scope: scope)
+            if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                await persistCurrentBucketSnapshot(scope: scope, expectedGen: capturedGen, expectedFilter: capturedFilter)
+            }
             await refreshNavigationSilently(scope: scope)
         } catch {
             guard session.isCurrentScope(scope) else { return }
-            rows = previousRows
-            nav = previousNav
+            // P1-10: Surgical rollback ONLY for this item if still on same view/generation.
+            if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope),
+               let currentIdx = rows.firstIndex(where: { $0.id == id }) {
+                rows[currentIdx].isRead = false
+            }
+            adjustUnreadCount(accountID: item.accountId, delta: 1)
             refreshBannerError = "自动标记已读失败：\(error.localizedDescription)"
         }
     }
 
     public func setFlag(_ item: MailItem, read: Bool? = nil, star: Bool? = nil) async throws -> MailItem {
-        guard let scope = session.currentScope else { throw APIError.sessionExpired(reason: "missing", message: "请先登录。") }
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
         guard pendingMessageIDs.insert(item.id).inserted else { return item }
         defer { pendingMessageIDs.remove(item.id) }
 
-        let previousRows = rows
-        let previousTotal = total
-        let previousOffset = offset
-        let previousNav = nav
+        let capturedGen = loadGeneration
+        let capturedFilter = filter
+        let originalRow = rows.first(where: { $0.id == item.id })
 
         var updated = item
         if let read { updated.isRead = read }
         if let star { updated.isStarred = star }
 
-        // Optimistic update.
+        var unreadDelta = 0
+        var removedFromView = false
         if let idx = rows.firstIndex(where: { $0.id == item.id }) {
             let wasRead = rows[idx].isRead
             if let read, read != wasRead {
-                adjustUnreadCount(accountID: item.accountId, delta: read ? -1 : 1)
+                unreadDelta = read ? -1 : 1
+                adjustUnreadCount(accountID: item.accountId, delta: unreadDelta)
             }
-            let removeForStar = (filter.box == .starred && star == false)
-            let removeForUnread = (filter.unreadOnly && read == true)
+            let removeForStar = (capturedFilter.box == .starred && star == false)
+            let removeForUnread = (capturedFilter.unreadOnly && read == true)
             if removeForStar || removeForUnread {
                 rows.remove(at: idx)
                 total = max(0, total - 1)
                 offset = max(0, offset - 1)
+                removedFromView = true
             } else {
                 rows[idx].isRead = updated.isRead
                 rows[idx].isStarred = updated.isStarred
@@ -405,50 +433,79 @@ public final class MailStore {
             var fields: [String: Any] = [:]
             if let read { fields["is_read"] = read }
             if let star { fields["is_starred"] = star }
-            _ = try await session.writeJSON(item.path + "/flags", fields)
+            _ = try await session.writeJSON(item.path + "/flags", fields, expectedScope: scope)
             guard session.isCurrentScope(scope) else { return updated }
-            await persistCurrentBucketSnapshot(scope: scope)
+            if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                await persistCurrentBucketSnapshot(scope: scope, expectedGen: capturedGen, expectedFilter: capturedFilter)
+            }
             await refreshNavigationSilently(scope: scope)
             return updated
         } catch {
             if session.isCurrentScope(scope) {
-                rows = previousRows
-                total = previousTotal
-                offset = previousOffset
-                nav = previousNav
+                if unreadDelta != 0 {
+                    adjustUnreadCount(accountID: item.accountId, delta: -unreadDelta)
+                }
+                // P1-10: NEVER overwrite a newly switched view; surgically roll back ONLY on the same view/gen.
+                if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope), let originalRow {
+                    if removedFromView {
+                        restoreSingleRow(originalRow)
+                    } else if let idx = rows.firstIndex(where: { $0.id == originalRow.id }) {
+                        rows[idx].isRead = originalRow.isRead
+                        rows[idx].isStarred = originalRow.isStarred
+                    }
+                }
             }
             throw error
         }
     }
 
     public func toggleCollect(_ item: MailItem) async throws -> MailItem {
-        guard let scope = session.currentScope else { throw APIError.sessionExpired(reason: "missing", message: "请先登录。") }
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
         guard pendingMessageIDs.insert(item.id).inserted else { return item }
         defer { pendingMessageIDs.remove(item.id) }
 
-        let previousRows = rows
+        let capturedGen = loadGeneration
+        let capturedFilter = filter
+        let originalRow = rows.first(where: { $0.id == item.id })
+
         var updated = item
         let existingCollect = item.folders?.first(where: { $0.path == "Collect" })
+        var removedFromView = false
 
         if let existingCollect {
             updated.folders = (updated.folders ?? []).filter { $0.id != existingCollect.id }
             if let idx = rows.firstIndex(where: { $0.id == item.id }) {
-                if case .folder(let path) = filter.box, path == "Collect" {
+                if case .folder(let path) = capturedFilter.box, path == "Collect" {
                     rows.remove(at: idx)
                     total = max(0, total - 1)
                     offset = max(0, offset - 1)
+                    removedFromView = true
                 } else {
                     rows[idx].folders = updated.folders
                 }
             }
             do {
-                _ = try await session.request(item.path + "/folders/" + mailSegment(existingCollect.id), method: "DELETE")
+                _ = try await session.request(
+                    item.path + "/folders/" + mailSegment(existingCollect.id),
+                    method: "DELETE",
+                    expectedScope: scope
+                )
                 guard session.isCurrentScope(scope) else { return updated }
-                await persistCurrentBucketSnapshot(scope: scope)
+                if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                    await persistCurrentBucketSnapshot(scope: scope, expectedGen: capturedGen, expectedFilter: capturedFilter)
+                }
                 await refreshNavigationSilently(scope: scope)
                 return updated
             } catch {
-                if session.isCurrentScope(scope) { rows = previousRows }
+                if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope), let originalRow {
+                    if removedFromView {
+                        restoreSingleRow(originalRow)
+                    } else if let idx = rows.firstIndex(where: { $0.id == originalRow.id }) {
+                        rows[idx].folders = originalRow.folders
+                    }
+                }
                 throw error
             }
         } else {
@@ -458,33 +515,44 @@ public final class MailStore {
                 rows[idx].folders = updated.folders
             }
             do {
-                _ = try await session.writeJSON(item.path + "/folders", ["folder_path": "Collect"])
+                _ = try await session.writeJSON(item.path + "/folders", ["folder_path": "Collect"], expectedScope: scope)
                 guard session.isCurrentScope(scope) else { return updated }
+                if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                    await persistCurrentBucketSnapshot(scope: scope, expectedGen: capturedGen, expectedFilter: capturedFilter)
+                }
                 await refreshNavigationSilently(scope: scope)
-                await persistCurrentBucketSnapshot(scope: scope)
                 return updated
             } catch {
-                if session.isCurrentScope(scope) { rows = previousRows }
+                if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope),
+                   let originalRow,
+                   let idx = rows.firstIndex(where: { $0.id == originalRow.id }) {
+                    rows[idx].folders = originalRow.folders
+                }
                 throw error
             }
         }
     }
 
     public func archive(_ item: MailItem) async throws {
-        guard let scope = session.currentScope else { throw APIError.sessionExpired(reason: "missing", message: "请先登录。") }
-        let previousRows = rows
-        let previousTotal = total
-        let previousOffset = offset
-        let previousNav = nav
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
+        let capturedGen = loadGeneration
+        let capturedFilter = filter
+        let originalRow = rows.first(where: { $0.id == item.id })
 
+        var unreadDelta = 0
+        var removedFromView = false
         if let idx = rows.firstIndex(where: { $0.id == item.id }) {
-            if !rows[idx].isRead && filter.box == .inbox {
-                adjustUnreadCount(accountID: item.accountId, delta: -1)
+            if !rows[idx].isRead && capturedFilter.box == .inbox {
+                unreadDelta = -1
+                adjustUnreadCount(accountID: item.accountId, delta: unreadDelta)
             }
-            if filter.box == .inbox {
+            if capturedFilter.box == .inbox {
                 rows.remove(at: idx)
                 total = max(0, total - 1)
                 offset = max(0, offset - 1)
+                removedFromView = true
             } else {
                 rows[idx].state = "ARCHIVE_REQUESTED"
                 rows[idx].inboxActive = false
@@ -492,16 +560,29 @@ public final class MailStore {
         }
 
         do {
-            _ = try await session.writeJSON(item.path + "/archive", ["copy_to_folder_path": "", "note": ""])
+            _ = try await session.writeJSON(
+                item.path + "/archive",
+                ["copy_to_folder_path": "", "note": ""],
+                expectedScope: scope
+            )
             guard session.isCurrentScope(scope) else { return }
-            await persistCurrentBucketSnapshot(scope: scope)
+            if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                await persistCurrentBucketSnapshot(scope: scope, expectedGen: capturedGen, expectedFilter: capturedFilter)
+            }
             await refreshNavigationSilently(scope: scope)
         } catch {
             if session.isCurrentScope(scope) {
-                rows = previousRows
-                total = previousTotal
-                offset = previousOffset
-                nav = previousNav
+                if unreadDelta != 0 {
+                    adjustUnreadCount(accountID: item.accountId, delta: -unreadDelta)
+                }
+                if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope), let originalRow {
+                    if removedFromView {
+                        restoreSingleRow(originalRow)
+                    } else if let idx = rows.firstIndex(where: { $0.id == originalRow.id }) {
+                        rows[idx].state = originalRow.state
+                        rows[idx].inboxActive = originalRow.inboxActive
+                    }
+                }
             }
             throw error
         }
@@ -511,13 +592,15 @@ public final class MailStore {
         guard !ids.isEmpty, isRead != nil || isStarred != nil else {
             return BatchOperationSummary(succeededCount: 0, failedCount: 0, firstError: nil)
         }
-        guard let scope = session.currentScope else { throw APIError.sessionExpired(reason: "missing", message: "请先登录。") }
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
 
+        let capturedGen = loadGeneration
+        let capturedFilter = filter
         let targetIDs = Array(ids)
         let snapshots = Dictionary(uniqueKeysWithValues: rows.filter { ids.contains($0.id) }.map { ($0.id, $0) })
-        let previousNav = nav
 
-        // Optimistic update.
         var updatedRows: [MailItem] = []
         updatedRows.reserveCapacity(rows.count)
         for var row in rows {
@@ -529,8 +612,8 @@ public final class MailStore {
                 if let isStarred {
                     row.isStarred = isStarred
                 }
-                let removeStar = filter.box == .starred && isStarred == false
-                let removeUnread = filter.unreadOnly && isRead == true
+                let removeStar = capturedFilter.box == .starred && isStarred == false
+                let removeUnread = capturedFilter.unreadOnly && isRead == true
                 if removeStar || removeUnread {
                     continue
                 }
@@ -547,16 +630,17 @@ public final class MailStore {
         if let isStarred { payload["is_starred"] = isStarred }
 
         do {
-            let data = try await session.writeJSON("/api/messages/batch-flags", payload)
+            let data = try await session.writeJSON("/api/messages/batch-flags", payload, expectedScope: scope)
             guard session.isCurrentScope(scope) else {
                 return BatchOperationSummary(succeededCount: 0, failedCount: 0, firstError: nil)
             }
             let res = try SessionCoordinator.makeDecoder().decode(BatchFlagsResponse.self, from: data)
-            if !res.failed.isEmpty {
-                let failedIDs = Set(res.failed.map(\.id))
-                rollbackSpecificRows(failedIDs: failedIDs, snapshots: snapshots)
+            if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                if !res.failed.isEmpty {
+                    rollbackSpecificRows(failedIDs: Set(res.failed.map(\.id)), snapshots: snapshots)
+                }
+                await persistCurrentBucketSnapshot(scope: scope, expectedGen: capturedGen, expectedFilter: capturedFilter)
             }
-            await persistCurrentBucketSnapshot(scope: scope)
             await refreshNavigationSilently(scope: scope)
             return BatchOperationSummary(
                 succeededCount: res.updated.count,
@@ -565,8 +649,10 @@ public final class MailStore {
             )
         } catch {
             if session.isCurrentScope(scope) {
-                rollbackSpecificRows(failedIDs: ids, snapshots: snapshots)
-                nav = previousNav
+                if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                    rollbackSpecificRows(failedIDs: ids, snapshots: snapshots)
+                }
+                await refreshNavigationSilently(scope: scope)
             }
             throw error
         }
@@ -577,20 +663,23 @@ public final class MailStore {
         guard !archivableIDs.isEmpty else {
             return BatchOperationSummary(succeededCount: 0, failedCount: 0, firstError: nil)
         }
-        guard let scope = session.currentScope else { throw APIError.sessionExpired(reason: "missing", message: "请先登录。") }
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
 
+        let capturedGen = loadGeneration
+        let capturedFilter = filter
         let targetSet = Set(archivableIDs)
         let snapshots = Dictionary(uniqueKeysWithValues: rows.filter { targetSet.contains($0.id) }.map { ($0.id, $0) })
-        let previousNav = nav
 
         var updatedRows: [MailItem] = []
         updatedRows.reserveCapacity(rows.count)
         for var row in rows {
             if targetSet.contains(row.id) {
-                if !row.isRead && filter.box == .inbox {
+                if !row.isRead && capturedFilter.box == .inbox {
                     adjustUnreadCount(accountID: row.accountId, delta: -1)
                 }
-                if filter.box == .inbox {
+                if capturedFilter.box == .inbox {
                     continue
                 }
                 row.state = "ARCHIVE_REQUESTED"
@@ -606,16 +695,19 @@ public final class MailStore {
         do {
             let data = try await session.writeJSON(
                 "/api/messages/batch-archive",
-                ["message_ids": archivableIDs, "copy_to_folder_path": "", "note": ""]
+                ["message_ids": archivableIDs, "copy_to_folder_path": "", "note": ""],
+                expectedScope: scope
             )
             guard session.isCurrentScope(scope) else {
                 return BatchOperationSummary(succeededCount: 0, failedCount: 0, firstError: nil)
             }
             let res = try SessionCoordinator.makeDecoder().decode(BatchArchiveResponse.self, from: data)
-            if !res.failed.isEmpty {
-                rollbackSpecificRows(failedIDs: Set(res.failed.map(\.id)), snapshots: snapshots)
+            if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                if !res.failed.isEmpty {
+                    rollbackSpecificRows(failedIDs: Set(res.failed.map(\.id)), snapshots: snapshots)
+                }
+                await persistCurrentBucketSnapshot(scope: scope, expectedGen: capturedGen, expectedFilter: capturedFilter)
             }
-            await persistCurrentBucketSnapshot(scope: scope)
             await refreshNavigationSilently(scope: scope)
             return BatchOperationSummary(
                 succeededCount: res.archived.count,
@@ -624,33 +716,52 @@ public final class MailStore {
             )
         } catch {
             if session.isCurrentScope(scope) {
-                rollbackSpecificRows(failedIDs: targetSet, snapshots: snapshots)
-                nav = previousNav
+                if isSameView(gen: capturedGen, filter: capturedFilter, scope: scope) {
+                    rollbackSpecificRows(failedIDs: targetSet, snapshots: snapshots)
+                }
+                await refreshNavigationSilently(scope: scope)
             }
             throw error
         }
     }
 
     public func deleteDraft(_ draft: MailDraftSummary) async throws {
-        _ = try await session.request("/api/drafts/" + mailSegment(draft.id), method: "DELETE")
-        drafts.removeAll { $0.id == draft.id }
-        total = drafts.count
-        if let scope = session.currentScope {
-            await refreshNavigationSilently(scope: scope)
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
         }
+        _ = try await session.request("/api/drafts/" + mailSegment(draft.id), method: "DELETE", expectedScope: scope)
+        guard session.isCurrentScope(scope) else { return }
+        drafts.removeAll { $0.id == draft.id }
+        if filter.box == .drafts {
+            total = drafts.count
+        }
+        await refreshNavigationSilently(scope: scope)
     }
 
     public func createFolder(path: String) async throws {
-        _ = try await session.writeJSON("/api/folders", ["path": path.trimmingCharacters(in: .whitespacesAndNewlines)])
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
+        _ = try await session.writeJSON(
+            "/api/folders",
+            ["path": path.trimmingCharacters(in: .whitespacesAndNewlines)],
+            expectedScope: scope
+        )
+        guard session.isCurrentScope(scope) else { return }
         await refresh(debounce: false)
     }
 
     public func renameFolder(id: String, oldPath: String, newPath: String) async throws {
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
         _ = try await session.writeJSON(
             "/api/folders/" + mailSegment(id),
             ["path": newPath.trimmingCharacters(in: .whitespacesAndNewlines)],
-            method: "PATCH"
+            method: "PATCH",
+            expectedScope: scope
         )
+        guard session.isCurrentScope(scope) else { return }
         if case .folder(let selected) = filter.box,
            selected == oldPath || selected.hasPrefix(oldPath + "/") {
             filter.box = .inbox
@@ -659,7 +770,11 @@ public final class MailStore {
     }
 
     public func deleteFolder(id: String, path: String) async throws {
-        _ = try await session.request("/api/folders/" + mailSegment(id), method: "DELETE")
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
+        _ = try await session.request("/api/folders/" + mailSegment(id), method: "DELETE", expectedScope: scope)
+        guard session.isCurrentScope(scope) else { return }
         if case .folder(let selected) = filter.box,
            selected == path || selected.hasPrefix(path + "/") {
             filter.box = .inbox
@@ -668,10 +783,24 @@ public final class MailStore {
     }
 
     public func syncAccount(id: String) async throws {
-        _ = try await session.writeJSON("/api/accounts/" + mailSegment(id) + "/sync", [:])
+        guard let scope = session.currentScope else {
+            throw APIError.sessionExpired(reason: "missing", message: "请先登录。")
+        }
+        _ = try await session.writeJSON("/api/accounts/" + mailSegment(id) + "/sync", [:], expectedScope: scope)
     }
 
     // MARK: - Helpers
+
+    private func restoreSingleRow(_ original: MailItem) {
+        if let idx = rows.firstIndex(where: { $0.id == original.id }) {
+            rows[idx] = original
+        } else {
+            rows.insert(original, at: 0)
+            total += 1
+            offset += 1
+            rows.sort { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+        }
+    }
 
     private func rollbackSpecificRows(failedIDs: Set<String>, snapshots: [String: MailItem]) {
         for id in failedIDs {
@@ -711,11 +840,14 @@ public final class MailStore {
         nav = currentNav
     }
 
-    private func persistCurrentBucketSnapshot(scope: SessionScope) async {
-        guard filter.isCacheable, loadedFilter == filter, session.isCurrentScope(scope) else { return }
+    private func persistCurrentBucketSnapshot(scope: SessionScope, expectedGen: UInt64, expectedFilter: MailFilter) async {
+        guard expectedFilter.isCacheable,
+              isSameView(gen: expectedGen, filter: expectedFilter, scope: scope) else {
+            return
+        }
         let workIDs = nav?.workAccountIDs ?? []
         await session.cacheStore.saveBucket(
-            filter: filter,
+            filter: expectedFilter,
             rows: rows,
             total: total,
             workAccountIDs: workIDs,
@@ -725,7 +857,7 @@ public final class MailStore {
     }
 
     private func refreshNavigationSilently(scope: SessionScope) async {
-        guard let (tree, navScope) = try? await session.getWithScope(MailNavigation.self, "/api/nav/tree"),
+        guard let (tree, navScope) = try? await session.getWithScope(MailNavigation.self, "/api/nav/tree", expectedScope: scope),
               session.isCurrentScope(navScope), navScope == scope else {
             return
         }

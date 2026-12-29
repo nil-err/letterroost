@@ -112,19 +112,23 @@ public struct iOSRootView: View {
         }
         .sheet(isPresented: $showMailboxes) {
             MailboxesSheet(store: store)
+                .lrSecurityOverlay()
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(store: store, preferences: preferences) {
                 showFullWeb = true
             }
+            .lrSecurityOverlay()
         }
         .sheet(isPresented: $showFullWeb, onDismiss: { Task { await store.refresh() } }) {
             FullWebView(session: store.session)
+                .lrSecurityOverlay()
         }
         .sheet(item: $composeSeed, onDismiss: { Task { await store.refresh() } }) { seed in
             ComposerView(session: store.session, seed: seed) {
                 Task { await store.refresh() }
             }
+            .lrSecurityOverlay()
         }
         .confirmationDialog("选择发件邮箱", isPresented: $pickSenderForCompose, titleVisibility: .visible) {
             ForEach(store.nav?.accounts ?? []) { acc in

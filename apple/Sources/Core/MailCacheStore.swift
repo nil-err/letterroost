@@ -36,6 +36,8 @@ public actor MailCacheStore {
 
     private let rootURL: URL
     private let fileManager = FileManager.default
+    private var revokedSessionIDs = Set<String>()
+    private var revokedMaxGenByPartition: [String: UInt64] = [:]
 
     public init(baseDirectory: URL? = nil) {
         if let baseDirectory {
@@ -45,6 +47,21 @@ public actor MailCacheStore {
                 ?? FileManager.default.temporaryDirectory
             self.rootURL = caches.appendingPathComponent("LetterRoostCache", isDirectory: true)
         }
+    }
+
+    private func partitionKey(origin: String, subjectId: String) -> String {
+        "\(origin)|\(subjectId.lowercased())"
+    }
+
+    private func isRevoked(_ scope: SessionScope) -> Bool {
+        if revokedSessionIDs.contains(scope.sessionId) {
+            return true
+        }
+        let key = partitionKey(origin: scope.origin, subjectId: scope.subjectId)
+        if let maxGen = revokedMaxGenByPartition[key], scope.sessionGen <= maxGen {
+            return true
+        }
+        return false
     }
 
     private func partitionDirectory(origin: String, subjectId: String) -> URL {
@@ -107,6 +124,7 @@ public actor MailCacheStore {
     // MARK: - Navigation Tree
 
     public func saveNavigation(_ nav: MailNavigation, scope: SessionScope, now: Date = Date()) {
+        guard !isRevoked(scope) else { return }
         let dir = partitionDirectory(origin: scope.origin, subjectId: scope.subjectId)
         let url = dir.appendingPathComponent("nav.json", isDirectory: false)
         let envelope = CacheEnvelope(
@@ -121,6 +139,7 @@ public actor MailCacheStore {
     }
 
     public func loadNavigation(scope: SessionScope) -> MailNavigation? {
+        guard !isRevoked(scope) else { return nil }
         let url = partitionDirectory(origin: scope.origin, subjectId: scope.subjectId)
             .appendingPathComponent("nav.json", isDirectory: false)
         return readVerifiedEnvelope(MailNavigation.self, from: url, scope: scope)?.payload
@@ -136,7 +155,7 @@ public actor MailCacheStore {
         scope: SessionScope,
         now: Date = Date()
     ) {
-        guard filter.isCacheable else { return }
+        guard filter.isCacheable, !isRevoked(scope) else { return }
         let sanitized = rows
             .prefix(Self.maxRowsPerBucket)
             .map { $0.redactedForCache(workAccountIDs: workAccountIDs) }
@@ -156,7 +175,7 @@ public actor MailCacheStore {
     }
 
     public func loadBucket(filter: MailFilter, scope: SessionScope, now: Date = Date()) -> CachedBucketPayload? {
-        guard filter.isCacheable else { return nil }
+        guard filter.isCacheable, !isRevoked(scope) else { return nil }
         let dir = bucketsDirectory(origin: scope.origin, subjectId: scope.subjectId)
         let fileURL = dir.appendingPathComponent("\(filter.cacheBucketKey).json", isDirectory: false)
         guard let envelope = readVerifiedEnvelope(CachedBucketPayload.self, from: fileURL, scope: scope) else {
@@ -223,6 +242,13 @@ public actor MailCacheStore {
     }
 
     // MARK: - Maintenance & Cleanup
+
+    public func revoke(scope: SessionScope) {
+        revokedSessionIDs.insert(scope.sessionId)
+        let key = partitionKey(origin: scope.origin, subjectId: scope.subjectId)
+        revokedMaxGenByPartition[key] = max(revokedMaxGenByPartition[key] ?? 0, scope.sessionGen)
+        clearPartition(origin: scope.origin, subjectId: scope.subjectId)
+    }
 
     public func clearPartition(origin: String, subjectId: String) {
         let dir = partitionDirectory(origin: origin, subjectId: subjectId)

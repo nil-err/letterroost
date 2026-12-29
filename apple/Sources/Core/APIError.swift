@@ -72,6 +72,14 @@ public enum APIError: Error, Equatable, Sendable, LocalizedError {
         }
     }
 
+    private static let terminalSessionCodes: Set<String> = [
+        "session_expired",
+        "session_invalid",
+        "session_required",
+        "native_session_invalid",
+        "revoked"
+    ]
+
     public static func fromHTTP(
         status: Int,
         data: Data,
@@ -90,10 +98,17 @@ public enum APIError: Error, Equatable, Sendable, LocalizedError {
             if code == "totp_invalid" {
                 return .totpInvalid(message: message)
             }
+            // P1-3 fix: Recognize explicit terminal session expiry/revocation codes BEFORE
+            // `isAuthChallengeEndpoint` fallback so `/api/auth/reauth` returning `401 session_expired`
+            // triggers session invalidation rather than a bogus "wrong password" error.
+            if terminalSessionCodes.contains(code) {
+                let reason = parsed.reason ?? (code == "revoked" ? "revoked" : "expired")
+                return .sessionExpired(reason: reason, message: "登录已失效，请重新登录。")
+            }
             if code == "invalid_credentials" || code == "invalid_password" || isAuthChallengeEndpoint {
                 return .invalidCredentials(message: message)
             }
-            let reason = parsed.reason ?? (code == "revoked" ? "revoked" : "expired")
+            let reason = parsed.reason ?? "expired"
             return .sessionExpired(reason: reason, message: "登录已失效，请重新登录。")
 
         case 403:

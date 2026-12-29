@@ -15,6 +15,7 @@ public struct MacRootView: View {
     let composeWindows: ComposeWindowManager
 
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.lrSecurityOverlayState) private var securityOverlay
     @State private var selectedIDs = Set<String>()
     @State private var showQuickSwitcher = false
     @State private var showFullWeb = false
@@ -92,9 +93,11 @@ public struct MacRootView: View {
         .toolbar { macToolbar }
         .sheet(isPresented: $showQuickSwitcher) {
             MacQuickSwitcherSheet(store: store)
+                .lrSecurityOverlay()
         }
         .sheet(isPresented: $showFullWeb, onDismiss: { Task { await store.refresh() } }) {
             FullWebView(session: store.session)
+                .lrSecurityOverlay()
         }
         .confirmationDialog(
             "归档并移出线上收件箱？",
@@ -293,13 +296,14 @@ public struct MacRootView: View {
         if store.filter.box == .drafts, let draft = singleSelectedDraft {
             if draft.hasRichHTML {
                 RichDraftPreviewView(
-                    store: store,
+                    session: store.session,
                     draftSummary: draft,
                     onConvertToPlainText: { seed in
                         openComposeWindow(seed)
                     },
                     onOpenFullWeb: { showFullWeb = true }
                 )
+                .id(draft.id)
             } else {
                 VStack(spacing: DesignTokens.Spacing.lg) {
                     Image(systemName: "doc.text.fill")
@@ -576,7 +580,7 @@ public struct MacRootView: View {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             guard flags.subtracting([.shift, .capsLock]).isEmpty else { return event }
-            guard !showQuickSwitcher, !showFullWeb else { return event }
+            guard !showQuickSwitcher, !showFullWeb, securityOverlay?.isBiometricLocked != true else { return event }
             if let responder = NSApp.keyWindow?.firstResponder,
                responder is NSTextView || responder is NSTextField {
                 return event

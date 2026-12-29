@@ -2,30 +2,29 @@ import QuickLook
 import SwiftUI
 
 /// Native QuickLook attachment strip (iOS & macOS).
-/// Downloads attachments into sandboxed `QuickLookTempStore` (`0600`) on demand and cleans up
-/// synchronously on `.onDisappear`, message switch, logout, or 401 expiry.
+/// P1-6 fix: Delegates lifecycle to generation-guarded `QuickLookSessionController` so leaving
+/// the reader or switching messages immediately bumps generation, cancels all in-flight downloads,
+/// rotates `viewerSessionID`, and deletes the temp directory so late responses can NEVER recreate it.
 @MainActor
 public struct AttachmentStripView: View {
     let mail: MailItem
     let showAllAttachments: Bool
     let session: SessionCoordinator
-    let onError: (String) -> Void
+    let onError: @MainActor (String) -> Void
 
-    @State private var viewerSessionID = UUID().uuidString
-    @State private var downloadingIDs = Set<String>()
-    @State private var downloadedURLs: [String: URL] = [:]
-    @State private var previewURL: URL?
+    @State private var controller: QuickLookSessionController
 
     public init(
         mail: MailItem,
         showAllAttachments: Bool,
         session: SessionCoordinator,
-        onError: @escaping (String) -> Void
+        onError: @escaping @MainActor (String) -> Void
     ) {
         self.mail = mail
         self.showAllAttachments = showAllAttachments
         self.session = session
         self.onError = onError
+        _controller = State(initialValue: QuickLookSessionController(store: session.quickLookStore))
     }
 
     private var visibleAttachments: [MailItem.Attachment] {
@@ -36,7 +35,7 @@ public struct AttachmentStripView: View {
     }
 
     private var orderedPreviewURLs: [URL] {
-        visibleAttachments.compactMap { downloadedURLs[$0.id] }
+        visibleAttachments.compactMap { controller.downloadedURLs[$0.id] }
     }
 
     public var body: some View {
@@ -69,21 +68,23 @@ public struct AttachmentStripView: View {
                 }
                 #endif
             }
-            .quickLookPreview($previewURL, in: orderedPreviewURLs)
+            .quickLookPreview($controller.previewURL, in: orderedPreviewURLs)
             .onChange(of: mail.id) { _, _ in
-                cleanupSession()
-                viewerSessionID = UUID().uuidString
+                controller.invalidateAndCleanup()
+            }
+            .onChange(of: session.sessionGen) { _, _ in
+                controller.invalidateAndCleanup()
             }
             .onDisappear {
-                cleanupSession()
+                controller.invalidateAndCleanup()
             }
         }
     }
 
     private func attachmentCard(_ file: MailItem.Attachment) -> some View {
         let icon = iconForAttachment(file)
-        let isDownloading = downloadingIDs.contains(file.id)
-        let isReady = downloadedURLs[file.id] != nil
+        let isDownloading = controller.downloadingIDs.contains(file.id)
+        let isReady = controller.downloadedURLs[file.id] != nil
         let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
 
         return Button {
@@ -128,41 +129,16 @@ public struct AttachmentStripView: View {
     }
 
     private func openAttachment(_ file: MailItem.Attachment) {
-        if let existing = downloadedURLs[file.id], FileManager.default.fileExists(atPath: existing.path) {
-            previewURL = existing
-            return
-        }
-        guard downloadingIDs.insert(file.id).inserted else { return }
-        let currentSessionID = viewerSessionID
-        let currentMailID = mail.id
+        guard let capturedScope = session.currentScope else { return }
         let apiPath = mail.path + "/attachments/" + mailSegment(file.id)
-
-        Task {
-            defer { downloadingIDs.remove(file.id) }
-            do {
-                let data = try await session.request(apiPath)
-                guard viewerSessionID == currentSessionID, mail.id == currentMailID else { return }
-                let localURL = try session.quickLookStore.writeAttachment(
-                    viewerSessionID: currentSessionID,
-                    attachmentID: file.id,
-                    filename: file.filename.isEmpty ? "attachment.bin" : file.filename,
-                    data: data
-                )
-                downloadedURLs[file.id] = localURL
-                previewURL = localURL
-            } catch let apiError as APIError where apiError == .cancelled {
-                return
-            } catch {
-                onError("无法预览附件：\(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func cleanupSession() {
-        previewURL = nil
-        downloadedURLs.removeAll()
-        downloadingIDs.removeAll()
-        session.quickLookStore.cleanupViewerSession(viewerSessionID)
+        controller.openOrDownload(
+            attachmentID: file.id,
+            filename: file.filename,
+            fetcher: { [session] in
+                try await session.request(apiPath, expectedScope: capturedScope)
+            },
+            onError: onError
+        )
     }
 
     private func iconForAttachment(_ file: MailItem.Attachment) -> (symbol: String, color: Color) {

@@ -16,6 +16,7 @@ public struct SettingsView: View {
     @State private var confirmLogout = false
     @State private var notice: String?
     @State private var showFullWebSheet = false
+    @State private var reauthHostID = "settings-\(UUID().uuidString)"
 
     public init(store: MailStore, preferences: AppPreferences, onOpenFullWeb: (() -> Void)? = nil) {
         self.store = store
@@ -48,7 +49,9 @@ public struct SettingsView: View {
             .task { await refreshStorageStats() }
             .sheet(isPresented: $showFullWebSheet, onDismiss: { Task { await store.refresh() } }) {
                 FullWebView(session: store.session)
+                    .lrSecurityOverlay()
             }
+            .lrReauthPresenter(session: store.session, preferences: preferences, hostID: reauthHostID)
             .confirmationDialog("清空本地缓存与联系人索引？", isPresented: $confirmClearCache, titleVisibility: .visible) {
                 Button("立即清空", role: .destructive) {
                     Task {

@@ -54,6 +54,13 @@ public enum PrivacyMaskEvaluator: Sendable {
 
 /// Pure, unit-testable biometric app-lock timing rules.
 public enum AppLockEvaluator: Sendable {
+    public static func shouldRequireColdStartLock(
+        biometricLockEnabled: Bool,
+        isAuthenticated: Bool
+    ) -> Bool {
+        biometricLockEnabled && isAuthenticated
+    }
+
     public static func shouldRequireUnlock(
         biometricLockEnabled: Bool,
         isAuthenticated: Bool,
@@ -69,6 +76,82 @@ public enum AppLockEvaluator: Sendable {
             return true
         }
         return elapsed >= timeout.seconds
+    }
+}
+
+/// Shared security overlay state mirrored across ALL app windows and modal sheets (P1-5).
+@MainActor
+@Observable
+public final class AppSecurityOverlayState {
+    public var isBiometricLocked: Bool
+    public var biometricUnlockError: String?
+    public var isPrivacyMaskActive: Bool = false
+    public var backgroundedAt: Date?
+
+    public init(biometricLockEnabled: Bool, isAuthenticated: Bool) {
+        self.isBiometricLocked = AppLockEvaluator.shouldRequireColdStartLock(
+            biometricLockEnabled: biometricLockEnabled,
+            isAuthenticated: isAuthenticated
+        )
+    }
+
+    public func handleAuthenticationChange(isAuthenticated: Bool) {
+        if !isAuthenticated {
+            isBiometricLocked = false
+            biometricUnlockError = nil
+            isPrivacyMaskActive = false
+            backgroundedAt = nil
+        }
+    }
+
+    public func updateIOSPhase(_ phase: PrivacyMaskEvaluator.Phase, preferences: AppPreferences, isAuthenticated: Bool, now: Date = Date()) -> Bool {
+        isPrivacyMaskActive = isAuthenticated && PrivacyMaskEvaluator.shouldObscureIOS(
+            privacyMaskEnabled: preferences.privacyMaskEnabled,
+            scenePhase: phase
+        )
+        switch phase {
+        case .background:
+            if isAuthenticated {
+                backgroundedAt = now
+            }
+            return false
+        case .active:
+            return evaluateResumeLock(preferences: preferences, isAuthenticated: isAuthenticated, now: now)
+        case .inactive:
+            // CRITICAL: NEVER trigger privacy mask or lock on `.inactive`.
+            return false
+        }
+    }
+
+    public func updateMacHidden(_ hidden: Bool, preferences: AppPreferences, isAuthenticated: Bool, now: Date = Date()) -> Bool {
+        isPrivacyMaskActive = isAuthenticated && PrivacyMaskEvaluator.shouldObscureMacOS(
+            privacyMaskEnabled: preferences.privacyMaskEnabled,
+            isApplicationHidden: hidden
+        )
+        if hidden {
+            if isAuthenticated {
+                backgroundedAt = now
+            }
+            return false
+        }
+        return evaluateResumeLock(preferences: preferences, isAuthenticated: isAuthenticated, now: now)
+    }
+
+    public func evaluateResumeLock(preferences: AppPreferences, isAuthenticated: Bool, now: Date = Date()) -> Bool {
+        guard isAuthenticated else { return false }
+        let needsLock = AppLockEvaluator.shouldRequireUnlock(
+            biometricLockEnabled: preferences.biometricLockEnabled,
+            isAuthenticated: isAuthenticated,
+            timeout: preferences.biometricLockTimeout,
+            backgroundedAt: backgroundedAt,
+            now: now
+        )
+        backgroundedAt = nil
+        if needsLock {
+            isBiometricLocked = true
+            return true
+        }
+        return isBiometricLocked
     }
 }
 
