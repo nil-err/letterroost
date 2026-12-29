@@ -1,0 +1,475 @@
+openapi: 3.1.0
+info:
+  title: LetterRoost interactive API
+  version: 1.0.0
+  description: |
+    An Authorization header takes precedence over cookies. PATs cannot authorize
+    interactive endpoints. Browser writes require same-origin requests. Supplying
+    an explicit cross-site Origin or Fetch Metadata is forbidden for native calls.
+    Login does not grant reauthentication. Reauthenticate the same session to manage
+    factors, other devices, accounts, webhooks or MCP tokens.
+security:
+  - web: []
+  - native: []
+paths:
+  /api/auth/login:
+    post:
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Login'}
+      responses:
+        '200':
+          description: Sets an HttpOnly SameSite=Lax cookie with 7 days idle and 14 days absolute lifetime.
+          headers:
+            Set-Cookie: {schema: {type: string}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Profile'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/mobile/authorize:
+    get:
+      operationId: authorizeLegacyMobile
+      description: Legacy PKCE authorization. Issues a single-use, origin-bound grant valid for at most one minute.
+      security: [{web: []}, {}]
+      parameters:
+        - {name: state, in: query, required: true, schema: {type: string, minLength: 16, maxLength: 256}}
+        - {name: code_challenge, in: query, required: true, schema: {type: string, minLength: 43, maxLength: 43}}
+      responses:
+        '200':
+          description: Browser login page
+          content:
+            text/html:
+              schema: {type: string}
+        '302':
+          description: Redirect to letterroost-ios://oauth/callback with code and state.
+          headers:
+            Location: {schema: {type: string, format: uri}}
+        default: {$ref: '#/components/responses/Error'}
+  /api/mobile/exchange:
+    post:
+      operationId: exchangeLegacyMobile
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, code_verifier]
+              properties:
+                code: {type: string}
+                code_verifier: {type: string, minLength: 43, maxLength: 128}
+      responses:
+        '200':
+          description: Independent iOS web session bounded by the parent deadline.
+          headers:
+            Set-Cookie: {schema: {type: string}}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authenticated]
+                properties:
+                  authenticated: {const: true}
+        default: {$ref: '#/components/responses/Error'}
+  /api/mobile/auth/login:
+    post:
+      operationId: nativeLogin
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/Login'}
+                - {required: [platform]}
+      responses:
+        '200': {$ref: '#/components/responses/Native'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/mobile/auth/refresh:
+    post:
+      operationId: rotateNativeToken
+      description: Atomically replaces the current bearer without extending the original 90-day deadline.
+      security: [{native: []}]
+      responses:
+        '200': {$ref: '#/components/responses/Native'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/mobile/auth/logout:
+    post:
+      operationId: nativeLogout
+      security: [{native: []}]
+      responses:
+        '200': {$ref: '#/components/responses/Revoked'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/logout:
+    post:
+      operationId: logout
+      responses:
+        '200': {$ref: '#/components/responses/Revoked'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/me:
+    get:
+      operationId: getProfile
+      responses:
+        '200':
+          description: Current interactive identity
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Profile'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/reauth:
+    post:
+      operationId: reauthenticate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: {type: string, format: password}
+      responses:
+        '200':
+          description: Opens the sensitive operation window. Legacy signed cookies are replaced.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reauthed, reauth_window_seconds, reauth_expires_at]
+                properties:
+                  reauthed: {const: true}
+                  reauth_window_seconds: {const: 600}
+                  reauth_expires_at: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/sessions:
+    get:
+      operationId: listActiveSessions
+      responses:
+        '200':
+          description: Active devices. Older stateless cookies are invisible until upgraded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items: {$ref: '#/components/schemas/Session'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/sessions/{id}:
+    delete:
+      operationId: revokeSession
+      description: Revoking another device requires reauthentication.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/Revoked'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/sessions/revoke-all:
+    post:
+      operationId: revokeAllSessions
+      description: Requires reauthentication. Invalidates every interactive session including legacy cookies.
+      responses:
+        '200': {$ref: '#/components/responses/Revoked'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/totp:
+    get:
+      operationId: getTotp
+      responses:
+        '200':
+          description: Factor status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, confirmed_at, remaining_recovery_codes]
+                properties:
+                  enabled: {type: boolean}
+                  confirmed_at: {type: [string, 'null'], format: date-time}
+                  remaining_recovery_codes: {type: integer}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/totp/start:
+    post:
+      operationId: startTotp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                old_code: {type: string, description: Required when already enabled.}
+      responses:
+        '200':
+          description: Five-minute enrollment bound to this session. Render the QR code locally.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enrollment_id, secret_base32, otpauth_uri, expires_at]
+                properties:
+                  enrollment_id: {type: string}
+                  secret_base32: {type: string}
+                  otpauth_uri: {type: string, format: uri}
+                  expires_at: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/totp/confirm:
+    post:
+      operationId: confirmTotp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrollment_id, totp_code]
+              properties:
+                enrollment_id: {type: string}
+                totp_code: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/Recovery'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/totp/recovery-codes:
+    post:
+      operationId: replaceRecoveryCodes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [totp_code]
+              properties:
+                totp_code: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/Recovery'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/auth/totp/disable:
+    post:
+      operationId: disableTotp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              oneOf: [{required: [totp_code]}, {required: [recovery_code]}]
+              properties:
+                totp_code: {type: string}
+                recovery_code: {type: string}
+      responses:
+        '200':
+          description: Other devices and outstanding recovery codes have been revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled]
+                properties:
+                  enabled: {const: false}
+        default: {$ref: '#/components/responses/Error'}
+  /api/messages:
+    get:
+      operationId: listMessages
+      parameters:
+        - {name: unread_only, in: query, description: '1 or true filters both items and total.', schema: {type: string}}
+        - {name: view, in: query, schema: {type: string, enum: [inbox, all, sent, starred, legacy_temp]}}
+        - {name: account_id, in: query, schema: {type: string}}
+        - {name: folder, in: query, schema: {type: string}}
+        - {name: has_attachment, in: query, schema: {type: string}}
+        - {name: q, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: Matching messages and total before pagination
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, account_id, subject, is_read, is_starred, date_utc]
+                      properties:
+                        id: {type: string}
+                        account_id: {type: string}
+                        subject: {type: string}
+                        date_utc: {type: string, format: date-time}
+                        is_read: {type: boolean}
+                        is_starred: {type: boolean}
+                        has_attachments: {type: boolean}
+                        snippet: {type: string}
+                  total: {type: integer}
+                  limit: {type: integer}
+                  offset: {type: integer}
+        default: {$ref: '#/components/responses/Error'}
+  /api/messages/batch-flags:
+    post:
+      operationId: batchFlags
+      description: |
+        Browser requests require Origin. Up to 200 unique nonblank IDs after trimming.
+        Read and star changes commit together. Collect manages verified copies separately
+        and may already have committed if a later flag update fails.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [message_ids]
+              anyOf: [{required: [is_read]}, {required: [is_starred]}, {required: [collect]}]
+              properties:
+                message_ids: {type: array, minItems: 1, items: {type: string}}
+                is_read: {type: boolean}
+                is_starred: {type: boolean}
+                collect: {type: boolean}
+      responses:
+        '200':
+          description: Per-message results
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated, failed]
+                properties:
+                  updated: {type: array, items: {type: string}}
+                  failed:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, error]
+                      properties:
+                        id: {type: string}
+                        error: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    web: {type: apiKey, in: cookie, name: mailhub_session}
+    native: {type: http, scheme: bearer, bearerFormat: lr_app_}
+  schemas:
+    Login:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username: {type: string}
+        password: {type: string, format: password}
+        totp_code: {type: string}
+        recovery_code: {type: string}
+        platform: {type: string, enum: [ios, macos]}
+        device_label: {type: string, description: Up to 120 UTF-8 bytes after trimming.}
+    Profile:
+      type: object
+      required: [authenticated, username, user, session_id, session_kind, platform, device_label, expires_at, absolute_expires_at, reauth_expires_at, totp_enabled, recovery_code_used, remaining_recovery_codes]
+      properties:
+        authenticated: {const: true}
+        username: {type: string}
+        user:
+          type: object
+          required: [id, username]
+          properties:
+            id: {type: string}
+            username: {type: string}
+        session_id: {type: string}
+        session_kind: {enum: [web, mobile, native]}
+        platform: {enum: [web, ios, macos]}
+        device_label: {type: string}
+        expires_at: {type: string, format: date-time}
+        absolute_expires_at: {type: string, format: date-time}
+        reauth_expires_at: {type: [string, 'null'], format: date-time}
+        totp_enabled: {type: boolean}
+        recovery_code_used: {type: boolean}
+        remaining_recovery_codes: {type: integer}
+    Session:
+      type: object
+      required: [id, session_kind, platform, device_label, created_at, last_seen_at, expires_at, absolute_expires_at, is_current]
+      properties:
+        id: {type: string}
+        session_kind: {enum: [web, mobile]}
+        platform: {enum: [web, ios, macos]}
+        device_label: {type: string}
+        created_at: {type: string, format: date-time}
+        last_seen_at: {type: [string, 'null'], format: date-time}
+        expires_at: {type: string, format: date-time}
+        absolute_expires_at: {type: string, format: date-time}
+        is_current: {type: boolean}
+    Error:
+      type: object
+      required: [code, error, message, details]
+      properties:
+        code: {type: string, description: 'Use invalid_credentials, totp_required, totp_invalid, session_required, session_expired, reauth_required or rate_limited to distinguish challenges from expiry.'}
+        error: {type: string}
+        message: {type: string}
+        totp_required: {type: boolean}
+        details:
+          type: object
+          properties:
+            reauth_window_seconds: {const: 600}
+  responses:
+    Error:
+      description: '400 invalid input, 401 challenge or invalid session, 403 forbidden or reauthentication, 404 missing, 429 rate limit, 5xx service error.'
+      headers:
+        Vary: {schema: {type: string}}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+        application/problem+json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Error'}
+              - type: object
+                required: [type, title, status, detail, request_id]
+                properties:
+                  type: {type: string, format: uri}
+                  title: {type: string}
+                  status: {type: integer}
+                  detail: {type: string}
+                  request_id: {type: string}
+    Revoked:
+      description: Session revoked
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [revoked]
+            properties:
+              revoked: {const: true}
+    Native:
+      description: Native bearer with a 30-day idle lifetime. No cookie is issued.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Profile'}
+              - type: object
+                required: [token]
+                properties:
+                  token: {type: string, pattern: '^lr_app_[A-Za-z0-9_-]{43}$'}
+                  session_kind: {const: native}
+    Recovery:
+      description: One-time display. All previous codes are invalidated.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [enabled, recovery_codes]
+            properties:
+              enabled: {const: true}
+              recovery_codes:
+                type: array
+                minItems: 8
+                maxItems: 8
+                items: {type: string, pattern: '^[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}$'}

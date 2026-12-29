@@ -773,6 +773,9 @@ func buildSearchWhere(f SearchFilter) (string, []any) {
 	} else if f.ExcludeLegacyTemp {
 		clauses = append(clauses, `m.archive_rel_path NOT LIKE 'archive/_legacy_temp/%'`)
 	}
+	if f.UnreadOnly {
+		clauses = append(clauses, `m.is_read = 0`)
+	}
 	if f.HasAttachment {
 		clauses = append(clauses, `EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)`)
 	}

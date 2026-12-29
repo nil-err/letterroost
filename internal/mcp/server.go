@@ -220,7 +220,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="mailhub-mcp"`)
 		writeHTTPJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": "unauthorized: valid Bearer Scoped PAT (mh_pat_...) required",
+			"error": "unauthorized: valid Bearer Scoped PAT (lr_pat_... or mh_pat_...) required",
 		})
 		return
 	}
@@ -249,7 +249,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update PAT last_used_at timestamp (best effort).
-	_ = db.TouchMCPTokenLastUsed(r.Context(), s.store.DB(), tc.Token.ID, s.now().UTC())
+	s.touchPAT(r, tc.Token)
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 2<<20+1))
 	if err != nil {
@@ -333,14 +333,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// AuthenticatePAT verifies a Bearer Scoped PAT ("mh_pat_...") in constant time,
+func (s *Server) touchPAT(r *http.Request, tok *db.MCPToken) {
+	now := s.now().UTC()
+	if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= time.Minute {
+		_ = db.TouchMCPTokenLastUsed(r.Context(), s.store.DB(), tok.ID, now)
+	}
+}
+
+// AuthenticatePAT verifies either generation of Bearer Scoped PAT in constant time,
 // checks active/revoked/expired status, and touches last_used_at on success.
 func (s *Server) AuthenticatePAT(r *http.Request) (*TokenContext, bool) {
 	tc, ok := s.authenticatePAT(r)
 	if !ok {
 		return nil, false
 	}
-	_ = db.TouchMCPTokenLastUsed(r.Context(), s.store.DB(), tc.Token.ID, s.now().UTC())
+	s.touchPAT(r, tc.Token)
 	return tc, true
 }
 

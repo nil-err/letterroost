@@ -326,6 +326,12 @@ func TestP12DualEntryOAuthPrefixAndCookieFreePublicCallback(t *testing.T) {
 		return r
 	}
 
+	reauth := authedReq("POST", tsB.URL+"/api/auth/reauth", `{"password":"pass123!"}`)
+	reauth.Body.Close()
+	if reauth.StatusCode != 200 {
+		t.Fatalf("reauth %d", reauth.StatusCode)
+	}
+	tok = reauth.Cookies()[0].Value
 	rCreate := authedReq(http.MethodPost, tsB.URL+"/api/accounts", `{"name":"Google-Dual","email":"g-p12@example.test","provider_type":"google","auth_type":"oauth2"}`)
 	var accBResp struct {
 		Account accountDTO `json:"account"`

@@ -207,7 +207,16 @@ func (m *SessionManager) Verify(token string) (*SessionClaims, error) {
 
 // SetCookie writes the signed session cookie with HttpOnly, SameSite=Lax, and automatic Secure detection.
 func (m *SessionManager) SetCookie(w http.ResponseWriter, r *http.Request, token string) {
+	if strings.HasPrefix(token, "lr_web_") {
+		m.setCookie(w, r, token, 14*86400)
+		return
+	}
 	m.setCookie(w, r, token, int(m.ttl.Seconds()))
+}
+
+// SetCookieUntil caps a reissued cookie at its original absolute deadline.
+func (m *SessionManager) SetCookieUntil(w http.ResponseWriter, r *http.Request, token string, deadline time.Time) {
+	m.setCookie(w, r, token, max(1, int(deadline.Unix()-m.now().Unix())))
 }
 
 func (m *SessionManager) setCookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -12,10 +13,12 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nil-err/letterroost/internal/auth"
+	"github.com/nil-err/letterroost/internal/db"
 )
 
 const iosMobileCallback = "letterroost-ios://oauth/callback"
@@ -114,7 +117,7 @@ func (s *Server) mobileAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid mobile authorization")
 		return
 	}
-	claims, err := s.sessions.AuthenticateRequest(r)
+	claims, err := s.authenticate(r)
 	if err != nil {
 		s.mobileLogin(w)
 		return
@@ -124,7 +127,7 @@ func (s *Server) mobileAuthorize(w http.ResponseWriter, r *http.Request) {
 	if end := time.Unix(claims.ExpiresAt, 0); end.Before(expires) {
 		expires = end
 	}
-	code := s.mobile.issue(mobileGrant{origin: origin, claims: *claims, challenge: [sha256.Size]byte(digest), expires: expires}, now)
+	code := s.mobile.issue(mobileGrant{origin: origin, claims: claims.SessionClaims, challenge: [sha256.Size]byte(digest), expires: expires}, now)
 	if code == "" {
 		writeError(w, 503, "too many pending authorizations")
 		return
@@ -176,9 +179,36 @@ func (s *Server) mobileExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid or expired code")
 		return
 	}
-	if err := s.sessions.ReissueCookie(w, r, claims); err != nil {
+	s.writes.RLock()
+	defer s.writes.RUnlock()
+	parent := &session{SessionClaims: claims, legacy: !strings.HasPrefix(claims.Nonce, "ses_")}
+	child := &session{kind: "web", platform: "ios", label: "LetterRoost iOS (Legacy)"}
+	child.Epoch = claims.Epoch
+	var raw string
+	if err := s.store.WithTx(r.Context(), func(tx *sql.Tx) error {
+		if e := s.live(tx, parent); e != nil {
+			return e
+		}
+		child.absolute = time.Unix(parent.ExpiresAt, 0).UTC()
+		if !parent.legacy {
+			var end string
+			if e := tx.QueryRow("SELECT absolute_expires_at FROM sessions WHERE id=?", parent.Nonce).Scan(&end); e != nil {
+				return e
+			}
+			var e error
+			child.absolute, e = db.ParseTime(end)
+			if e != nil {
+				return e
+			}
+		}
+		var e error
+		raw, e = s.issue(r, tx, child)
+		return e
+	}); err != nil {
 		writeError(w, 400, "invalid or expired code")
 		return
 	}
+	s.sessions.SetCookieUntil(w, r, raw, child.absolute)
+	s.audit(r, child, "login", "")
 	writeJSON(w, 200, map[string]bool{"authenticated": true})
 }

@@ -254,6 +254,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filter := db.SearchFilter{
+		UnreadOnly:  q.Get("unread_only") == "1" || strings.EqualFold(q.Get("unread_only"), "true"),
 		AccountID:   strings.TrimSpace(q.Get("account_id")),
 		AccountName: strings.TrimSpace(q.Get("account")),
 		From:        strings.TrimSpace(q.Get("from")),

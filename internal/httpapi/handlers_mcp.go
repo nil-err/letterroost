@@ -15,6 +15,7 @@ import (
 )
 
 type mcpTokenDTO struct {
+	LegacyFormat            bool       `json:"legacy_format"`
 	ID                      string     `json:"id"`
 	Name                    string     `json:"name"`
 	TokenPrefix             string     `json:"token_prefix"`
@@ -25,9 +26,9 @@ type mcpTokenDTO struct {
 	RateLimitPerHour        int        `json:"rate_limit_per_hour"`
 	RateLimitPerDay         int        `json:"rate_limit_per_day"`
 	MaxRecipientsPerMessage int        `json:"max_recipients_per_message"`
-	LastUsedAt              *time.Time `json:"last_used_at,omitempty"`
-	ExpiresAt               *time.Time `json:"expires_at,omitempty"`
-	RevokedAt               *time.Time `json:"revoked_at,omitempty"`
+	LastUsedAt              *time.Time `json:"last_used_at"`
+	ExpiresAt               *time.Time `json:"expires_at"`
+	RevokedAt               *time.Time `json:"revoked_at"`
 	CreatedAt               time.Time  `json:"created_at"`
 }
 
@@ -47,7 +48,7 @@ func (s *Server) toMCPTokenDTO(tok *db.MCPToken) mcpTokenDTO {
 	if maxRcpt <= 0 {
 		maxRcpt = mcp.DefaultMaxRecipientsPerMessage
 	}
-	return mcpTokenDTO{
+	return mcpTokenDTO{LegacyFormat: !strings.HasPrefix(prefix, mcp.PATPrefix),
 		ID:                      tok.ID,
 		Name:                    tok.Name,
 		TokenPrefix:             prefix,
@@ -192,6 +193,7 @@ func (s *Server) handleCreateMCPToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.audit(r, current(r), "token_create", "")
 	// Plaintext token is returned ONCE at creation; only its SHA-256 hash is persisted.
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":           s.toMCPTokenDTO(tok),
@@ -213,6 +215,7 @@ func (s *Server) handleDeleteMCPToken(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to delete mcp token")
 			return
 		}
+		s.audit(r, current(r), "token_revoke", "")
 		writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "deleted": true, "id": id})
 		return
 	}
@@ -225,6 +228,7 @@ func (s *Server) handleDeleteMCPToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to revoke mcp token")
 		return
 	}
+	s.audit(r, current(r), "token_revoke", "")
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "deleted": false, "id": id})
 }
 

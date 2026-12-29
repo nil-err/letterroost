@@ -514,4 +514,65 @@ END;
 INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
 `,
 	},
+	{
+		Version: 12,
+		Name:    "stateful_sessions_reauth_recovery_audit",
+		SQL: `
+CREATE TABLE IF NOT EXISTS sessions (
+	id TEXT PRIMARY KEY,
+	session_kind TEXT NOT NULL CHECK (session_kind IN ('web', 'mobile')),
+	token_hash TEXT NOT NULL UNIQUE,
+	token_prefix TEXT NOT NULL DEFAULT '',
+	username TEXT NOT NULL,
+	epoch TEXT NOT NULL DEFAULT '',
+	platform TEXT NOT NULL CHECK (platform IN ('web', 'ios', 'macos')),
+	device_label TEXT NOT NULL DEFAULT '',
+	created_ip TEXT NOT NULL DEFAULT '',
+	user_agent TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	last_seen_at TEXT,
+	expires_at TEXT NOT NULL,
+	absolute_expires_at TEXT NOT NULL,
+	reauthed_at TEXT,
+	revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_active_user
+	ON sessions(username, created_at DESC)
+	WHERE revoked_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sessions_expires
+	ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS totp_recovery_codes (
+	id TEXT PRIMARY KEY,
+	username TEXT NOT NULL,
+	code_hash TEXT NOT NULL UNIQUE,
+	used_at TEXT,
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_totp_recovery_active
+	ON totp_recovery_codes(username)
+	WHERE used_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS auth_audit_logs (
+	id TEXT PRIMARY KEY,
+	occurred_at TEXT NOT NULL,
+	actor_kind TEXT NOT NULL,
+	actor_id TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	event TEXT NOT NULL,
+	target_type TEXT NOT NULL DEFAULT '',
+	target_id TEXT NOT NULL DEFAULT '',
+	outcome TEXT NOT NULL,
+	error_code TEXT NOT NULL DEFAULT '',
+	ip TEXT NOT NULL DEFAULT '',
+	user_agent TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_audit_occurred
+	ON auth_audit_logs(occurred_at DESC);
+`,
+	},
 }
