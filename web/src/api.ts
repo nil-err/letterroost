@@ -3,6 +3,8 @@ import type {
   AccountIdentityDTO,
   AccountTestResponse,
   AuthMe,
+  BatchFlagsRequest,
+  BatchFlagsResponse,
   ComposeContextResponse,
   DraftApprovalResult,
   DraftAttachmentDTO,
@@ -16,9 +18,15 @@ import type {
   NavTreeResponse,
   OAuthProviderReadiness,
   OAuthStartResponse,
+  ReauthResponse,
   RuleDryRunResponse,
   RuleReplayResponse,
   SendResultResponse,
+  SessionDTO,
+  TOTPDisableResponse,
+  TOTPRecoveryResponse,
+  TOTPStartResponse,
+  TOTPStatusResponse,
   TriageRuleDTO,
   WebhookDeliveryDTO,
   WebhookDeliveryListResponse,
@@ -27,22 +35,172 @@ import type {
   WebhookTargetType,
 } from './types'
 
+export interface ApiErrorExtra {
+  code?: string
+  details?: Record<string, unknown>
+  totp_required?: boolean
+  retry_after_seconds?: number
+}
+
 export class ApiError extends Error {
   status: number
+  code: string
+  details?: Record<string, unknown>
   totpRequired?: boolean
   retryAfterSeconds?: number
 
-  constructor(status: number, message: string, extra?: { totp_required?: boolean; retry_after_seconds?: number }) {
+  constructor(status: number, message: string, extra?: ApiErrorExtra) {
     super(message)
+    this.name = 'ApiError'
     this.status = status
+    this.code = extra?.code || ''
+    this.details = extra?.details
     this.totpRequired = extra?.totp_required
     this.retryAfterSeconds = extra?.retry_after_seconds
   }
+
+  get isReauthRequired(): boolean {
+    return this.status === 403 && this.code === 'reauth_required'
+  }
+
+  get isReauthCancelled(): boolean {
+    return this.code === 'reauth_cancelled'
+  }
+
+  get isSessionExpired(): boolean {
+    if (this.status !== 401) return false
+    if (
+      this.code === 'totp_required' ||
+      this.code === 'totp_invalid' ||
+      this.code === 'invalid_credentials'
+    ) {
+      return false
+    }
+    return this.code === 'session_expired' || this.code === 'session_required' || !this.totpRequired
+  }
 }
 
-async function apiFetch<T>(relPath: string, init?: RequestInit): Promise<T> {
+export interface ReauthChallengeInfo {
+  windowSeconds: number
+  message: string
+}
+
+export type ReauthHandler = (info: ReauthChallengeInfo) => Promise<ReauthResponse | null>
+
+let reauthHandler: ReauthHandler | null = null
+let reauthUpdatedListener: ((expiresAt: string | null) => void) | null = null
+let sessionExpiredListener: ((err: ApiError) => void) | null = null
+let inflightReauth: Promise<ReauthResponse | null> | null = null
+
+export function setReauthHandler(handler: ReauthHandler | null): void {
+  reauthHandler = handler
+}
+
+export function setReauthUpdatedListener(listener: ((expiresAt: string | null) => void) | null): void {
+  reauthUpdatedListener = listener
+}
+
+export function setSessionExpiredListener(listener: ((err: ApiError) => void) | null): void {
+  sessionExpiredListener = listener
+}
+
+const KNOWN_CODE_MESSAGES: Record<string, string> = {
+  invalid_credentials: '用户名或密码不正确',
+  totp_required: '请输入 6 位动态验证码或一次性恢复码',
+  totp_invalid: '动态码或恢复码无效、已使用，请等待下一组后重试',
+  session_expired: '当前登录会话已失效，请重新登录',
+  session_required: '请先登录工作台',
+  reauth_required: '此敏感操作需要先验证当前管理员密码（10 分钟内有效）',
+  cross_site_request: '跨站或来源校验未通过，请刷新页面后重试',
+  credential_not_allowed: '当前凭据无权访问此接口',
+  rate_limited: '尝试次数过多，请稍后再试',
+  totp_unavailable: '服务端未启用或暂不可用两步验证',
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function parseRetryAfter(data: Record<string, unknown>, details: Record<string, unknown> | undefined, res: Response): number | undefined {
+  if (typeof details?.retry_after_seconds === 'number' && Number.isFinite(details.retry_after_seconds)) {
+    return Math.max(1, Math.ceil(details.retry_after_seconds))
+  }
+  if (typeof data.retry_after_seconds === 'number' && Number.isFinite(data.retry_after_seconds)) {
+    return Math.max(1, Math.ceil(data.retry_after_seconds))
+  }
+  const header = res.headers?.get?.('Retry-After')
+  if (header) {
+    const parsed = Number(header)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.ceil(parsed)
+    }
+  }
+  return undefined
+}
+
+export function parseApiError(status: number, data: Record<string, unknown>, res: Response): ApiError {
+  const details = asObject(data.details)
+  const rawCode = typeof data.code === 'string' && data.code.trim() ? data.code.trim() : ''
+  const rawError = typeof data.error === 'string' && data.error.trim() ? data.error.trim() : ''
+  const rawMessage = typeof data.message === 'string' && data.message.trim() ? data.message.trim() : ''
+
+  const code = rawCode || (rawError && /^[a-z0-9_]+$/.test(rawError) ? rawError : '')
+  const totpRequired =
+    Boolean(data.totp_required) ||
+    Boolean(details?.totp_required) ||
+    code === 'totp_required' ||
+    code === 'totp_invalid'
+  const retryAfterSeconds = parseRetryAfter(data, details, res)
+
+  let message = KNOWN_CODE_MESSAGES[code] || ''
+  if (!message) {
+    if (rawMessage && rawMessage !== code) {
+      message = rawMessage
+    } else if (rawError && rawError !== code) {
+      message = rawError
+    } else if (rawMessage) {
+      message = rawMessage
+    } else if (rawError) {
+      message = rawError
+    } else {
+      message = `请求失败 (HTTP ${status})`
+    }
+  }
+
+  return new ApiError(status, message, {
+    code,
+    details,
+    totp_required: totpRequired,
+    retry_after_seconds: retryAfterSeconds,
+  })
+}
+
+async function requestReauth(info: ReauthChallengeInfo): Promise<ReauthResponse | null> {
+  if (!reauthHandler) return null
+  if (!inflightReauth) {
+    inflightReauth = reauthHandler(info).finally(() => {
+      inflightReauth = null
+    })
+  }
+  return inflightReauth
+}
+
+interface InternalFetchOptions {
+  replayed?: boolean
+  skipReauth?: boolean
+  skipSessionExpired?: boolean
+}
+
+export async function apiFetch<T>(
+  relPath: string,
+  init?: RequestInit,
+  internal?: InternalFetchOptions,
+): Promise<T> {
+  const cleanPath = relPath.replace(/^\/+/, '')
   // Strictly relative ./api/... URL so both root (/) and reverse-proxy (/mail/) work identically.
-  const url = `./api/${relPath.replace(/^\/+/, '')}`
+  const url = `./api/${cleanPath}`
   const headers = new Headers(init?.headers)
   if (!headers.has('Accept')) {
     headers.set('Accept', 'application/json')
@@ -61,18 +219,47 @@ async function apiFetch<T>(relPath: string, init?: RequestInit): Promise<T> {
   let data: Record<string, unknown> = {}
   if (text) {
     try {
-      data = JSON.parse(text) as Record<string, unknown>
+      const parsed = JSON.parse(text) as unknown
+      data = asObject(parsed) ?? { error: text }
     } catch {
       data = { error: text }
     }
   }
 
   if (!res.ok) {
-    const msg = typeof data.error === 'string' && data.error ? data.error : `请求失败 (HTTP ${res.status})`
-    throw new ApiError(res.status, msg, {
-      totp_required: Boolean(data.totp_required),
-      retry_after_seconds: typeof data.retry_after_seconds === 'number' ? data.retry_after_seconds : undefined,
-    })
+    const err = parseApiError(res.status, data, res)
+
+    if (
+      err.isReauthRequired &&
+      !internal?.replayed &&
+      !internal?.skipReauth &&
+      cleanPath !== 'auth/reauth' &&
+      reauthHandler
+    ) {
+      const winRaw = err.details?.reauth_window_seconds
+      const windowSeconds = typeof winRaw === 'number' && winRaw > 0 ? winRaw : 600
+      const reauthRes = await requestReauth({
+        windowSeconds,
+        message: err.message,
+      })
+      if (!reauthRes) {
+        throw new ApiError(403, '已取消安全复验', { code: 'reauth_cancelled' })
+      }
+      reauthUpdatedListener?.(reauthRes.reauth_expires_at)
+      return apiFetch<T>(relPath, init, { ...internal, replayed: true })
+    }
+
+    if (
+      err.isSessionExpired &&
+      !internal?.skipSessionExpired &&
+      cleanPath !== 'auth/login' &&
+      cleanPath !== 'auth/me' &&
+      cleanPath !== 'auth/logout'
+    ) {
+      sessionExpiredListener?.(err)
+    }
+
+    throw err
   }
 
   return data as T
@@ -80,13 +267,101 @@ async function apiFetch<T>(relPath: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   // Auth
-  me: () => apiFetch<AuthMe>('auth/me'),
-  login: (username: string, password: string, totp_code: string) =>
-    apiFetch<AuthMe>('auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password, totp_code }),
+  me: () => apiFetch<AuthMe>('auth/me', undefined, { skipSessionExpired: true }),
+  login: (
+    username: string,
+    password: string,
+    secondFactor?: string | { totp_code?: string; recovery_code?: string },
+  ) => {
+    const payload: Record<string, string> = { username, password }
+    if (typeof secondFactor === 'string') {
+      if (secondFactor.trim()) {
+        payload.totp_code = secondFactor.trim()
+      }
+    } else if (secondFactor) {
+      if (secondFactor.recovery_code?.trim()) {
+        payload.recovery_code = secondFactor.recovery_code.trim()
+      } else if (secondFactor.totp_code?.trim()) {
+        payload.totp_code = secondFactor.totp_code.trim()
+      }
+    }
+    return apiFetch<AuthMe>(
+      'auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      { skipReauth: true, skipSessionExpired: true },
+    )
+  },
+  logout: () =>
+    apiFetch<{ ok: boolean; revoked?: boolean }>(
+      'auth/logout',
+      { method: 'POST', body: '{}' },
+      { skipReauth: true, skipSessionExpired: true },
+    ),
+  reauth: async (password: string) => {
+    const res = await apiFetch<ReauthResponse>(
+      'auth/reauth',
+      {
+        method: 'POST',
+        body: JSON.stringify({ password }),
+      },
+      { skipReauth: true },
+    )
+    reauthUpdatedListener?.(res.reauth_expires_at)
+    return res
+  },
+
+  // Active Sessions
+  listSessions: () => apiFetch<{ sessions: SessionDTO[] }>('auth/sessions'),
+  revokeSession: (id: string) =>
+    apiFetch<{ revoked: boolean }>(`auth/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
-  logout: () => apiFetch<{ ok: boolean }>('auth/logout', { method: 'POST', body: '{}' }),
+  revokeAllSessions: () =>
+    apiFetch<{ revoked: boolean }>('auth/sessions/revoke-all', {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  // TOTP & Recovery Codes
+  getTOTPStatus: () => apiFetch<TOTPStatusResponse>('auth/totp'),
+  startTOTP: (oldCode?: string) => {
+    const body: Record<string, string> = {}
+    if (oldCode && oldCode.trim()) {
+      body.old_code = oldCode.trim()
+    }
+    return apiFetch<TOTPStartResponse>('auth/totp/start', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+  confirmTOTP: (enrollmentId: string, totpCode: string) =>
+    apiFetch<TOTPRecoveryResponse>('auth/totp/confirm', {
+      method: 'POST',
+      body: JSON.stringify({
+        enrollment_id: enrollmentId,
+        totp_code: totpCode.trim(),
+      }),
+    }),
+  disableTOTP: (opts: { totp_code?: string; recovery_code?: string }) => {
+    const body: Record<string, string> = {}
+    if (opts.recovery_code?.trim()) {
+      body.recovery_code = opts.recovery_code.trim()
+    } else if (opts.totp_code?.trim()) {
+      body.totp_code = opts.totp_code.trim()
+    }
+    return apiFetch<TOTPDisableResponse>('auth/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+  regenerateRecoveryCodes: (totpCode: string) =>
+    apiFetch<TOTPRecoveryResponse>('auth/totp/recovery-codes', {
+      method: 'POST',
+      body: JSON.stringify({ totp_code: totpCode.trim() }),
+    }),
 
   // Nav
   navTree: () => apiFetch<NavTreeResponse>('nav/tree'),
@@ -115,6 +390,11 @@ export const api = {
     apiFetch<{ archived: string[]; failed: { id: string; error: string }[] }>('messages/batch-archive', {
       method: 'POST',
       body: JSON.stringify({ message_ids, copy_to_folder_path: copy_to_folder_path || '' }),
+    }),
+  batchFlags: (payload: BatchFlagsRequest) =>
+    apiFetch<BatchFlagsResponse>('messages/batch-flags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   updateFlags: (id: string, flags: { is_read?: boolean; is_starred?: boolean }) =>
     apiFetch<{ id: string; is_read: boolean; is_starred: boolean }>(`messages/${encodeURIComponent(id)}/flags`, {

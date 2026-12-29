@@ -25,17 +25,24 @@ import type {
   AccountDTO,
   AccountIdentityDTO,
   AccountTestResponse,
+  AuthMe,
   OAuthProviderReadiness,
   OAuthStartResponse,
   RuleDryRunResponse,
   TriageRuleDTO,
 } from '../types'
+import { parseRouteHash, type SettingsTab } from '../navigation'
 import { formatFullDateTime, remoteRemoveModeLabel, syncLampClass } from '../utils'
-import { MCPSettingsPanel } from './MCPSettingsPanel'
+import { SecurityTokensPanel } from './SecurityTokensPanel'
 import { ThemeToggle } from './ThemeToggle'
 import { WebhookSettingsPanel } from './WebhookSettingsPanel'
 
 interface SettingsViewProps {
+  me: AuthMe | null
+  reauthExpiresAt: string | null
+  onRequestReauth: () => void
+  onAllSessionsRevoked: () => void
+  onTotpChanged: (enabled: boolean, remainingRecoveryCodes: number) => void
   onNotify: (msg: string, isError?: boolean) => void
   onDataChanged: () => void
 }
@@ -164,14 +171,38 @@ const ACCOUNT_PRESETS: AccountPreset[] = [
   },
 ]
 
-export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
-  const [tab, setTab] = useState<'accounts' | 'rules' | 'webhooks' | 'mcp'>(() => {
-    const h = window.location.hash
-    if (h.startsWith('#/settings/webhooks')) return 'webhooks'
-    if (h.startsWith('#/settings/mcp')) return 'mcp'
-    if (h.startsWith('#/settings/rules')) return 'rules'
-    return 'accounts'
+export function SettingsView({
+  me,
+  reauthExpiresAt,
+  onRequestReauth,
+  onAllSessionsRevoked,
+  onTotpChanged,
+  onNotify,
+  onDataChanged,
+}: SettingsViewProps) {
+  const [tab, setTab] = useState<SettingsTab>(() => {
+    const parsed = parseRouteHash(window.location.hash)
+    return parsed.page === 'settings' ? parsed.tab : 'accounts'
   })
+
+  useEffect(() => {
+    const onHash = () => {
+      const parsed = parseRouteHash(window.location.hash)
+      if (parsed.page === 'settings') {
+        setTab(parsed.tab)
+      }
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+
+  const selectTab = (next: SettingsTab) => {
+    setTab(next)
+    const nextHash = next === 'accounts' ? '#/settings/accounts' : `#/settings/${next}`
+    if (window.location.hash !== nextHash) {
+      window.location.hash = nextHash
+    }
+  }
   const [accounts, setAccounts] = useState<AccountDTO[]>([])
   const [oauthProviders, setOAuthProviders] = useState<Record<string, OAuthProviderReadiness>>({})
   const [rules, setRules] = useState<TriageRuleDTO[]>([])
@@ -412,6 +443,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
       await refreshAll()
       onDataChanged()
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '保存账号失败', true)
     }
   }
@@ -430,6 +462,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
       await refreshAll()
       onDataChanged()
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '停用账号失败', true)
     }
   }
@@ -444,6 +477,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
       await refreshAll()
       onDataChanged()
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '删除账号失败', true)
     }
   }
@@ -713,17 +747,14 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
         <div className="flex items-center justify-between gap-4 flex-wrap mb-5">
           <div>
             <h1 className="text-lg font-semibold text-ds-ink">设置</h1>
-            <div className="flex items-center gap-3 flex-wrap mt-0.5 text-xs text-ds-ink-secondary">
-              <span>密码与授权令牌均加密保存，保存后不再回显。</span>
-              <a href="./api/auth/security" className="font-medium text-ds-brand hover:underline">
-                登录安全与验证器 ↗
-              </a>
-            </div>
+            <p className="mt-0.5 text-xs text-ds-ink-secondary">
+              密码与授权令牌均加密保存，敏感安全变更受 10 分钟复验窗保护。
+            </p>
           </div>
           <div className="inline-flex flex-wrap bg-ds-surface border border-ds-border-strong rounded-[var(--ds-radius-md)] p-1 gap-0.5">
             <button
               type="button"
-              onClick={() => setTab('accounts')}
+              onClick={() => selectTab('accounts')}
               className={`px-3 py-1.5 text-xs font-medium rounded-[var(--ds-radius-xs)] cursor-pointer tabular-nums ${
                 tab === 'accounts' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
               }`}
@@ -732,7 +763,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             </button>
             <button
               type="button"
-              onClick={() => setTab('rules')}
+              onClick={() => selectTab('rules')}
               className={`px-3 py-1.5 text-xs font-medium rounded-[var(--ds-radius-xs)] cursor-pointer tabular-nums ${
                 tab === 'rules' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
               }`}
@@ -741,7 +772,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             </button>
             <button
               type="button"
-              onClick={() => setTab('webhooks')}
+              onClick={() => selectTab('webhooks')}
               className={`px-3 py-1.5 text-xs font-medium rounded-[var(--ds-radius-xs)] cursor-pointer ${
                 tab === 'webhooks' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
               }`}
@@ -750,12 +781,13 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
             </button>
             <button
               type="button"
-              onClick={() => setTab('mcp')}
+              data-testid="settings-tab-security"
+              onClick={() => selectTab('security')}
               className={`px-3 py-1.5 text-xs font-medium rounded-[var(--ds-radius-xs)] cursor-pointer ${
-                tab === 'mcp' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
+                tab === 'security' ? 'bg-ds-brand-fill text-ds-on-fill' : 'text-ds-ink-secondary hover:text-ds-ink'
               }`}
             >
-              AI 接入
+              安全与令牌
             </button>
           </div>
         </div>
@@ -1247,8 +1279,16 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
           </div>
         ) : tab === 'webhooks' ? (
           <WebhookSettingsPanel accounts={accounts} onNotify={onNotify} />
-        ) : tab === 'mcp' ? (
-          <MCPSettingsPanel accounts={accounts} onNotify={onNotify} />
+        ) : tab === 'security' ? (
+          <SecurityTokensPanel
+            me={me}
+            reauthExpiresAt={reauthExpiresAt}
+            accounts={accounts}
+            onRequestReauth={onRequestReauth}
+            onAllSessionsRevoked={onAllSessionsRevoked}
+            onTotpChanged={onTotpChanged}
+            onNotify={onNotify}
+          />
         ) : (
           /* Triage Rules Tab */
           <div className="space-y-4">

@@ -5,11 +5,15 @@ import {
   ChevronRight,
   CloudOff,
   Loader2,
+  Mail,
+  MailOpen,
   Paperclip,
   RotateCw,
   Star,
 } from '../icons'
-import type { MessageSummary } from '../types'
+import type { BatchFlagAction } from '../batchFlags'
+import { EMPTY_QUICK_FILTERS, hasActiveQuickFilters } from '../navigation'
+import type { MessageSummary, QuickFilterState } from '../types'
 import {
   formatRelativeDate,
   getAccountBadgeStyle,
@@ -26,12 +30,17 @@ interface MessageListProps {
   offset: number
   loading: boolean
   batchRemoving?: boolean
+  batchFlagging?: boolean
   selectedId: string | null
   checkedIds: Set<string>
+  quickFilters: QuickFilterState
+  isStarredView?: boolean
+  onChangeQuickFilters: (next: QuickFilterState) => void
   onSelectMessage: (id: string) => void
   onToggleCheck: (id: string) => void
   onToggleCheckAll: () => void
   onClearChecked: () => void
+  onBatchFlags: (action: BatchFlagAction) => Promise<void>
   onBatchRemoveRemote: (copyToCollect: boolean) => Promise<void>
   onToggleStar: (msg: MessageSummary) => Promise<void>
   onPageChange: (nextOffset: number) => void
@@ -46,12 +55,17 @@ export function MessageList({
   offset,
   loading,
   batchRemoving = false,
+  batchFlagging = false,
   selectedId,
   checkedIds,
+  quickFilters,
+  isStarredView = false,
+  onChangeQuickFilters,
   onSelectMessage,
   onToggleCheck,
   onToggleCheckAll,
   onClearChecked,
+  onBatchFlags,
   onBatchRemoveRemote,
   onToggleStar,
   onPageChange,
@@ -67,6 +81,16 @@ export function MessageList({
     () => getBatchRemoteActionState(checkedMessages, batchRemoving),
     [checkedMessages, batchRemoving],
   )
+  const anyQuickFilterActive = hasActiveQuickFilters(quickFilters)
+  const starredPillActive = isStarredView || quickFilters.starredOnly
+  const batchBusy = batchRemoving || batchFlagging
+
+  const pillClass = (active: boolean) =>
+    `inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-[var(--ds-radius-pill)] border transition-colors shrink-0 cursor-pointer ${
+      active
+        ? 'bg-ds-brand-soft text-ds-brand font-semibold border-ds-brand/30'
+        : 'bg-ds-subtle text-ds-ink-secondary border-ds-border hover:text-ds-ink hover:border-ds-border-strong'
+    }`
 
   return (
     <section className="h-full flex flex-col bg-ds-surface border-r border-ds-border">
@@ -109,7 +133,7 @@ export function MessageList({
         </div>
 
         {/* Pagination */}
-        {total > limit && (
+        {(total > limit || offset > 0) && (
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
@@ -121,7 +145,7 @@ export function MessageList({
               <ChevronLeft className="w-4 h-4" />
             </button>
             <span className="text-[11px] text-ds-ink-secondary tabular-nums">
-              {offset + 1}–{Math.min(offset + messages.length, total)}
+              {messages.length > 0 ? `${offset + 1}–${Math.min(offset + messages.length, total)}` : `0/${total}`}
             </span>
             <button
               type="button"
@@ -136,17 +160,133 @@ export function MessageList({
         )}
       </div>
 
-      {/* Bulk Remote-Removal Action Bar */}
+      {/* QuickFilterBar (server-backed pills, consistent total & pagination) */}
+      <div
+        data-testid="quick-filter-bar"
+        role="toolbar"
+        aria-label="快捷筛选"
+        className="px-3.5 py-2 border-b border-ds-border bg-ds-surface flex items-center gap-1.5 overflow-x-auto shrink-0"
+      >
+        <button
+          type="button"
+          data-testid="quick-filter-all"
+          aria-pressed={!anyQuickFilterActive}
+          onClick={() => onChangeQuickFilters(EMPTY_QUICK_FILTERS)}
+          className={pillClass(!anyQuickFilterActive)}
+        >
+          全部
+        </button>
+        <button
+          type="button"
+          data-testid="quick-filter-unread"
+          aria-pressed={quickFilters.unreadOnly}
+          onClick={() =>
+            onChangeQuickFilters({
+              ...quickFilters,
+              unreadOnly: !quickFilters.unreadOnly,
+            })
+          }
+          className={pillClass(quickFilters.unreadOnly)}
+        >
+          未读
+        </button>
+        <button
+          type="button"
+          data-testid="quick-filter-starred"
+          aria-pressed={starredPillActive}
+          disabled={isStarredView}
+          title={
+            isStarredView
+              ? '当前已处于星标邮件视图'
+              : '按服务端星标条件筛选（与未读、有附件可叠加）'
+          }
+          onClick={() =>
+            onChangeQuickFilters({
+              ...quickFilters,
+              starredOnly: !quickFilters.starredOnly,
+            })
+          }
+          className={`${pillClass(starredPillActive)} ${isStarredView ? 'cursor-default' : ''}`}
+        >
+          <Star className={`w-3 h-3 ${starredPillActive ? 'fill-current' : ''}`} />
+          星标
+        </button>
+        <button
+          type="button"
+          data-testid="quick-filter-attachment"
+          aria-pressed={quickFilters.hasAttachment}
+          onClick={() =>
+            onChangeQuickFilters({
+              ...quickFilters,
+              hasAttachment: !quickFilters.hasAttachment,
+            })
+          }
+          className={pillClass(quickFilters.hasAttachment)}
+        >
+          <Paperclip className="w-3 h-3" />
+          有附件
+        </button>
+      </div>
+
+      {/* Bulk Action Bar (Batch Read/Star + Remote Removal) */}
       {checkedIds.size > 0 && (
-        <div className="px-3.5 py-2 bg-ds-subtle border-b border-ds-border space-y-1.5 shrink-0">
+        <div
+          data-testid="batch-action-bar"
+          className="px-3.5 py-2 bg-ds-subtle border-b border-ds-border space-y-2 shrink-0"
+        >
+          {/* Batch Read / Star Controls */}
           <div className="flex items-center gap-1.5 flex-wrap">
             <button
               type="button"
-              disabled={!batchState.canExecute}
+              data-testid="batch-mark-read"
+              disabled={batchBusy}
+              onClick={() => void onBatchFlags('mark_read')}
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-brand-soft hover:text-ds-brand hover:border-ds-brand/30 disabled:opacity-50 rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
+            >
+              {batchFlagging ? <Loader2 className="w-3 h-3 animate-spin" /> : <MailOpen className="w-3 h-3" />}
+              标已读
+            </button>
+            <button
+              type="button"
+              data-testid="batch-mark-unread"
+              disabled={batchBusy}
+              onClick={() => void onBatchFlags('mark_unread')}
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-brand-soft hover:text-ds-brand hover:border-ds-brand/30 disabled:opacity-50 rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
+            >
+              <Mail className="w-3 h-3" />
+              标未读
+            </button>
+            <button
+              type="button"
+              data-testid="batch-star"
+              disabled={batchBusy}
+              onClick={() => void onBatchFlags('star')}
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-brand-soft hover:text-ds-brand hover:border-ds-brand/30 disabled:opacity-50 rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
+            >
+              <Star className="w-3 h-3 fill-ds-star-icon text-ds-star-icon" />
+              标星标
+            </button>
+            <button
+              type="button"
+              data-testid="batch-unstar"
+              disabled={batchBusy}
+              onClick={() => void onBatchFlags('unstar')}
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-brand-soft hover:text-ds-brand hover:border-ds-brand/30 disabled:opacity-50 rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
+            >
+              <Star className="w-3 h-3" />
+              取消星标
+            </button>
+          </div>
+
+          {/* Existing Batch Remote Removal Controls */}
+          <div className="flex items-center gap-1.5 flex-wrap pt-1.5 border-t border-ds-border">
+            <button
+              type="button"
+              disabled={!batchState.canExecute || batchFlagging}
               onClick={() => void onBatchRemoveRemote(false)}
               title={batchState.primaryTitle}
               className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-[var(--ds-radius-sm)] transition-colors ${
-                !batchState.canExecute
+                !batchState.canExecute || batchFlagging
                   ? 'text-ds-ink-tertiary bg-ds-surface border border-ds-border cursor-not-allowed'
                   : batchState.isRetryOnly
                     ? 'text-ds-on-fill bg-ds-danger-fill hover:opacity-90 cursor-pointer'
@@ -164,12 +304,12 @@ export function MessageList({
             </button>
             <button
               type="button"
-              disabled={!batchState.canExecute}
+              disabled={!batchState.canExecute || batchFlagging}
               onClick={() => void onBatchRemoveRemote(true)}
               title={batchState.collectTitle}
               className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-[var(--ds-radius-sm)] border transition-colors ${
-                !batchState.canExecute
-                  ? 'text-ds-ink-tertiary bg-ds-surface border-ds-border cursor-not-allowed'
+                !batchState.canExecute || batchFlagging
+                  ? 'text-ds-ink-tertiary bg-ds-surface border border-ds-border cursor-not-allowed'
                   : 'text-ds-brand bg-ds-brand-soft hover:bg-ds-surface border-ds-brand/30 cursor-pointer'
               }`}
             >
@@ -192,11 +332,22 @@ export function MessageList({
         {loading && messages.length === 0 ? (
           <div className="p-8 text-center text-xs text-ds-ink-secondary">正在加载邮件列表...</div>
         ) : messages.length === 0 ? (
-          <div className="p-10 text-center">
+          <div className="p-10 text-center space-y-2">
             <p className="text-sm font-medium text-ds-ink">当前视图没有匹配的邮件</p>
-            <p className="text-xs text-ds-ink-secondary mt-1">
-              可切换左侧视图或本地按月归档目录，或在顶部搜索栏输入关键词与筛选条件。
+            <p className="text-xs text-ds-ink-secondary">
+              {anyQuickFilterActive
+                ? '当前已启用快捷筛选条件，可清除筛选查看该视图下的全部邮件。'
+                : '可切换左侧视图或本地按月归档目录，或在顶部搜索栏输入关键词与筛选条件。'}
             </p>
+            {anyQuickFilterActive && (
+              <button
+                type="button"
+                onClick={() => onChangeQuickFilters(EMPTY_QUICK_FILTERS)}
+                className="mt-1 inline-flex items-center px-3 py-1.5 text-xs font-medium text-ds-brand bg-ds-brand-soft border border-ds-brand/30 hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
+              >
+                清除快捷筛选
+              </button>
+            )}
           </div>
         ) : (
           messages.map((msg) => {

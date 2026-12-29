@@ -1,11 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FileEdit, LogOut, Mail, Menu, PenSquare, RefreshCw, Search, Settings, X } from './icons'
-import { api, ApiError } from './api'
+import {
+  api,
+  ApiError,
+  setReauthHandler,
+  setReauthUpdatedListener,
+  setSessionExpiredListener,
+  type ReauthChallengeInfo,
+} from './api'
+import {
+  applyBatchFlagsToDetail,
+  applyBatchFlagsToList,
+  batchFlagPayloadForAction,
+  clampPageOffset,
+  doesFlagChangeAffectView,
+  listViewKey,
+  resolvePostBatchFlagsPlan,
+  summarizeBatchFlagsResult,
+  type BatchFlagAction,
+  type ListViewIdentity,
+} from './batchFlags'
 import { ComposeModal } from './components/ComposeModal'
 import { DraftList } from './components/DraftList'
 import { LoginView } from './components/LoginView'
 import { MessageList } from './components/MessageList'
 import { MessageReader } from './components/MessageReader'
+import { ReauthModal } from './components/ReauthModal'
 import { SettingsView } from './components/SettingsView'
 import { Sidebar } from './components/Sidebar'
 import { SyncAlertBanner } from './components/SyncAlertBanner'
@@ -19,12 +39,16 @@ import type {
   MessageDetail,
   MessageSummary,
   NavTreeResponse,
+  QuickFilterState,
+  ReauthResponse,
   SendResultResponse,
 } from './types'
 import {
+  EMPTY_QUICK_FILTERS,
   buildMessageListParams,
   defaultComposeAccountId,
   isUnifiedViewSelected,
+  parseRouteHash,
   selectionSubtitle,
 } from './navigation'
 import {
@@ -49,10 +73,20 @@ interface Toast {
 export default function App() {
   const [authState, setAuthState] = useState<'loading' | 'unauthenticated' | 'authenticated'>('loading')
   const [totpRequired, setTotpRequired] = useState(false)
+  const [loginNotice, setLoginNotice] = useState('')
   const [me, setMe] = useState<AuthMe | null>(null)
+  const [reauthExpiresAt, setReauthExpiresAt] = useState<string | null>(null)
+  const [reauthPrompt, setReauthPrompt] = useState<{
+    challenge: ReauthChallengeInfo
+    resolve: (res: ReauthResponse | null) => void
+  } | null>(null)
+  const reauthPromptRef = useRef<{
+    challenge: ReauthChallengeInfo
+    resolve: (res: ReauthResponse | null) => void
+  } | null>(null)
 
   const [page, setPage] = useState<'mail' | 'settings'>(() =>
-    window.location.hash.startsWith('#/settings') ? 'settings' : 'mail',
+    parseRouteHash(window.location.hash).page,
   )
   const [nav, setNav] = useState<NavTreeResponse | null>(null)
   const [selection, setSelection] = useState<ActiveSelection>({
@@ -60,6 +94,7 @@ export default function App() {
     view: 'inbox',
     label: '收件箱',
   })
+  const [quickFilters, setQuickFilters] = useState<QuickFilterState>(EMPTY_QUICK_FILTERS)
 
   const [searchInput, setSearchInput] = useState('')
   const [appliedQuery, setAppliedQuery] = useState('')
@@ -75,6 +110,23 @@ export default function App() {
   const selectedIdRef = useRef<string | null>(null)
   const listReqSeqRef = useRef(0)
   const detailReqSeqRef = useRef(0)
+  const viewGenRef = useRef(0)
+  const selectionGenRef = useRef(0)
+  const listViewRef = useRef<ListViewIdentity>({
+    selection,
+    query: appliedQuery,
+    offset,
+    quickFilters,
+  })
+  listViewRef.current = { selection, query: appliedQuery, offset, quickFilters }
+  const isDraftsViewRef = useRef(isUnifiedViewSelected(selection, 'drafts'))
+  isDraftsViewRef.current = isUnifiedViewSelected(selection, 'drafts')
+
+  const bumpViewAndClearSelection = useCallback(() => {
+    viewGenRef.current += 1
+    selectionGenRef.current += 1
+    setCheckedIds(new Set())
+  }, [])
   const [activeMessage, setActiveMessage] = useState<MessageDetail | null>(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
@@ -82,6 +134,8 @@ export default function App() {
   const removingIdsRef = useRef<Set<string>>(new Set())
   const [batchRemoving, setBatchRemoving] = useState(false)
   const batchRemovingRef = useRef(false)
+  const [batchFlagging, setBatchFlagging] = useState(false)
+  const batchFlaggingRef = useRef(false)
   const remotePollCountRef = useRef(0)
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -106,32 +160,34 @@ export default function App() {
     return () => clearTimeout(timer)
   }, [toast])
 
-  // Sync hash navigation (#/mail, #/settings, #/drafts/<id>) without ever mutating pathname (preserves /mail/ prefix).
-  const openDraftFromHash = useCallback(async () => {
-    const m = window.location.hash.match(/^#\/drafts\/([^/?#]+)/)
-    if (!m) return
-    const targetDraftId = decodeURIComponent(m[1])
+  // Sync hash navigation (#/mail, #/settings, #/settings/security, #settings/security, #/drafts/<id>)
+  const openDraftFromHash = useCallback(async (targetDraftId?: string) => {
+    const parsed = parseRouteHash(window.location.hash)
+    const draftId = targetDraftId || (parsed.page === 'mail' ? parsed.draftId : undefined)
+    if (!draftId) return
     setPage('mail')
+    bumpViewAndClearSelection()
     setSelection({ kind: 'view', view: 'drafts', label: '草稿箱' })
     try {
-      const res = await api.getDraft(targetDraftId)
+      const res = await api.getDraft(draftId)
       setComposeContext(null)
       setComposeDraft(res.draft)
       setComposeOpen(true)
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '未找到目标草稿或已被发送', true)
     }
-  }, [notify])
+  }, [notify, bumpViewAndClearSelection])
 
   useEffect(() => {
     const onHash = () => {
-      if (window.location.hash.startsWith('#/settings')) {
+      const parsed = parseRouteHash(window.location.hash)
+      if (parsed.page === 'settings') {
         setPage('settings')
         return
       }
       setPage('mail')
-      if (authState === 'authenticated' && window.location.hash.startsWith('#/drafts/')) {
-        void openDraftFromHash()
+      if (authState === 'authenticated' && parsed.draftId) {
+        void openDraftFromHash(parsed.draftId)
       }
     }
     window.addEventListener('hashchange', onHash)
@@ -139,8 +195,9 @@ export default function App() {
   }, [authState, openDraftFromHash])
 
   useEffect(() => {
-    if (authState === 'authenticated' && window.location.hash.startsWith('#/drafts/')) {
-      void openDraftFromHash()
+    const parsed = parseRouteHash(window.location.hash)
+    if (authState === 'authenticated' && parsed.page === 'mail' && parsed.draftId) {
+      void openDraftFromHash(parsed.draftId)
     }
   }, [authState, openDraftFromHash])
 
@@ -149,14 +206,61 @@ export default function App() {
     setPage(next)
   }
 
+  const clearAuthToLogin = useCallback((noticeMsg = '') => {
+    if (reauthPromptRef.current) {
+      reauthPromptRef.current.resolve(null)
+      reauthPromptRef.current = null
+      setReauthPrompt(null)
+    }
+    setMe(null)
+    setReauthExpiresAt(null)
+    setActiveMessage(null)
+    setSelectedId(null)
+    setLoginNotice(noticeMsg)
+    setAuthState('unauthenticated')
+  }, [])
+
+  const openReauthChallenge = useCallback((challenge: ReauthChallengeInfo): Promise<ReauthResponse | null> => {
+    return new Promise<ReauthResponse | null>((resolve) => {
+      const entry = { challenge, resolve }
+      reauthPromptRef.current = entry
+      setReauthPrompt(entry)
+    })
+  }, [])
+
+  useEffect(() => {
+    setReauthHandler(openReauthChallenge)
+    setReauthUpdatedListener((expiresAt) => {
+      setReauthExpiresAt(expiresAt)
+    })
+    setSessionExpiredListener((err) => {
+      clearAuthToLogin(err.message || '当前登录会话已失效，请重新登录。')
+    })
+    return () => {
+      setReauthHandler(null)
+      setReauthUpdatedListener(null)
+      setSessionExpiredListener(null)
+    }
+  }, [openReauthChallenge, clearAuthToLogin])
+
   const onAuthenticated = useCallback((user: AuthMe) => {
     if (document.querySelector('base[data-mobile-login]')) {
       window.location.reload()
       return
     }
     setMe(user)
+    setReauthExpiresAt(user.reauth_expires_at ?? null)
+    setLoginNotice('')
+    setTotpRequired(Boolean(user.totp_enabled))
     setAuthState('authenticated')
-  }, [])
+    if (user.recovery_code_used) {
+      const rem = user.remaining_recovery_codes ?? 0
+      notify(
+        `已通过一次性恢复码登录（剩余 ${rem} 组），建议前往「设置 → 安全与令牌」核对或重新生成恢复码。`,
+        rem <= 2,
+      )
+    }
+  }, [notify])
 
   // Bootstrap authentication state.
   useEffect(() => {
@@ -186,22 +290,22 @@ export default function App() {
       const res = await api.navTree()
       setNav(res)
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthState('unauthenticated')
+      if (err instanceof ApiError && err.isSessionExpired) {
+        clearAuthToLogin(err.message)
       }
     }
-  }, [])
+  }, [clearAuthToLogin])
 
   const loadAccounts = useCallback(async () => {
     try {
       const res = await api.listAccounts()
       setAccounts(res.accounts)
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthState('unauthenticated')
+      if (err instanceof ApiError && err.isSessionExpired) {
+        clearAuthToLogin(err.message)
       }
     }
-  }, [])
+  }, [clearAuthToLogin])
 
   const loadDrafts = useCallback(async () => {
     setLoadingDrafts(true)
@@ -209,25 +313,33 @@ export default function App() {
       const res = await api.listDrafts()
       setDrafts(res.drafts)
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthState('unauthenticated')
+      if (err instanceof ApiError && err.isSessionExpired) {
+        clearAuthToLogin(err.message)
       } else {
         notify(err instanceof ApiError ? err.message : '加载草稿箱失败', true)
       }
     } finally {
       setLoadingDrafts(false)
     }
-  }, [notify])
+  }, [notify, clearAuthToLogin])
 
   const loadMessages = useCallback(
     async (
       curSel: ActiveSelection,
       q: string,
       curOffset: number,
+      curQuickFilters: QuickFilterState,
       options?: { silent?: boolean },
     ) => {
       const silent = Boolean(options?.silent)
       const seq = ++listReqSeqRef.current
+      const requestedViewGen = viewGenRef.current
+      const requestedKey = listViewKey({
+        selection: curSel,
+        query: q,
+        offset: curOffset,
+        quickFilters: curQuickFilters,
+      })
       if (!silent) {
         setLoadingList(true)
       }
@@ -236,9 +348,19 @@ export default function App() {
           query: q,
           limit: PAGE_SIZE,
           offset: curOffset,
+          quickFilters: curQuickFilters,
         })
         const res = await api.listMessages(params)
         if (seq !== listReqSeqRef.current) return
+        if (requestedViewGen !== viewGenRef.current || requestedKey !== listViewKey(listViewRef.current)) return
+        const clampedOffset = clampPageOffset(curOffset, res.total, PAGE_SIZE)
+        if (clampedOffset !== curOffset && res.total > 0) {
+          setOffset(clampedOffset)
+          return
+        }
+        if (clampedOffset !== curOffset && res.total === 0) {
+          setOffset(0)
+        }
         setMessages(res.items)
         setTotal(res.total)
         if (silent) {
@@ -258,8 +380,8 @@ export default function App() {
         }
       } catch (err) {
         if (seq !== listReqSeqRef.current) return
-        if (err instanceof ApiError && err.status === 401) {
-          setAuthState('unauthenticated')
+        if (err instanceof ApiError && err.isSessionExpired) {
+          clearAuthToLogin(err.message)
         } else if (!silent) {
           notify(err instanceof ApiError ? err.message : '加载邮件列表失败', true)
         }
@@ -269,7 +391,7 @@ export default function App() {
         }
       }
     },
-    [notify],
+    [notify, clearAuthToLogin],
   )
 
   const loadMessageDetail = useCallback(
@@ -313,10 +435,10 @@ export default function App() {
       if (isDraftsView) {
         void loadDrafts()
       } else {
-        void loadMessages(selection, appliedQuery, offset)
+        void loadMessages(selection, appliedQuery, offset, quickFilters)
       }
     }
-  }, [authState, page, isDraftsView, selection, appliedQuery, offset, loadMessages, loadDrafts])
+  }, [authState, page, isDraftsView, selection, appliedQuery, offset, quickFilters, loadMessages, loadDrafts])
 
   useEffect(() => {
     selectedIdRef.current = selectedId
@@ -324,7 +446,7 @@ export default function App() {
 
   useEffect(() => {
     remotePollCountRef.current = 0
-  }, [selection, appliedQuery, offset, selectedId])
+  }, [selection, appliedQuery, offset, quickFilters, selectedId])
 
   const hasInProgressRemoval = hasInProgressRemoteRemoval(messages, activeMessage)
 
@@ -346,7 +468,7 @@ export default function App() {
       }
       remotePollCountRef.current += 1
       void loadNav()
-      void loadMessages(selection, appliedQuery, offset, { silent: true })
+      void loadMessages(selection, appliedQuery, offset, quickFilters, { silent: true })
       if (selectedIdRef.current) {
         void loadMessageDetail(selectedIdRef.current, { silent: true })
       }
@@ -366,6 +488,7 @@ export default function App() {
     selection,
     appliedQuery,
     offset,
+    quickFilters,
   ])
 
   const handleSelectMessage = useCallback(
@@ -383,11 +506,11 @@ export default function App() {
       await Promise.all([loadNav(), loadAccounts(), loadDrafts()])
       return
     }
-    await Promise.all([loadNav(), loadAccounts(), loadMessages(selection, appliedQuery, offset)])
+    await Promise.all([loadNav(), loadAccounts(), loadMessages(selection, appliedQuery, offset, quickFilters)])
     if (selectedId) {
       await loadMessageDetail(selectedId)
     }
-  }, [isDraftsView, loadNav, loadAccounts, loadDrafts, loadMessages, selection, appliedQuery, offset, selectedId, loadMessageDetail])
+  }, [isDraftsView, loadNav, loadAccounts, loadDrafts, loadMessages, selection, appliedQuery, offset, quickFilters, selectedId, loadMessageDetail])
 
   const handleOpenComposeNew = useCallback(() => {
     setComposeDraft(null)
@@ -549,6 +672,59 @@ export default function App() {
     [messages, checkedIds, notify, refreshWorkspace],
   )
 
+  const handleBatchFlags = useCallback(
+    async (action: BatchFlagAction) => {
+      if (batchFlaggingRef.current || checkedIds.size === 0) return
+      const messageIds = Array.from(checkedIds)
+      const flags = batchFlagPayloadForAction(action)
+      const startedViewGen = viewGenRef.current
+      const startedSelectionGen = selectionGenRef.current
+      batchFlaggingRef.current = true
+      setBatchFlagging(true)
+      try {
+        const res = await api.batchFlags({ message_ids: messageIds, ...flags })
+        const updatedSet = new Set(res.updated)
+        setActiveMessage((prev) => applyBatchFlagsToDetail(prev, updatedSet, flags))
+        const summary = summarizeBatchFlagsResult(action, res)
+        notify(summary.message, summary.isError)
+        const plan = resolvePostBatchFlagsPlan({
+          startedViewGen,
+          currentViewGen: viewGenRef.current,
+          startedSelectionGen,
+          currentSelectionGen: selectionGenRef.current,
+          currentView: listViewRef.current,
+          isDraftsView: isDraftsViewRef.current,
+          failedIds: summary.failedIds,
+        })
+        if (plan.applyOptimisticListUpdate) {
+          setMessages((prev) => applyBatchFlagsToList(prev, updatedSet, flags))
+        }
+        if (plan.restoreCheckedIds !== null) {
+          setCheckedIds(plan.restoreCheckedIds)
+        }
+        const refreshTasks: Promise<unknown>[] = [loadNav()]
+        if (plan.refreshView) {
+          refreshTasks.push(
+            loadMessages(
+              plan.refreshView.selection,
+              plan.refreshView.query,
+              plan.refreshView.offset,
+              plan.refreshView.quickFilters,
+              { silent: true },
+            ),
+          )
+        }
+        await Promise.all(refreshTasks)
+      } catch (err) {
+        notify(err instanceof ApiError ? err.message : '批量更新邮件标记失败', true)
+      } finally {
+        batchFlaggingRef.current = false
+        setBatchFlagging(false)
+      }
+    },
+    [checkedIds, notify, loadNav, loadMessages],
+  )
+
   const handleToggleFlags = useCallback(
     async (msgId: string, flags: { is_read?: boolean; is_starred?: boolean }) => {
       try {
@@ -564,11 +740,24 @@ export default function App() {
             : prev,
         )
         void loadNav()
+        const latestView = listViewRef.current
+        if (
+          !isDraftsViewRef.current &&
+          doesFlagChangeAffectView(latestView.selection, latestView.quickFilters, flags)
+        ) {
+          void loadMessages(
+            latestView.selection,
+            latestView.query,
+            latestView.offset,
+            latestView.quickFilters,
+            { silent: true },
+          )
+        }
       } catch (err) {
         notify(err instanceof ApiError ? err.message : '更新状态失败', true)
       }
     },
-    [loadNav, notify],
+    [loadNav, loadMessages, notify],
   )
 
   // Global keyboard shortcuts: `/` focus search, `n` compose, `r` reply, `a` reply all, `f` forward, `e` remove from remote inbox, `c` copy to Collect.
@@ -632,11 +821,33 @@ export default function App() {
 
   const handleLogout = async () => {
     await api.logout()
-    setMe(null)
-    setActiveMessage(null)
-    setSelectedId(null)
-    setAuthState('unauthenticated')
+    clearAuthToLogin('已安全退出当前设备。')
   }
+
+  const handleManualRequestReauth = useCallback(() => {
+    void openReauthChallenge({
+      windowSeconds: 600,
+      message: '请验证当前管理员密码以开启 10 分钟安全复验窗。',
+    }).then((res) => {
+      if (res) {
+        setReauthExpiresAt(res.reauth_expires_at)
+        notify('密码复验已通过，10 分钟内可免重复验证')
+      }
+    })
+  }, [openReauthChallenge, notify])
+
+  const handleAllSessionsRevoked = useCallback(() => {
+    clearAuthToLogin('已退出全部设备，请重新登录。')
+  }, [clearAuthToLogin])
+
+  const handleTotpChanged = useCallback((enabled: boolean, remainingRecoveryCodes: number) => {
+    setMe((prev) =>
+      prev
+        ? { ...prev, totp_enabled: enabled, remaining_recovery_codes: remainingRecoveryCodes }
+        : prev,
+    )
+    setTotpRequired(enabled)
+  }, [])
 
   if (authState === 'loading') {
     return (
@@ -650,6 +861,7 @@ export default function App() {
     return (
       <LoginView
         totpRequired={totpRequired}
+        notice={loginNotice}
         onSuccess={onAuthenticated}
       />
     )
@@ -689,6 +901,7 @@ export default function App() {
             <form
               onSubmit={(e) => {
                 e.preventDefault()
+                bumpViewAndClearSelection()
                 setOffset(0)
                 setAppliedQuery(searchInput)
                 setSearchFocused(false)
@@ -710,6 +923,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    bumpViewAndClearSelection()
                     setSearchInput('')
                     setAppliedQuery('')
                     setOffset(0)
@@ -757,6 +971,7 @@ export default function App() {
                             searchInput,
                             active ? '' : opt.value,
                           )
+                          bumpViewAndClearSelection()
                           setSearchInput(nextQuery)
                           setAppliedQuery(nextQuery)
                           setOffset(0)
@@ -778,6 +993,7 @@ export default function App() {
                       onMouseDown={(e) => {
                         e.preventDefault()
                         const nextQuery = applyStateFilterToQuery(searchInput, '')
+                        bumpViewAndClearSelection()
                         setSearchInput(nextQuery)
                         setAppliedQuery(nextQuery)
                         setOffset(0)
@@ -865,6 +1081,11 @@ export default function App() {
         {page === 'settings' ? (
           <div className="flex-1 min-w-0">
             <SettingsView
+              me={me}
+              reauthExpiresAt={reauthExpiresAt}
+              onRequestReauth={handleManualRequestReauth}
+              onAllSessionsRevoked={handleAllSessionsRevoked}
+              onTotpChanged={handleTotpChanged}
               onNotify={notify}
               onDataChanged={() => {
                 void loadNav()
@@ -884,7 +1105,9 @@ export default function App() {
                 nav={nav}
                 selection={selection}
                 onSelect={(sel) => {
+                  bumpViewAndClearSelection()
                   setSelection(sel)
+                  setQuickFilters(EMPTY_QUICK_FILTERS)
                   setOffset(0)
                   setMobileNavOpen(false)
                   setMobileReaderOpen(false)
@@ -912,6 +1135,7 @@ export default function App() {
                     await api.deleteFolder(id)
                     notify(`已删除处理夹「${p}」（本地归档原件保留完好）`)
                     if (selection.kind === 'folder' && selection.folderPath === p) {
+                      bumpViewAndClearSelection()
                       setSelection({ kind: 'view', view: 'inbox', label: '收件箱' })
                     }
                     await refreshWorkspace()
@@ -956,17 +1180,35 @@ export default function App() {
               ) : (
                 <MessageList
                   title={appliedQuery ? `搜索：${appliedQuery}` : selection.label}
-                  subtitle={appliedQuery ? undefined : selectionSubtitle(selection)}
+                  subtitle={
+                    appliedQuery
+                      ? undefined
+                      : quickFilters.starredOnly &&
+                          selection.kind === 'view' &&
+                          selection.view !== 'starred' &&
+                          selection.view !== 'all'
+                        ? '已按星标筛选 · 显示全部星标邮件'
+                        : selectionSubtitle(selection)
+                  }
                   messages={messages}
                   total={total}
                   limit={PAGE_SIZE}
                   offset={offset}
                   loading={loadingList}
                   batchRemoving={batchRemoving}
+                  batchFlagging={batchFlagging}
                   selectedId={selectedId}
                   checkedIds={checkedIds}
+                  quickFilters={quickFilters}
+                  isStarredView={isUnifiedViewSelected(selection, 'starred')}
+                  onChangeQuickFilters={(next) => {
+                    bumpViewAndClearSelection()
+                    setQuickFilters(next)
+                    setOffset(0)
+                  }}
                   onSelectMessage={handleSelectMessage}
                   onToggleCheck={(id) => {
+                    selectionGenRef.current += 1
                     setCheckedIds((prev) => {
                       const next = new Set(prev)
                       if (next.has(id)) next.delete(id)
@@ -975,6 +1217,7 @@ export default function App() {
                     })
                   }}
                   onToggleCheckAll={() => {
+                    selectionGenRef.current += 1
                     setCheckedIds((prev) => {
                       if (messages.length > 0 && messages.every((m) => prev.has(m.id))) {
                         return new Set()
@@ -982,10 +1225,17 @@ export default function App() {
                       return new Set(messages.map((m) => m.id))
                     })
                   }}
-                  onClearChecked={() => setCheckedIds(new Set())}
+                  onClearChecked={() => {
+                    selectionGenRef.current += 1
+                    setCheckedIds(new Set())
+                  }}
+                  onBatchFlags={handleBatchFlags}
                   onBatchRemoveRemote={handleBatchRemoveRemote}
                   onToggleStar={async (m) => handleToggleFlags(m.id, { is_starred: !m.is_starred })}
-                  onPageChange={(nextOffset) => setOffset(nextOffset)}
+                  onPageChange={(nextOffset) => {
+                    bumpViewAndClearSelection()
+                    setOffset(nextOffset)
+                  }}
                 />
               )}
             </div>
@@ -1049,6 +1299,26 @@ export default function App() {
         }}
         onSent={(res) => void handleSentSuccess(res)}
         onNotify={notify}
+      />
+
+      {/* Global 10-Minute Reauth Modal (never discards underlying page or form draft) */}
+      <ReauthModal
+        open={Boolean(reauthPrompt)}
+        challenge={reauthPrompt?.challenge ?? null}
+        username={me?.username}
+        onVerified={(res) => {
+          setReauthExpiresAt(res.reauth_expires_at)
+          const pending = reauthPromptRef.current
+          reauthPromptRef.current = null
+          setReauthPrompt(null)
+          pending?.resolve(res)
+        }}
+        onCancel={() => {
+          const pending = reauthPromptRef.current
+          reauthPromptRef.current = null
+          setReauthPrompt(null)
+          pending?.resolve(null)
+        }}
       />
 
       {/* Subtle Toast Banner */}
