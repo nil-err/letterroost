@@ -108,6 +108,7 @@ func NewServer(
 	webhookWorker := cfg.WebhookWorker
 	if webhookWorker == nil {
 		webhookWorker = webhook.NewWorker(store, cipher, webhook.Config{
+			Storage:       storageMgr,
 			PublicBaseURL: cfg.PublicBaseURL,
 			Clock:         clock,
 			Logger:        logger,

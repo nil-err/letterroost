@@ -70,6 +70,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
   const [filterStatus, setFilterStatus] = useState('')
   const [filterSubId, setFilterSubId] = useState('')
   const [testingId, setTestingId] = useState<string | null>(null)
+  const [replayCursors, setReplayCursors] = useState<Record<string, string>>({})
   const [replayingHistoryId, setReplayingHistoryId] = useState<string | null>(null)
   const [replayingId, setReplayingId] = useState<string | null>(null)
 
@@ -332,10 +333,12 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       const res = await api.replayWebhookHistory(wh.id, {
         days: 30,
         event_type: targetEvent,
+        cursor: replayCursors[wh.id + wh.updated_at],
         limit: 100,
       })
+      setReplayCursors((prev) => ({ ...prev, [wh.id + wh.updated_at]: res.next_cursor }))
       onNotify(
-        `历史回放已入队：匹配 ${res.matched_count} 封，新增推送 ${res.enqueued_count} 条，去重跳过 ${res.dedup_skipped} 条`,
+        `历史回放${res.truncated ? '已截断，可继续回放' : '已完成'}：扫描 ${res.total_scanned} 封，匹配 ${res.matched_count} 封，新增推送 ${res.enqueued_count} 条，去重跳过 ${res.dedup_skipped} 条`,
       )
       await loadDeliveries(filterStatus, filterSubId)
     } catch (err) {
@@ -800,7 +803,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50"
                     >
                       <History className="w-3.5 h-3.5" />
-                      {replayingHistoryId === wh.id ? '回放中...' : '回放近 30 天'}
+                      {replayingHistoryId === wh.id ? '回放中...' : replayCursors[wh.id + wh.updated_at] ? '继续回放' : '回放近 30 天'}
                     </button>
                   )}
                   <button

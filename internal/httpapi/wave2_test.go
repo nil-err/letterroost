@@ -625,6 +625,10 @@ func TestWave2RulesDryRunReplayAndWebhookHistoryReplay(t *testing.T) {
 		t.Fatalf("unexpected dry-run result: status=%d data=%+v", dryResp.StatusCode, dryData)
 	}
 
+	// Simulate attachments migrated from v10 with no cached digest.
+	if _, err := h.store.DB().ExecContext(ctx, `UPDATE attachments SET content_sha256=''`); err != nil {
+		t.Fatal(err)
+	}
 	// 2. Rule replay: copies 1 message into Finance/Invoices and enqueues 1 replay=true mail.collected webhook.
 	rep1 := postJSON("/api/rules/"+rule.ID+"/replay", map[string]any{"days": 30})
 	var rep1Data struct {
@@ -691,6 +695,22 @@ func TestWave2RulesDryRunReplayAndWebhookHistoryReplay(t *testing.T) {
 		var p map[string]any
 		if err := json.Unmarshal([]byte(d.PayloadJSON), &p); err != nil {
 			t.Fatal(err)
+		}
+		var payload struct {
+			Message archive.WebhookMessagePayload `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(d.PayloadJSON), &payload); err != nil {
+			t.Fatal(err)
+		}
+		parts, err := db.ListAttachmentsByMessage(ctx, h.store.DB(), d.MessageID)
+		if err != nil || len(parts) != 3 || len(payload.Message.Attachments) != len(parts) {
+			t.Fatal("missing attachments")
+		}
+		pdfSum := sha256.Sum256(pdfBytes)
+		for i, att := range payload.Message.Attachments {
+			if len(att.SHA256) != 64 || att.SHA256 != parts[i].ContentSHA256 || (att.ContentType == "application/pdf" && att.SHA256 != hex.EncodeToString(pdfSum[:])) {
+				t.Fatal("missing or incorrect legacy digest")
+			}
 		}
 		if p["replay"] != true {
 			t.Fatalf("expected replay=true on replayed delivery %s, got %v", d.ID, p["replay"])
@@ -1660,5 +1680,100 @@ func TestWave2GetMessageExpandsDerivedTextBodyAndPreservesPlain(t *testing.T) {
 	gotAlt := getTextBody(ingAlt.Message.ID)
 	if gotAlt != "GENUINE_PLAIN_TEXT_AUTHORITATIVE" {
 		t.Fatalf("expected genuine text/plain preserved verbatim, got %q", gotAlt)
+	}
+}
+
+func TestWebhookReplayAccountScopeAndCursor(t *testing.T) {
+	h := newTestAPIHarness(t, nil)
+	ctx := context.Background()
+	client := newAuthedClient(t, h)
+	target := &db.Account{Name: "Target", Email: "target@example.invalid"}
+	other := &db.Account{Name: "Other", Email: "other@example.invalid"}
+	for _, a := range []*db.Account{target, other} {
+		if err := db.CreateAccount(ctx, h.store.DB(), a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// More than a page of newer events in another account must not hide either target.
+	_, err := h.store.DB().ExecContext(ctx, `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<2001)
+	INSERT INTO messages(id,account_id,date_utc,received_at,archive_rel_path,content_sha256,raw_size,state,created_at,updated_at)
+	SELECT 'other-'||n, ?, ?, ?, 'fixture-'||n, 'digest-'||n, 0, 'ARCHIVED_LOCAL', ?, ? FROM seq`, other.ID, db.FormatTime(h.now), db.FormatTime(h.now), db.FormatTime(h.now), db.FormatTime(h.now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a", "b"} {
+		if err := db.InsertMessage(ctx, h.store.DB(), &db.Message{ID: id, AccountID: target.ID, ReceivedAt: h.now.Add(-time.Hour), ContentSHA256: id, ArchiveRelPath: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub := &db.WebhookSubscription{Name: "Fixture", Enabled: true, EventsJSON: `["mail.received"]`, AccountFilterJSON: `["Target"]`, URL: "https://hook.invalid"}
+	if err := db.CreateWebhookSubscription(ctx, h.store.DB(), sub); err != nil {
+		t.Fatal(err)
+	}
+	cursor := ""
+	for page := 1; page <= 2; page++ {
+		resp, raw := doJSON(t, client, http.MethodPost, h.server.URL+"/api/webhooks/"+sub.ID+"/replay-history", map[string]any{"limit": 1, "cursor": cursor}, h.server.URL)
+		var result struct {
+			Scanned   int    `json:"total_scanned"`
+			Enqueued  int    `json:"enqueued_count"`
+			Truncated bool   `json:"truncated"`
+			Cursor    string `json:"next_cursor"`
+		}
+		if resp.StatusCode != 200 || json.Unmarshal(raw, &result) != nil || result.Scanned != 1 || result.Enqueued != 1 || result.Truncated != (page == 1) || (result.Cursor != "") != result.Truncated {
+			t.Fatalf("page %d: %s", page, raw)
+		}
+		cursor = result.Cursor
+	}
+
+	// A keyword with no matches must still allow scanning beyond the first 2,000 rows.
+	filtered := &db.WebhookSubscription{Name: "Filtered", Enabled: true, EventsJSON: `["mail.received"]`, AccountFilterJSON: `["Other"]`, KeywordFilter: "absent", URL: "https://hook.invalid"}
+	if err := db.CreateWebhookSubscription(ctx, h.store.DB(), filtered); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{2000, 1} {
+		resp, raw := doJSON(t, client, http.MethodPost, h.server.URL+"/api/webhooks/"+filtered.ID+"/replay-history", map[string]any{"cursor": cursor}, h.server.URL)
+		var result struct {
+			Scanned   int    `json:"total_scanned"`
+			Truncated bool   `json:"truncated"`
+			Cursor    string `json:"next_cursor"`
+		}
+		if resp.StatusCode != 200 || json.Unmarshal(raw, &result) != nil || result.Scanned != want || result.Truncated != (want == 2000) {
+			t.Fatalf("scan limit: %s", raw)
+		}
+		cursor = result.Cursor
+	}
+}
+
+func TestRuleReplayCountsCopyAndArchiveFailures(t *testing.T) {
+	h := newTestAPIHarness(t, nil)
+	ctx := context.Background()
+	client := newAuthedClient(t, h)
+	acc := &db.Account{Name: "Fixture", Email: "owner@example.invalid"}
+	if err := db.CreateAccount(ctx, h.store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	for _, subject := range []string{"fixture missing", "fixture blocked", "fixture ok"} {
+		res, err := h.engine.IngestLocal(ctx, archive.IngestRequest{AccountID: acc.ID, Raw: strings.NewReader("Subject: " + subject + "\r\n\r\nBody")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if subject == "fixture missing" {
+			if err := os.Remove(filepath.Join(h.storageMgr.DataDir(), res.Message.ArchiveRelPath)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, err := h.store.DB().ExecContext(ctx, `CREATE TRIGGER reject_archive BEFORE UPDATE OF state ON messages WHEN OLD.subject='fixture blocked' BEGIN SELECT RAISE(ABORT,'fixture'); END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := &db.TriageRule{Name: "Fixture", Enabled: true, MatchSubject: "fixture", ActionCopyFolderPath: "Fixture", ActionAutoArchive: true}
+	if err := db.CreateTriageRule(ctx, h.store.DB(), rule); err != nil {
+		t.Fatal(err)
+	}
+	resp, raw := doJSON(t, client, http.MethodPost, h.server.URL+"/api/rules/"+rule.ID+"/replay", map[string]any{"apply_auto_archive": true}, h.server.URL)
+	var counts map[string]any
+	if resp.StatusCode != 200 || json.Unmarshal(raw, &counts) != nil || counts["matched_count"] != float64(3) || counts["failed_count"] != float64(2) || counts["applied_count"] != float64(1) || counts["archived_count"] != float64(1) {
+		t.Fatalf("replay: %s", raw)
 	}
 }

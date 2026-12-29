@@ -37,6 +37,8 @@ const (
 	DefaultIMAPIDAddress    = "support@example.org"
 )
 
+var errEmptyBody = errors.New("returned empty body section")
+
 // ErrTruncatedFetch is returned when an IMAP BODY.PEEK[] literal ends before its declared byte length.
 var ErrTruncatedFetch = errors.New("imap fetch literal truncated before declared size")
 
@@ -655,7 +657,7 @@ func (s *goIMAPSession) FetchRawPeek(ctx context.Context, uid uint32, handle fun
 			return err
 		}
 		if !gotBody {
-			return fmt.Errorf("imap FETCH UID %d returned empty body section", uid)
+			return fmt.Errorf("imap FETCH UID %d %w", uid, errEmptyBody)
 		}
 		return nil
 	}); err != nil {

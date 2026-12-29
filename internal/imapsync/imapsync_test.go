@@ -28,6 +28,7 @@ import (
 )
 
 type fakeMessage struct {
+	fetchErr     error
 	UID          uint32
 	RemoteMsgID  string
 	Raw          []byte
@@ -256,6 +257,10 @@ func (fs *fakeIMAPSession) FetchRawPeek(_ context.Context, uid uint32, handle fu
 	if !ok {
 		fs.srv.mu.Unlock()
 		return fmt.Errorf("uid %d not found", uid)
+	}
+	if m.fetchErr != nil {
+		fs.srv.mu.Unlock()
+		return m.fetchErr
 	}
 	// BODY.PEEK[] MUST NEVER set m.Seen = true!
 	fs.srv.peekedUIDs = append(fs.srv.peekedUIDs, uid)
@@ -1772,5 +1777,49 @@ func TestOAuthAutoRefreshPreservesPersistentIMAPAuthErrorDedup(t *testing.T) {
 	if afterOAuthRecover.SyncStatus != "ok" || afterOAuthRecover.LastError != "" {
 		t.Fatalf("expected OAuth-originated auth_error to recover to ok after refresh, got status=%q last_error=%q",
 			afterOAuthRecover.SyncStatus, afterOAuthRecover.LastError)
+	}
+}
+
+func TestIsolateRepeatedFetchFailureAndPersistSentProgress(t *testing.T) {
+	ctx := context.Background()
+	store, _, _, _, _, _, mgr := setupSyncTestEnv(t)
+	acc := &db.Account{Name: "Fixture", Email: "owner@example.invalid"}
+	if err := db.CreateAccount(ctx, store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	srv := newFakeIMAPServer(true, true, false, false)
+	session := &fakeIMAPSession{srv: srv}
+	add := func(box, id string, err error) uint32 {
+		uid := srv.appendMessage(box, syntheticRawEmail("<"+id+"@example.invalid>", "a@example.invalid", "b@example.invalid", id, id), false, false)
+		srv.mailboxes[box].Messages[uid].fetchErr = err
+		return uid
+	}
+	add("INBOX", "missing", errEmptyBody)
+	last := add("INBOX", "next", nil)
+	first := add("Sent", "sent", nil)
+	bad := add("Sent", "broken", io.EOF)
+	run := func() error { return mgr.syncSessionOnce(ctx, session, acc.ID) }
+	for i := 1; i < maxMessageFailures; i++ {
+		if !errors.Is(run(), errEmptyBody) || mgr.SkippedCount(acc.ID) != 0 {
+			t.Fatal("premature skip")
+		}
+	}
+	for i := 0; i <= maxMessageFailures; i++ {
+		if !errors.Is(run(), io.EOF) {
+			t.Fatal("connection failure must remain retryable")
+		}
+	}
+	a, err := db.GetAccountByID(ctx, store.DB(), acc.ID)
+	if err != nil || a.LastUID != int64(last) || a.SentLastUID != int64(first) || mgr.SkippedCount(acc.ID) != 1 {
+		t.Fatal("incorrect progress after Sent interruption")
+	}
+	srv.mailboxes["Sent"].Messages[bad].fetchErr = ErrTruncatedFetch
+	for i := 1; i < maxMessageFailures; i++ {
+		if !errors.Is(run(), ErrTruncatedFetch) {
+			t.Fatal("premature Sent skip")
+		}
+	}
+	if err := run(); err != nil || mgr.SkippedCount(acc.ID) != 2 {
+		t.Fatalf("Sent skip failed: %v", err)
 	}
 }

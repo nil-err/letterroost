@@ -574,6 +574,7 @@ func (s *Server) handleReplayWebhookDelivery(w http.ResponseWriter, r *http.Requ
 }
 
 type webhookHistoryReplayRequest struct {
+	Cursor    string `json:"cursor"`
 	Days      int    `json:"days"`
 	EventType string `json:"event_type"`
 	Limit     int    `json:"limit"`
@@ -634,68 +635,70 @@ func (s *Server) handleReplayWebhookHistory(w http.ResponseWriter, r *http.Reque
 	}
 
 	since := s.now().UTC().AddDate(0, 0, -days)
-	msgs, err := db.ListRecentMessagesForWebhookReplay(ctx, s.store.DB(), eventType, since, 2000)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to scan historical messages")
-		return
+	var beforeTime, beforeID string
+	if req.Cursor != "" {
+		beforeTime, beforeID, _ = strings.Cut(req.Cursor, "|")
+		if _, err := time.Parse(db.TimeFormat, beforeTime); err != nil || beforeID == "" {
+			writeError(w, http.StatusBadRequest, "invalid replay cursor")
+			return
+		}
 	}
-
 	accounts, err := db.ListAccounts(ctx, s.store.DB())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load accounts")
 		return
 	}
 	accMap := make(map[string]*db.Account, len(accounts))
+	var ids []string
 	for _, a := range accounts {
-		accMap[a.ID] = a
+		if ok, _ := archive.SubscriptionMatchesAccount(sub, a); ok {
+			accMap[a.ID] = a
+			ids = append(ids, a.ID)
+		}
+	}
+	const scanLimit = 2000
+	msgs, err := db.ListRecentMessagesForWebhookReplay(ctx, s.store.DB(), eventType, since, ids, beforeTime, beforeID, scanLimit+1)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to scan historical messages")
+		return
 	}
 
 	now := s.now().UTC()
 	matched := 0
 	enqueued := 0
 	dedupSkipped := 0
-	seenKeys := make(map[string]struct{}, len(msgs))
-
-	err = s.store.WithTx(ctx, func(tx *sql.Tx) error {
-		for _, m := range msgs {
-			if enqueued >= limit {
+	scanned := 0
+	nextCursor := ""
+	err = func() error {
+		for _, candidate := range msgs {
+			if enqueued >= limit || scanned >= scanLimit {
+				last := msgs[scanned-1]
+				nextCursor = last.EventTime + "|" + last.ID
 				break
 			}
-			// Deduplicate replay batch strictly by (message_id, event_type).
-			dedupKey := m.ID + "|" + eventType
-			if _, dup := seenKeys[dedupKey]; dup {
+			scanned++
+			acc := accMap[candidate.AccountID]
+			if !archive.SubscriptionMatchesKeywordFields(sub, candidate.Subject, candidate.FromText, candidate.ToText) {
 				continue
 			}
-			seenKeys[dedupKey] = struct{}{}
-
-			// Double-check domain fact invariants inside the transaction.
+			m, err := db.GetMessageByID(ctx, s.store.DB(), candidate.ID)
+			if err != nil {
+				return err
+			}
+			if m.IsSent || m.AccountID != acc.ID {
+				continue
+			}
 			switch eventType {
 			case archive.EventMailReceived:
-				if m.IsSent || m.ReceivedAt.Before(since) {
+				if m.ReceivedAt.Before(since) {
 					continue
 				}
 			case archive.EventMailArchived:
-				if m.IsSent || m.State != db.StateRemoteRemoved || m.RemoteRemovedAt == nil || m.RemoteRemovedAt.Before(since) {
+				if m.State != db.StateRemoteRemoved || m.RemoteRemovedAt == nil || m.RemoteRemovedAt.Before(since) {
 					continue
 				}
 			}
-
-			acc := accMap[m.AccountID]
-			if acc == nil {
-				continue
-			}
-			okAcc, explicit := archive.SubscriptionMatchesAccount(sub, acc)
-			if !okAcc {
-				continue
-			}
-			if _, allowed := archive.EffectiveWebhookBodyMode(sub, acc, explicit); !allowed {
-				continue
-			}
-			if !archive.SubscriptionMatchesKeywordFields(sub, m.Subject, m.FromText, m.ToText) {
-				continue
-			}
-
-			memberships, ferr := db.ListFolderMembershipsForMessage(ctx, tx, m.ID)
+			memberships, ferr := db.ListFolderMembershipsForMessage(ctx, s.store.DB(), m.ID)
 			if ferr != nil {
 				return ferr
 			}
@@ -718,13 +721,24 @@ func (s *Server) handleReplayWebhookHistory(w http.ResponseWriter, r *http.Reque
 			}
 
 			matched++
-			atts, aerr := db.ListAttachmentsByMessage(ctx, tx, m.ID)
+			atts, aerr := db.ListAttachmentsByMessage(ctx, s.store.DB(), m.ID)
 			if aerr != nil {
 				return aerr
 			}
-			added, eerr := archive.EnqueueReplayWebhookEventTx(ctx, tx, sub, eventType, acc, m, folderPaths, atts, now)
-			if eerr != nil {
-				return eerr
+			_, explicit := archive.SubscriptionMatchesAccount(sub, acc)
+			if mode, allowed := archive.EffectiveWebhookBodyMode(sub, acc, explicit); allowed && mode != db.WebhookBodyModeMetadataOnly {
+				if err := archive.BackfillWebhookDigests(ctx, s.store.DB(), s.storage, m, atts); err != nil {
+					return err
+				}
+			}
+			var added bool
+			err = s.store.WithTx(ctx, func(tx *sql.Tx) error {
+				var err error
+				added, err = s.archive.EnqueueReplayWebhookEventTx(ctx, tx, sub, eventType, acc, m, folderPaths, atts, now)
+				return err
+			})
+			if err != nil {
+				return err
 			}
 			if added {
 				enqueued++
@@ -733,7 +747,7 @@ func (s *Server) handleReplayWebhookHistory(w http.ResponseWriter, r *http.Reque
 			}
 		}
 		return nil
-	})
+	}()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to enqueue replay deliveries")
 		return
@@ -746,7 +760,9 @@ func (s *Server) handleReplayWebhookHistory(w http.ResponseWriter, r *http.Reque
 		"subscription_id": sub.ID,
 		"event_type":      eventType,
 		"days":            days,
-		"total_scanned":   len(msgs),
+		"total_scanned":   scanned,
+		"truncated":       nextCursor != "",
+		"next_cursor":     nextCursor,
 		"matched_count":   matched,
 		"enqueued_count":  enqueued,
 		"dedup_skipped":   dedupSkipped,

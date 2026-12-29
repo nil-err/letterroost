@@ -81,16 +81,12 @@ private struct LoginCookie: Codable {
               let cookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: site.base)
                 .first(where: { $0.name == Self.name }),
               cookie.isHTTPOnly, cookie.isSecure, !cookie.value.isEmpty,
-              cookie.domain.lowercased() == site.base.host?.lowercased(),
-              let lifetime = header.split(separator: ";").compactMap({ field -> TimeInterval? in
-                  let pair = field.split(separator: "=", maxSplits: 1)
-                  guard pair.count == 2, pair[0].trimmingCharacters(in: .whitespaces).lowercased() == "max-age"
-                  else { return nil }
-                  return TimeInterval(String(pair[1]))
-              }).first, lifetime > 0, lifetime.isFinite else { throw WebError.login }
+              cookie.domain.lowercased() == site.base.host?.lowercased() else { throw WebError.login }
+        let expiration = cookie.expiresDate ?? Date().addingTimeInterval(3600)
+        guard expiration > Date() else { throw WebError.login }
         self.site = site
         value = cookie.value
-        expires = Date().addingTimeInterval(lifetime)
+        expires = expiration
     }
 
     // Match the server's Path=/ so its logout Set-Cookie also removes this cookie.

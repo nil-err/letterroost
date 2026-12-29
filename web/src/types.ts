@@ -186,6 +186,7 @@ export interface AccountDTO {
   oauth_provider?: string
   oauth_expiry?: string
   message_count: number
+  skipped_count: number
   sync_status: string
   last_sync_at?: string
   last_error: string
@@ -345,6 +346,8 @@ export interface RuleReplayResponse {
   days: number
   total_scanned: number
   matched_count: number
+  applied_count: number
+  failed_count: number
   copied_count: number
   already_linked: number
   archived_count: number
@@ -360,6 +363,8 @@ export interface WebhookHistoryReplayResponse {
   matched_count: number
   enqueued_count: number
   dedup_skipped: number
+  truncated: boolean
+  next_cursor: string
 }
 
 export type WebhookTargetType = 'generic' | 'scmax'

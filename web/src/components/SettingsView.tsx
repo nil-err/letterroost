@@ -652,7 +652,7 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
         emit_webhooks: true,
       })
       onNotify(
-        `回补完成：命中 ${res.matched_count} 封（新增归类 ${res.copied_count} 封，已在文件夹 ${res.already_linked} 封${
+        `回补完成：命中 ${res.matched_count} 封，处理成功 ${res.applied_count} 封，失败 ${res.failed_count} 封（新增归类 ${res.copied_count} 封，已在文件夹 ${res.already_linked} 封${
           res.webhooks_enqueued > 0 ? `，触发推送 ${res.webhooks_enqueued} 条` : ''
         }）`,
       )
@@ -1137,6 +1137,9 @@ export function SettingsView({ onNotify, onDataChanged }: SettingsViewProps) {
                           <span>{remoteRemoveModeLabel(a.remote_remove_mode)}</span>
                           {a.last_sync_at && (
                             <span className="tabular-nums">上次同步：{formatFullDateTime(a.last_sync_at)}</span>
+                          )}
+                          {(a.skipped_count ?? 0) > 0 && (
+                            <span className="text-red-700">服务启动后已跳过 {a.skipped_count} 封异常邮件</span>
                           )}
                           {a.message_count > 0 && (
                             <span className="tabular-nums">已归档 {a.message_count} 封</span>

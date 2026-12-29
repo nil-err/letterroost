@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -149,7 +147,7 @@ func buildSCMaxRequest(ctx context.Context, sub *db.WebhookSubscription, eventTy
 		request.Title = "[LetterRoost 认证异常] " + name
 		request.Desp = fmt.Sprintf("- 邮箱账号：%s\n- 邮箱地址：%s\n- 错误摘要：%s\n- 时间：%s",
 			markdownText(name), markdownText(event.Account.Address), markdownText(event.Error), markdownText(event.OccurredAt))
-		button = scmaxActionButton(ctx, publicBaseURL, "检查 LetterRoost 账号设置", "danger", "bell", "/settings")
+		button = scmaxActionButton(publicBaseURL, "检查 LetterRoost 账号设置", "danger", "bell", "/settings")
 	case archive.EventMailReceived, archive.EventMailArchived, archive.EventMailCollected, archive.EventMailSent:
 		msg := event.Message
 		eventLabel = map[string]string{
@@ -191,7 +189,7 @@ func buildSCMaxRequest(ctx context.Context, sub *db.WebhookSubscription, eventTy
 				request.Desp += "\n\n**摘要**\n\n" + markdownText(snippet)
 			}
 		}
-		button = scmaxActionButton(ctx, publicBaseURL, "打开 LetterRoost", "primary", "external-link", "")
+		button = scmaxActionButton(publicBaseURL, "打开 LetterRoost", "primary", "external-link", "")
 	default:
 		return nil, errors.New("unsupported SCMax event type")
 	}
@@ -227,35 +225,19 @@ func ellipsizeRunes(s string, limit int) string {
 	return s
 }
 
-func scmaxActionButton(ctx context.Context, baseURL, label, style, icon, fragment string) string {
-	policy := SSRFPolicy{AllowPrivateNetworks: false}
-	u, err := ValidateURL(baseURL, policy)
-	if err != nil || u.Scheme != "https" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return ""
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".home.arpa") {
-		return ""
-	}
-	if ip, err := netip.ParseAddr(host); err != nil {
-		if !strings.Contains(host, ".") {
-			return ""
-		}
-		dnsCtx, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		ips, err := net.DefaultResolver.LookupNetIP(dnsCtx, "ip", host)
-		if err != nil || len(ips) == 0 {
-			return ""
-		}
-		for _, ip := range ips {
-			if ValidateIP(ip, policy) != nil || !ip.IsGlobalUnicast() {
-				return ""
-			}
-		}
-	} else if !ip.IsGlobalUnicast() {
+func scmaxActionButton(baseURL, label, style, icon, fragment string) string {
+	// This URL is rendered as Markdown only. No server-side request is made.
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return ""
 	}
 
+	if port := u.Port(); port != "" {
+		if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+			return ""
+		}
+	}
 	escapedPath := strings.TrimRight(u.EscapedPath(), "/") + "/"
 	u.Path = strings.TrimRight(u.Path, "/") + "/"
 	u.RawPath = escapedPath

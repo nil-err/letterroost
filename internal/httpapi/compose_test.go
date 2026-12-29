@@ -484,7 +484,7 @@ func TestHTTPAPIM2IdentitiesDraftsAttachmentsComposeContextAndSend(t *testing.T)
 	}
 }
 
-func TestAccountHistoryLocksLoginAndPorts(t *testing.T) {
+func TestAccountHistoryLocksLoginAndIMAPButAllowsReconnect(t *testing.T) {
 	ctx := context.Background()
 	h := newComposeTestHarness(t, 256)
 	client := newAuthedClient(t, h.testAPIHarness)
@@ -507,7 +507,7 @@ func TestAccountHistoryLocksLoginAndPorts(t *testing.T) {
 		payload map[string]any
 	}{
 		{"imap-port", map[string]any{"imap_port": 1993}},
-		{"smtp-port", map[string]any{"smtp_port": 2465}},
+		{"smtp-host", map[string]any{"smtp_host": "other.invalid"}},
 		{"username", map[string]any{"username": "other-login", "password": "fixture-new"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -529,6 +529,26 @@ func TestAccountHistoryLocksLoginAndPorts(t *testing.T) {
 	if err != nil || creds.Username != "archive-login" || creds.Password != "fixture-rotated" ||
 		account.IMAPPort != 993 || account.SMTPPort != 465 {
 		t.Fatal("password-only rotation changed the login or ports")
+	}
+	resp, _ = doJSON(t, client, http.MethodPost, endpoint+"/disable", map[string]any{}, h.server.URL)
+	if resp.StatusCode != 200 {
+		t.Fatal(resp.StatusCode)
+	}
+	account, _ = db.GetAccountByID(ctx, h.store.DB(), id)
+	creds, err = h.cipher.DecryptCredentials(account.EncryptedCredentials)
+	if err != nil || creds.Username != "archive-login" || creds.HasPassword() || creds.HasOAuthToken() {
+		t.Fatal("expected only login binding")
+	}
+	resp, _ = doJSON(t, client, http.MethodPut, endpoint, map[string]any{"password": "fixture-new", "smtp_port": 2465}, h.server.URL)
+	account, _ = db.GetAccountByID(ctx, h.store.DB(), id)
+	creds, err = h.cipher.DecryptCredentials(account.EncryptedCredentials)
+	if resp.StatusCode != 200 || err != nil || creds.Username != "archive-login" || account.SyncStatus != "idle" || account.SMTPPort != 2465 {
+		t.Fatal("reconnect failed")
+	}
+	resp, _ = doJSON(t, client, http.MethodPut, endpoint, map[string]any{"auth_type": "oauth2"}, h.server.URL)
+	account, _ = db.GetAccountByID(ctx, h.store.DB(), id)
+	if resp.StatusCode != 200 || account.AuthType != "oauth2" || account.EncryptedCredentials != "" {
+		t.Fatal("upgrade failed")
 	}
 }
 

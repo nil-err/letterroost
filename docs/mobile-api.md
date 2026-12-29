@@ -100,6 +100,7 @@ iOS 客户端登录的第二步，用授权码换取会话。
 | `allow_custom_from`、`allowed_from_domains` | 是否允许自定义发件地址及允许的域名 |
 | `message_count` | 本地归档的邮件数 |
 | `sync_status`、`last_error` | 同步状态与最近一次错误 |
+| `skipped_count` | 本次服务启动以来，连续 5 次拉取正文缺失或不完整而跳过的邮件数 |
 
 ### `POST /api/accounts/{id}/sync`
 
@@ -385,11 +386,13 @@ iOS 客户端登录的第二步，用授权码换取会话。
 
 ### `POST /api/rules/{id}/replay`
 
-对近 `days` 天内命中该规则的历史邮件幂等补跑文件夹复制，可选触发带 `replay: true` 与确定性幂等 `event_id` 的 `mail.collected` 推送。
+对近 `days` 天内命中该规则的历史邮件幂等补跑文件夹复制，可选触发带 `replay: true` 与确定性幂等 `event_id` 的 `mail.collected` 推送。返回命中数 `matched_count`、处理成功数 `applied_count`、单封处理失败数 `failed_count` 和因上限未处理数 `truncated_count`。
 
 ### `POST /api/webhooks/{id}/replay-history`
 
-向已启用的 Webhook 订阅回放近 `days` 天匹配的 Envelope v2 历史事件（带 `replay: true` 与确定性幂等 `event_id`，遵守工作邮箱隔离与脱敏策略）。
+向已启用的 Webhook 订阅回放近 `days` 天匹配的 Envelope v2 历史事件（带 `replay: true` 与确定性幂等 `event_id`，遵守工作邮箱隔离与脱敏策略）。每次按订阅账号扫描最多 2,000 封，新增入队最多 `limit` 条（默认 100，最大 200）。返回实际扫描数 `total_scanned` 和是否截断 `truncated`。截断时，将 `next_cursor` 作为下一次相同请求的 `cursor` 继续扫描。
+
+`body_mode=full` 时，纯 HTML 提取的正文超过 64 KiB 索引上限，或带正文的事件超过 2 MiB 时，`message.text_body_truncated` 为 `true`。后者省略正文。需要完整正文的订阅方应按消息 ID 读取详情。
 
 ### 只读集成取证端点（仅限 Scoped PAT，拒绝 Cookie）
 

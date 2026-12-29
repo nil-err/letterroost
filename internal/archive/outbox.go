@@ -12,6 +12,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nil-err/letterroost/internal/db"
+	"github.com/nil-err/letterroost/internal/mimeparse"
+	"github.com/nil-err/letterroost/internal/storage"
 )
 
 const (
@@ -151,7 +153,7 @@ type webhookEventPayload struct {
 	OccurredAt    string                `json:"occurred_at"`
 	Replay        bool                  `json:"replay,omitempty"`
 	Account       webhookAccountPayload `json:"account"`
-	Message       webhookMessagePayload `json:"message"`
+	Message       WebhookMessagePayload `json:"message"`
 }
 
 type webhookAccountPayload struct {
@@ -169,25 +171,26 @@ type webhookAttachmentPayload struct {
 	SHA256      string `json:"sha256,omitempty"`
 }
 
-type webhookMessagePayload struct {
-	SchemaVersion   int                        `json:"schema_version"`
-	ID              string                     `json:"id"`
-	MessageID       string                     `json:"message_id,omitempty"`
-	ThreadID        string                     `json:"thread_id,omitempty"`
-	DeliveredTo     string                     `json:"delivered_to,omitempty"`
-	From            string                     `json:"from"`
-	To              string                     `json:"to"`
-	Subject         string                     `json:"subject"`
-	Date            string                     `json:"date"`
-	Snippet         string                     `json:"snippet,omitempty"`
-	TextBody        string                     `json:"text_body,omitempty"`
-	ArchivePath     string                     `json:"archive_path"`
-	Folders         []string                   `json:"folders"`
-	State           string                     `json:"state"`
-	BodyMode        string                     `json:"body_mode"`
-	HasAttachments  bool                       `json:"has_attachments"`
-	AttachmentCount int                        `json:"attachment_count"`
-	Attachments     []webhookAttachmentPayload `json:"attachments,omitempty"`
+type WebhookMessagePayload struct {
+	SchemaVersion     int                        `json:"schema_version"`
+	ID                string                     `json:"id"`
+	MessageID         string                     `json:"message_id,omitempty"`
+	ThreadID          string                     `json:"thread_id,omitempty"`
+	DeliveredTo       string                     `json:"delivered_to,omitempty"`
+	From              string                     `json:"from"`
+	To                string                     `json:"to"`
+	Subject           string                     `json:"subject"`
+	Date              string                     `json:"date"`
+	Snippet           string                     `json:"snippet,omitempty"`
+	TextBody          string                     `json:"text_body,omitempty"`
+	TextBodyTruncated bool                       `json:"text_body_truncated,omitempty"`
+	ArchivePath       string                     `json:"archive_path"`
+	Folders           []string                   `json:"folders"`
+	State             string                     `json:"state"`
+	BodyMode          string                     `json:"body_mode"`
+	HasAttachments    bool                       `json:"has_attachments"`
+	AttachmentCount   int                        `json:"attachment_count"`
+	Attachments       []webhookAttachmentPayload `json:"attachments,omitempty"`
 }
 
 func buildWebhookAttachmentPayloads(atts []*db.Attachment) []webhookAttachmentPayload {
@@ -208,6 +211,65 @@ func buildWebhookAttachmentPayloads(atts []*db.Attachment) []webhookAttachmentPa
 		})
 	}
 	return out
+}
+
+// BackfillWebhookDigests streams legacy MIME parts from the immutable archive.
+// The v11 migration intentionally left old digests empty.
+func BackfillWebhookDigests(ctx context.Context, q db.DBTX, files *storage.Manager, msg *db.Message, atts []*db.Attachment) error {
+	for _, a := range atts {
+		if a == nil || a.ContentSHA256 != "" {
+			continue
+		}
+		f, err := files.OpenArchive(msg.ArchiveRelPath)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		_, err = mimeparse.ExtractPart(f, a.PartID, h)
+		_ = f.Close()
+		if err != nil {
+			return fmt.Errorf("hash archived attachment: %w", err)
+		}
+		digest := hex.EncodeToString(h.Sum(nil))
+		if err := db.UpdateAttachmentSHA256(ctx, q, a.ID, digest); err != nil {
+			return err
+		}
+		a.ContentSHA256 = digest
+	}
+	return nil
+}
+
+func (e *Engine) marshalWebhookEvent(ctx context.Context, q db.DBTX, eventID, eventType string, replay bool,
+	account *db.Account, msg *db.Message, folders []string, atts []*db.Attachment, mode string, now time.Time) ([]byte, error) {
+	if mode != db.WebhookBodyModeMetadataOnly {
+		if err := BackfillWebhookDigests(ctx, q, e.storage, msg, atts); err != nil {
+			return nil, err
+		}
+	}
+	payload := buildWebhookEventPayload(eventID, eventType, replay, account, msg, folders, atts, mode, now)
+	if mode == db.WebhookBodyModeFull && msg.TextBodyDerived {
+		// Derived does not imply truncated. Compare with the uncapped extraction
+		// because UTF-8 boundary handling and whitespace trimming can shorten the prefix.
+		key := mimeparse.ArchiveCacheKey(msg.ArchiveRelPath, msg.ContentSHA256)
+		html, err := mimeparse.DefaultHTMLBodyCache().GetOrLoad(key, func() (string, error) {
+			f, err := e.storage.OpenArchive(msg.ArchiveRelPath)
+			if err != nil {
+				return "", err
+			}
+			defer f.Close()
+			return mimeparse.ParseHTMLBody(f), nil
+		})
+		payload.Message.TextBodyTruncated = err != nil || len(mimeparse.HTMLToPlainText(html)) > len(msg.TextBody)
+	}
+	raw, err := json.Marshal(payload)
+	// Account for JSON escaping and the entire envelope. An empty text_body
+	// also makes older consumers fetch the original when the event is too large.
+	if len(raw) > 2<<20 && payload.Message.TextBody != "" {
+		payload.Message.TextBody = ""
+		payload.Message.TextBodyTruncated = true
+		return json.Marshal(payload)
+	}
+	return raw, err
 }
 
 func buildWebhookEventPayload(
@@ -235,7 +297,7 @@ func buildWebhookEventPayload(
 			Address:     account.Email,
 			Sensitivity: account.Sensitivity,
 		},
-		Message: webhookMessagePayload{
+		Message: WebhookMessagePayload{
 			SchemaVersion:   WebhookSchemaVersion,
 			ID:              msg.ID,
 			MessageID:       msg.MessageIDHeader,
@@ -284,7 +346,7 @@ func DeterministicReplayEventID(subscriptionID, eventType, messageID string) str
 
 // EnqueueReplayWebhookEventTx evaluates sub's full policy against (account, msg, folders) and enqueues a
 // single Envelope v2 delivery with replay=true and deterministic event_id if not already present.
-func EnqueueReplayWebhookEventTx(
+func (e *Engine) EnqueueReplayWebhookEventTx(
 	ctx context.Context,
 	q db.DBTX,
 	sub *db.WebhookSubscription,
@@ -325,8 +387,7 @@ func EnqueueReplayWebhookEventTx(
 		return false, nil
 	}
 
-	payload := buildWebhookEventPayload(eventID, eventType, true, account, msg, folders, atts, effectiveBodyMode, now)
-	rawJSON, err := json.Marshal(payload)
+	rawJSON, err := e.marshalWebhookEvent(ctx, q, eventID, eventType, true, account, msg, folders, atts, effectiveBodyMode, now)
 	if err != nil {
 		return false, fmt.Errorf("marshal replay webhook payload: %w", err)
 	}
@@ -351,7 +412,7 @@ func EnqueueReplayWebhookEventTx(
 
 // enqueueWebhookEventsTx fans out a domain event into webhook_deliveries inside the active DB transaction.
 // Work accounts (sensitivity=work) are skipped by default unless explicitly opted in on the subscription.
-func enqueueWebhookEventsTx(
+func (e *Engine) enqueueWebhookEventsTx(
 	ctx context.Context,
 	q db.DBTX,
 	eventType string,
@@ -403,9 +464,7 @@ func enqueueWebhookEventsTx(
 		}
 
 		eventID := "evt_" + uuid.NewString()
-		payload := buildWebhookEventPayload(eventID, eventType, false, account, msg, folders, atts, effectiveBodyMode, now)
-
-		rawJSON, err := json.Marshal(payload)
+		rawJSON, err := e.marshalWebhookEvent(ctx, q, eventID, eventType, false, account, msg, folders, atts, effectiveBodyMode, now)
 		if err != nil {
 			return fmt.Errorf("marshal webhook payload: %w", err)
 		}
