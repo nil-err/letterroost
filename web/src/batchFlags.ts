@@ -1,6 +1,83 @@
-import type { BatchFlagsResponse, MessageDetail, MessageSummary } from './types'
+import type {
+  ActiveSelection,
+  BatchFlagsResponse,
+  MessageDetail,
+  MessageSummary,
+  QuickFilterState,
+} from './types'
 
 export type BatchFlagAction = 'mark_read' | 'mark_unread' | 'star' | 'unstar'
+
+export interface ListViewIdentity {
+  selection: ActiveSelection
+  query: string
+  offset: number
+  quickFilters: QuickFilterState
+}
+
+export function listViewKey(view: ListViewIdentity): string {
+  const sel = view.selection
+  let selKey = ''
+  if (sel.kind === 'view') {
+    selKey = `view:${sel.view}`
+  } else if (sel.kind === 'folder') {
+    selKey = `folder:${sel.folderPath}`
+  } else if (sel.kind === 'account') {
+    selKey = `account:${sel.accountId}:${sel.month || ''}`
+  } else {
+    selKey = `sent:${sel.accountId || ''}`
+  }
+  const qf = view.quickFilters
+  return `${selKey}|q:${view.query.trim()}|o:${view.offset}|u:${qf.unreadOnly ? 1 : 0}|s:${qf.starredOnly ? 1 : 0}|a:${qf.hasAttachment ? 1 : 0}`
+}
+
+export function clampPageOffset(offset: number, total: number, pageSize: number): number {
+  const safeSize = Math.max(1, pageSize)
+  if (total <= 0) return 0
+  if (offset >= total) {
+    return Math.floor((total - 1) / safeSize) * safeSize
+  }
+  return Math.max(0, offset)
+}
+
+export function doesFlagChangeAffectView(
+  selection: ActiveSelection,
+  quickFilters: QuickFilterState,
+  flags: { is_read?: boolean; is_starred?: boolean },
+): boolean {
+  if (flags.is_read !== undefined && quickFilters.unreadOnly) {
+    return true
+  }
+  if (
+    flags.is_starred !== undefined &&
+    (quickFilters.starredOnly || (selection.kind === 'view' && selection.view === 'starred'))
+  ) {
+    return true
+  }
+  return false
+}
+
+export interface PostBatchFlagsPlan {
+  sameView: boolean
+  applyOptimisticListUpdate: boolean
+  restoreCheckedIds: Set<string> | null
+  refreshView: ListViewIdentity | null
+}
+
+export function resolvePostBatchFlagsPlan(opts: {
+  startedView: ListViewIdentity
+  currentView: ListViewIdentity
+  isDraftsView: boolean
+  failedIds: Set<string>
+}): PostBatchFlagsPlan {
+  const sameView = listViewKey(opts.startedView) === listViewKey(opts.currentView)
+  return {
+    sameView,
+    applyOptimisticListUpdate: sameView,
+    restoreCheckedIds: sameView ? opts.failedIds : null,
+    refreshView: opts.isDraftsView ? null : opts.currentView,
+  }
+}
 
 export function batchFlagPayloadForAction(action: BatchFlagAction): { is_read?: boolean; is_starred?: boolean } {
   switch (action) {

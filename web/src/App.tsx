@@ -12,8 +12,13 @@ import {
   applyBatchFlagsToDetail,
   applyBatchFlagsToList,
   batchFlagPayloadForAction,
+  clampPageOffset,
+  doesFlagChangeAffectView,
+  listViewKey,
+  resolvePostBatchFlagsPlan,
   summarizeBatchFlagsResult,
   type BatchFlagAction,
+  type ListViewIdentity,
 } from './batchFlags'
 import { ComposeModal } from './components/ComposeModal'
 import { DraftList } from './components/DraftList'
@@ -105,6 +110,15 @@ export default function App() {
   const selectedIdRef = useRef<string | null>(null)
   const listReqSeqRef = useRef(0)
   const detailReqSeqRef = useRef(0)
+  const listViewRef = useRef<ListViewIdentity>({
+    selection,
+    query: appliedQuery,
+    offset,
+    quickFilters,
+  })
+  listViewRef.current = { selection, query: appliedQuery, offset, quickFilters }
+  const isDraftsViewRef = useRef(isUnifiedViewSelected(selection, 'drafts'))
+  isDraftsViewRef.current = isUnifiedViewSelected(selection, 'drafts')
   const [activeMessage, setActiveMessage] = useState<MessageDetail | null>(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
@@ -310,6 +324,12 @@ export default function App() {
     ) => {
       const silent = Boolean(options?.silent)
       const seq = ++listReqSeqRef.current
+      const requestedKey = listViewKey({
+        selection: curSel,
+        query: q,
+        offset: curOffset,
+        quickFilters: curQuickFilters,
+      })
       if (!silent) {
         setLoadingList(true)
       }
@@ -322,6 +342,15 @@ export default function App() {
         })
         const res = await api.listMessages(params)
         if (seq !== listReqSeqRef.current) return
+        if (requestedKey !== listViewKey(listViewRef.current)) return
+        const clampedOffset = clampPageOffset(curOffset, res.total, PAGE_SIZE)
+        if (clampedOffset !== curOffset && res.total > 0) {
+          setOffset(clampedOffset)
+          return
+        }
+        if (clampedOffset !== curOffset && res.total === 0) {
+          setOffset(0)
+        }
         setMessages(res.items)
         setTotal(res.total)
         if (silent) {
@@ -638,20 +667,40 @@ export default function App() {
       if (batchFlaggingRef.current || checkedIds.size === 0) return
       const messageIds = Array.from(checkedIds)
       const flags = batchFlagPayloadForAction(action)
+      const startedView = listViewRef.current
       batchFlaggingRef.current = true
       setBatchFlagging(true)
       try {
         const res = await api.batchFlags({ message_ids: messageIds, ...flags })
         const updatedSet = new Set(res.updated)
-        setMessages((prev) => applyBatchFlagsToList(prev, updatedSet, flags))
         setActiveMessage((prev) => applyBatchFlagsToDetail(prev, updatedSet, flags))
         const summary = summarizeBatchFlagsResult(action, res)
         notify(summary.message, summary.isError)
-        setCheckedIds(summary.failedIds)
-        await Promise.all([
-          loadNav(),
-          loadMessages(selection, appliedQuery, offset, quickFilters, { silent: true }),
-        ])
+        const plan = resolvePostBatchFlagsPlan({
+          startedView,
+          currentView: listViewRef.current,
+          isDraftsView: isDraftsViewRef.current,
+          failedIds: summary.failedIds,
+        })
+        if (plan.applyOptimisticListUpdate) {
+          setMessages((prev) => applyBatchFlagsToList(prev, updatedSet, flags))
+        }
+        if (plan.restoreCheckedIds !== null) {
+          setCheckedIds(plan.restoreCheckedIds)
+        }
+        const refreshTasks: Promise<unknown>[] = [loadNav()]
+        if (plan.refreshView) {
+          refreshTasks.push(
+            loadMessages(
+              plan.refreshView.selection,
+              plan.refreshView.query,
+              plan.refreshView.offset,
+              plan.refreshView.quickFilters,
+              { silent: true },
+            ),
+          )
+        }
+        await Promise.all(refreshTasks)
       } catch (err) {
         notify(err instanceof ApiError ? err.message : '批量更新邮件标记失败', true)
       } finally {
@@ -659,7 +708,7 @@ export default function App() {
         setBatchFlagging(false)
       }
     },
-    [checkedIds, notify, loadNav, loadMessages, selection, appliedQuery, offset, quickFilters],
+    [checkedIds, notify, loadNav, loadMessages],
   )
 
   const handleToggleFlags = useCallback(
@@ -677,11 +726,24 @@ export default function App() {
             : prev,
         )
         void loadNav()
+        const latestView = listViewRef.current
+        if (
+          !isDraftsViewRef.current &&
+          doesFlagChangeAffectView(latestView.selection, latestView.quickFilters, flags)
+        ) {
+          void loadMessages(
+            latestView.selection,
+            latestView.query,
+            latestView.offset,
+            latestView.quickFilters,
+            { silent: true },
+          )
+        }
       } catch (err) {
         notify(err instanceof ApiError ? err.message : '更新状态失败', true)
       }
     },
-    [loadNav, notify],
+    [loadNav, loadMessages, notify],
   )
 
   // Global keyboard shortcuts: `/` focus search, `n` compose, `r` reply, `a` reply all, `f` forward, `e` remove from remote inbox, `c` copy to Collect.

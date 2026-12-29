@@ -133,7 +133,7 @@ export function MessageList({
         </div>
 
         {/* Pagination */}
-        {total > limit && (
+        {(total > limit || offset > 0) && (
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
@@ -145,7 +145,7 @@ export function MessageList({
               <ChevronLeft className="w-4 h-4" />
             </button>
             <span className="text-[11px] text-ds-ink-secondary tabular-nums">
-              {offset + 1}–{Math.min(offset + messages.length, total)}
+              {messages.length > 0 ? `${offset + 1}–${Math.min(offset + messages.length, total)}` : `0/${total}`}
             </span>
             <button
               type="button"
