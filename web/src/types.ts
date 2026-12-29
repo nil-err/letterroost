@@ -1,8 +1,83 @@
 export interface AuthMe {
   authenticated: boolean
   username: string
+  user?: {
+    id: string
+    username: string
+  }
+  session_id?: string
+  platform?: 'web' | 'ios' | 'macos' | string
+  session_kind?: 'web' | 'mobile' | 'native' | string
+  device_label?: string
   totp_enabled: boolean
+  recovery_code_used?: boolean
+  remaining_recovery_codes?: number
+  reauth_expires_at?: string | null
   expires_at?: string
+  absolute_expires_at?: string
+}
+
+export interface ReauthResponse {
+  reauthed: true
+  reauth_expires_at: string
+  reauth_window_seconds: number
+}
+
+export interface SessionDTO {
+  id: string
+  session_kind: 'web' | 'mobile' | string
+  platform: 'web' | 'ios' | 'macos' | string
+  device_label: string
+  created_at: string
+  last_seen_at: string | null
+  expires_at: string
+  absolute_expires_at: string
+  is_current: boolean
+}
+
+export interface TOTPStatusResponse {
+  enabled: boolean
+  confirmed_at: string | null
+  remaining_recovery_codes: number
+}
+
+export interface TOTPStartResponse {
+  enrollment_id: string
+  secret_base32: string
+  otpauth_uri: string
+  expires_at: string
+}
+
+export interface TOTPRecoveryResponse {
+  enabled: boolean
+  recovery_codes: string[]
+}
+
+export interface TOTPDisableResponse {
+  enabled: false
+}
+
+export interface BatchFlagFailure {
+  id: string
+  error: string
+}
+
+export interface BatchFlagsRequest {
+  message_ids: string[]
+  is_read?: boolean
+  is_starred?: boolean
+  collect?: boolean
+}
+
+export interface BatchFlagsResponse {
+  updated: string[]
+  failed: BatchFlagFailure[]
+}
+
+export interface QuickFilterState {
+  unreadOnly: boolean
+  starredOnly: boolean
+  hasAttachment: boolean
 }
 
 export interface EmailAddress {
@@ -426,6 +501,7 @@ export interface MCPTokenDTO {
   id: string
   name: string
   token_prefix: string
+  legacy_format?: boolean
   scopes: string[]
   account_scopes: string[]
   enabled: boolean

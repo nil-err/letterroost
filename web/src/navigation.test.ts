@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  EMPTY_QUICK_FILTERS,
   buildMessageListParams,
   defaultComposeAccountId,
+  hasActiveQuickFilters,
   isAccountArchiveSelected,
   isAccountMonthSelected,
   isArchiveSentAccountSelected,
@@ -10,6 +12,7 @@ import {
   isFolderSelected,
   isUnifiedViewSelected,
   makeArchiveSentSelection,
+  parseRouteHash,
   selectionSubtitle,
   type UnifiedViewKey,
 } from './navigation.ts'
@@ -217,5 +220,55 @@ describe('Sidebar Sent tree navigation helpers', () => {
     for (const tc of cases) {
       assert.deepEqual(countHighlightedItems(tc.selection), [tc.expected])
     }
+  })
+
+  it('maps QuickFilterBar state cleanly to server /api/messages query params', () => {
+    assert.equal(hasActiveQuickFilters(EMPTY_QUICK_FILTERS), false)
+
+    const inbox: ActiveSelection = { kind: 'view', view: 'inbox', label: '收件箱' }
+    assert.deepEqual(
+      buildMessageListParams(inbox, {
+        limit: 50,
+        offset: 0,
+        quickFilters: { unreadOnly: true, starredOnly: false, hasAttachment: true },
+      }),
+      {
+        limit: 50,
+        offset: 0,
+        q: undefined,
+        view: 'inbox',
+        unread_only: '1',
+        has_attachment: '1',
+      },
+    )
+
+    const folder: ActiveSelection = { kind: 'folder', folderPath: 'Collect', label: 'Collect' }
+    assert.deepEqual(
+      buildMessageListParams(folder, {
+        limit: 50,
+        offset: 0,
+        quickFilters: { unreadOnly: true, starredOnly: true, hasAttachment: false },
+      }),
+      {
+        limit: 50,
+        offset: 0,
+        q: undefined,
+        folder: 'Collect',
+        unread_only: '1',
+        view: 'starred',
+      },
+    )
+  })
+
+  it('parses both #/settings/security and #settings/security hash formats and redirects legacy mcp tab', () => {
+    assert.deepEqual(parseRouteHash('#/settings/security'), { page: 'settings', tab: 'security' })
+    assert.deepEqual(parseRouteHash('#settings/security'), { page: 'settings', tab: 'security' })
+    assert.deepEqual(parseRouteHash('#/settings/mcp'), { page: 'settings', tab: 'security' })
+    assert.deepEqual(parseRouteHash('#settings/webhooks'), { page: 'settings', tab: 'webhooks' })
+    assert.deepEqual(parseRouteHash('#/settings/rules'), { page: 'settings', tab: 'rules' })
+    assert.deepEqual(parseRouteHash('#/settings'), { page: 'settings', tab: 'accounts' })
+    assert.deepEqual(parseRouteHash('#/drafts/drf_123'), { page: 'mail', draftId: 'drf_123' })
+    assert.deepEqual(parseRouteHash('#/mail'), { page: 'mail' })
+    assert.deepEqual(parseRouteHash(''), { page: 'mail' })
   })
 })

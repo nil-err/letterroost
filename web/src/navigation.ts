@@ -1,11 +1,55 @@
-import type { ActiveSelection } from './types'
+import type { ActiveSelection, QuickFilterState } from './types'
 
 export type UnifiedViewKey = 'inbox' | 'starred' | 'drafts' | 'sent' | 'all' | 'legacy_temp'
+
+export type SettingsTab = 'accounts' | 'rules' | 'webhooks' | 'security'
+
+export type ParsedRouteHash =
+  | { page: 'mail'; draftId?: string }
+  | { page: 'settings'; tab: SettingsTab }
+
+export const EMPTY_QUICK_FILTERS: QuickFilterState = {
+  unreadOnly: false,
+  starredOnly: false,
+  hasAttachment: false,
+}
+
+export function hasActiveQuickFilters(filters: QuickFilterState): boolean {
+  return filters.unreadOnly || filters.starredOnly || filters.hasAttachment
+}
 
 export interface MessageListParamOptions {
   query?: string
   limit: number
   offset: number
+  quickFilters?: QuickFilterState
+}
+
+/**
+ * Parse both `#/settings/security` and `#settings/security` hash formats cleanly
+ * so legacy links (`/#settings/security`, `#/settings/mcp`) and SPA navigation stay consistent.
+ */
+export function parseRouteHash(rawHash: string): ParsedRouteHash {
+  const normalized = rawHash.replace(/^#\/?/, '').trim()
+  if (normalized === 'settings' || normalized.startsWith('settings/')) {
+    const sub = normalized.slice('settings'.length).replace(/^\/+/, '').split(/[/?#]/)[0] || ''
+    switch (sub) {
+      case 'rules':
+        return { page: 'settings', tab: 'rules' }
+      case 'webhooks':
+        return { page: 'settings', tab: 'webhooks' }
+      case 'security':
+      case 'mcp':
+        return { page: 'settings', tab: 'security' }
+      default:
+        return { page: 'settings', tab: 'accounts' }
+    }
+  }
+  const draftMatch = normalized.match(/^drafts\/([^/?#]+)/)
+  if (draftMatch) {
+    return { page: 'mail', draftId: decodeURIComponent(draftMatch[1]) }
+  }
+  return { page: 'mail' }
 }
 
 export function makeArchiveSentSelection(account?: { id: string; name: string }): ActiveSelection {
@@ -47,6 +91,20 @@ export function buildMessageListParams(
       params.account_id = selection.accountId
     }
   }
+
+  const qf = options.quickFilters
+  if (qf) {
+    if (qf.unreadOnly) {
+      params.unread_only = '1'
+    }
+    if (qf.hasAttachment) {
+      params.has_attachment = '1'
+    }
+    if (qf.starredOnly) {
+      params.view = 'starred'
+    }
+  }
+
   return params
 }
 

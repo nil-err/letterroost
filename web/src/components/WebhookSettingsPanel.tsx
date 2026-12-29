@@ -299,6 +299,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       setSecretInput('')
       await refreshAll()
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '保存订阅失败', true)
     }
   }
@@ -312,6 +313,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       onNotify(`已${wh.enabled ? '暂停' : '启用'}「${wh.name}」`)
       await refreshAll()
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '切换状态失败', true)
     }
   }
@@ -323,6 +325,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       onNotify(`已删除订阅「${wh.name}」`)
       await refreshAll()
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '删除订阅失败', true)
     }
   }
@@ -341,6 +344,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       }
       await loadDeliveries(filterStatus, filterSubId)
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '测试推送失败', true)
     } finally {
       setTestingId(null)
@@ -370,6 +374,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       )
       await loadDeliveries(filterStatus, filterSubId)
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '历史回放失败', true)
     } finally {
       setReplayingHistoryId(null)
@@ -390,6 +395,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       }
       await loadDeliveries(filterStatus, filterSubId)
     } catch (err) {
+      if (err instanceof ApiError && err.isReauthCancelled) return
       onNotify(err instanceof ApiError ? err.message : '重放失败', true)
     } finally {
       setReplayingId(null)
