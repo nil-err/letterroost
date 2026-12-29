@@ -189,7 +189,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			}
 			return
 		}
-		sensitive := strings.HasPrefix(p, "/api/accounts") ||
+		sensitive := (strings.HasPrefix(p, "/api/accounts") && r.Pattern != "POST /api/accounts/{id}/sync") ||
 			strings.HasPrefix(p, "/api/webhooks") ||
 			strings.HasPrefix(p, "/api/mcp/tokens") ||
 			strings.HasPrefix(p, "/api/auth/totp/") ||

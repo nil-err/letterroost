@@ -445,3 +445,27 @@ func TestV12LoginFailureRollsBackFactor(t *testing.T) {
 	response(t, apiCall(s, "POST", "/api/mobile/auth/login", "", "", login), 200)
 	response(t, apiCall(s, "POST", "/api/mobile/auth/login", "", "", login), 401)
 }
+
+func TestV12ManualSyncWithoutReauth(t *testing.T) {
+	f := newSessionFixture(t)
+	s := f.open()
+	acc := &db.Account{Name: "Demo", Email: "demo@example.invalid", SyncStatus: "idle"}
+	if err := db.CreateAccount(t.Context(), f.store.DB(), acc); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/accounts/" + acc.ID
+	web := f.login(s, "first-password")
+	for _, cookie := range []string{web, f.mobileSession(s, web)} {
+		f.call(s, "POST", path+"/sync", cookie, "{}", 202)
+		for _, op := range []struct{ method, path string }{
+			{"POST", "/api/accounts"},
+			{"PUT", path},
+			{"DELETE", path},
+		} {
+			w := f.call(s, op.method, op.path, cookie, "{}", 403)
+			if response(t, w, 403)["code"] != "reauth_required" {
+				t.Fatalf("%s %s did not require reauthentication", op.method, op.path)
+			}
+		}
+	}
+}
