@@ -146,26 +146,29 @@ describe('Batch flags helpers', () => {
     assert.equal(clampPageOffset(0, 12, 50), 0)
   })
 
-  it('P1-2: prevents stale batch-flags closure from overwriting newly switched view or restoring old selection', async () => {
-    const startedView: ListViewIdentity = {
+  it('P1-2: drops stale batch-flags settlement on A->B interleaving, A->B->A return, and in-flight selection changes', async () => {
+    const viewA: ListViewIdentity = {
       selection: { kind: 'view', view: 'inbox', label: '收件箱' },
       query: '',
       offset: 0,
       quickFilters: { ...EMPTY_QUICK_FILTERS, unreadOnly: true },
     }
-    const switchedView: ListViewIdentity = {
+    const viewB: ListViewIdentity = {
       selection: { kind: 'folder', folderPath: 'Collect', label: 'Collect' },
       query: 'invoice',
       offset: 0,
       quickFilters: EMPTY_QUICK_FILTERS,
     }
 
-    assert.notEqual(listViewKey(startedView), listViewKey(switchedView))
+    assert.notEqual(listViewKey(viewA), listViewKey(viewB))
 
-    // Simulate an in-flight batch request while the user switches views mid-flight
-    let latestView: ListViewIdentity = startedView
+    // Scenario 1: A -> B interleaving while batch-flags is in flight
+    let viewGen = 1
+    let selectionGen = 1
+    const startedViewGen = viewGen
+    const startedSelectionGen = selectionGen
+    let currentView: ListViewIdentity = viewA
     let currentChecked = new Set<string>(['m1', 'm2'])
-    const refreshedViews: string[] = []
 
     const delayedBatch = new Promise<{ updated: string[]; failed: { id: string; error: string }[] }>(
       (resolve) => {
@@ -175,60 +178,82 @@ describe('Batch flags helpers', () => {
       },
     )
 
-    // User switches to Collect folder before batch completes and checks a different message m9
-    latestView = switchedView
+    // Switch A -> B: bump viewGen + clear selection immediately, then user selects m9 on B
+    viewGen += 1
+    selectionGen += 1
+    currentView = viewB
+    currentChecked = new Set()
+    selectionGen += 1
     currentChecked = new Set(['m9'])
 
     const res = await delayedBatch
     const summary = summarizeBatchFlagsResult('mark_read', res)
-    const plan = resolvePostBatchFlagsPlan({
-      startedView,
-      currentView: latestView,
+    const abPlan = resolvePostBatchFlagsPlan({
+      startedViewGen,
+      currentViewGen: viewGen,
+      startedSelectionGen,
+      currentSelectionGen: selectionGen,
+      currentView,
       isDraftsView: false,
       failedIds: summary.failedIds,
     })
 
-    assert.equal(plan.sameView, false)
-    assert.equal(plan.applyOptimisticListUpdate, false)
-    assert.equal(plan.restoreCheckedIds, null)
-    assert.deepEqual(plan.refreshView, switchedView)
-
-    if (plan.restoreCheckedIds !== null) {
-      currentChecked = plan.restoreCheckedIds
-    }
-    if (plan.refreshView) {
-      refreshedViews.push(listViewKey(plan.refreshView))
-    }
-
-    // Switched view's checked selection and view query remain intact (never overwritten by stale Inbox closure)
+    // Neither steals B's list request sequence nor restores A's failed selection
+    assert.equal(abPlan.sameView, false)
+    assert.equal(abPlan.applyOptimisticListUpdate, false)
+    assert.equal(abPlan.restoreCheckedIds, null)
+    assert.equal(abPlan.refreshView, null)
     assert.deepEqual([...currentChecked], ['m9'])
-    assert.deepEqual(refreshedViews, [listViewKey(switchedView)])
 
-    // When user stays on the same view, failed IDs ARE restored and same view is refreshed
-    const sameViewPlan = resolvePostBatchFlagsPlan({
-      startedView,
-      currentView: startedView,
+    // Scenario 2: A -> B -> A (same listViewKey, but monotonic viewGen advanced!)
+    viewGen += 1
+    selectionGen += 1
+    currentView = viewA
+    currentChecked = new Set(['m_new_on_A'])
+
+    const abaPlan = resolvePostBatchFlagsPlan({
+      startedViewGen,
+      currentViewGen: viewGen,
+      startedSelectionGen,
+      currentSelectionGen: selectionGen,
+      currentView,
       isDraftsView: false,
       failedIds: summary.failedIds,
     })
-    assert.equal(sameViewPlan.sameView, true)
-    assert.equal(sameViewPlan.applyOptimisticListUpdate, true)
-    assert.deepEqual([...(sameViewPlan.restoreCheckedIds ?? [])], ['m2'])
-    assert.deepEqual(sameViewPlan.refreshView, startedView)
+    assert.equal(abaPlan.sameView, false)
+    assert.equal(abaPlan.applyOptimisticListUpdate, false)
+    assert.equal(abaPlan.restoreCheckedIds, null)
+    assert.equal(abaPlan.refreshView, null)
+    assert.deepEqual([...currentChecked], ['m_new_on_A'])
 
-    // When user switched to Drafts view, no mail list refresh is dispatched
-    const draftsPlan = resolvePostBatchFlagsPlan({
-      startedView,
-      currentView: {
-        selection: { kind: 'view', view: 'drafts', label: '草稿箱' },
-        query: '',
-        offset: 0,
-        quickFilters: EMPTY_QUICK_FILTERS,
-      },
-      isDraftsView: true,
+    // Scenario 3: Stayed on A (same viewGen) but user changed selection in-flight
+    const editedSelPlan = resolvePostBatchFlagsPlan({
+      startedViewGen: 5,
+      currentViewGen: 5,
+      startedSelectionGen: 10,
+      currentSelectionGen: 11,
+      currentView: viewA,
+      isDraftsView: false,
       failedIds: summary.failedIds,
     })
-    assert.equal(draftsPlan.refreshView, null)
-    assert.equal(draftsPlan.restoreCheckedIds, null)
+    assert.equal(editedSelPlan.sameView, true)
+    assert.equal(editedSelPlan.applyOptimisticListUpdate, true)
+    assert.equal(editedSelPlan.restoreCheckedIds, null)
+    assert.deepEqual(editedSelPlan.refreshView, viewA)
+
+    // Scenario 4: Stayed on A with untouched selection -> restores failed IDs and refreshes A
+    const intactPlan = resolvePostBatchFlagsPlan({
+      startedViewGen: 5,
+      currentViewGen: 5,
+      startedSelectionGen: 10,
+      currentSelectionGen: 10,
+      currentView: viewA,
+      isDraftsView: false,
+      failedIds: summary.failedIds,
+    })
+    assert.equal(intactPlan.sameView, true)
+    assert.equal(intactPlan.applyOptimisticListUpdate, true)
+    assert.deepEqual([...(intactPlan.restoreCheckedIds ?? [])], ['m2'])
+    assert.deepEqual(intactPlan.refreshView, viewA)
   })
 })

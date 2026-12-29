@@ -65,17 +65,21 @@ export interface PostBatchFlagsPlan {
 }
 
 export function resolvePostBatchFlagsPlan(opts: {
-  startedView: ListViewIdentity
+  startedViewGen: number
+  currentViewGen: number
+  startedSelectionGen: number
+  currentSelectionGen: number
   currentView: ListViewIdentity
   isDraftsView: boolean
   failedIds: Set<string>
 }): PostBatchFlagsPlan {
-  const sameView = listViewKey(opts.startedView) === listViewKey(opts.currentView)
+  const sameView = opts.startedViewGen === opts.currentViewGen
+  const sameSelection = sameView && opts.startedSelectionGen === opts.currentSelectionGen
   return {
     sameView,
     applyOptimisticListUpdate: sameView,
-    restoreCheckedIds: sameView ? opts.failedIds : null,
-    refreshView: opts.isDraftsView ? null : opts.currentView,
+    restoreCheckedIds: sameSelection ? opts.failedIds : null,
+    refreshView: sameView && !opts.isDraftsView ? opts.currentView : null,
   }
 }
 

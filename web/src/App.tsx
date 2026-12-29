@@ -110,6 +110,8 @@ export default function App() {
   const selectedIdRef = useRef<string | null>(null)
   const listReqSeqRef = useRef(0)
   const detailReqSeqRef = useRef(0)
+  const viewGenRef = useRef(0)
+  const selectionGenRef = useRef(0)
   const listViewRef = useRef<ListViewIdentity>({
     selection,
     query: appliedQuery,
@@ -119,6 +121,12 @@ export default function App() {
   listViewRef.current = { selection, query: appliedQuery, offset, quickFilters }
   const isDraftsViewRef = useRef(isUnifiedViewSelected(selection, 'drafts'))
   isDraftsViewRef.current = isUnifiedViewSelected(selection, 'drafts')
+
+  const bumpViewAndClearSelection = useCallback(() => {
+    viewGenRef.current += 1
+    selectionGenRef.current += 1
+    setCheckedIds(new Set())
+  }, [])
   const [activeMessage, setActiveMessage] = useState<MessageDetail | null>(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
@@ -158,6 +166,7 @@ export default function App() {
     const draftId = targetDraftId || (parsed.page === 'mail' ? parsed.draftId : undefined)
     if (!draftId) return
     setPage('mail')
+    bumpViewAndClearSelection()
     setSelection({ kind: 'view', view: 'drafts', label: '草稿箱' })
     try {
       const res = await api.getDraft(draftId)
@@ -324,6 +333,7 @@ export default function App() {
     ) => {
       const silent = Boolean(options?.silent)
       const seq = ++listReqSeqRef.current
+      const requestedViewGen = viewGenRef.current
       const requestedKey = listViewKey({
         selection: curSel,
         query: q,
@@ -342,7 +352,7 @@ export default function App() {
         })
         const res = await api.listMessages(params)
         if (seq !== listReqSeqRef.current) return
-        if (requestedKey !== listViewKey(listViewRef.current)) return
+        if (requestedViewGen !== viewGenRef.current || requestedKey !== listViewKey(listViewRef.current)) return
         const clampedOffset = clampPageOffset(curOffset, res.total, PAGE_SIZE)
         if (clampedOffset !== curOffset && res.total > 0) {
           setOffset(clampedOffset)
@@ -667,7 +677,8 @@ export default function App() {
       if (batchFlaggingRef.current || checkedIds.size === 0) return
       const messageIds = Array.from(checkedIds)
       const flags = batchFlagPayloadForAction(action)
-      const startedView = listViewRef.current
+      const startedViewGen = viewGenRef.current
+      const startedSelectionGen = selectionGenRef.current
       batchFlaggingRef.current = true
       setBatchFlagging(true)
       try {
@@ -677,7 +688,10 @@ export default function App() {
         const summary = summarizeBatchFlagsResult(action, res)
         notify(summary.message, summary.isError)
         const plan = resolvePostBatchFlagsPlan({
-          startedView,
+          startedViewGen,
+          currentViewGen: viewGenRef.current,
+          startedSelectionGen,
+          currentSelectionGen: selectionGenRef.current,
           currentView: listViewRef.current,
           isDraftsView: isDraftsViewRef.current,
           failedIds: summary.failedIds,
@@ -887,6 +901,7 @@ export default function App() {
             <form
               onSubmit={(e) => {
                 e.preventDefault()
+                bumpViewAndClearSelection()
                 setOffset(0)
                 setAppliedQuery(searchInput)
                 setSearchFocused(false)
@@ -908,6 +923,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    bumpViewAndClearSelection()
                     setSearchInput('')
                     setAppliedQuery('')
                     setOffset(0)
@@ -955,6 +971,7 @@ export default function App() {
                             searchInput,
                             active ? '' : opt.value,
                           )
+                          bumpViewAndClearSelection()
                           setSearchInput(nextQuery)
                           setAppliedQuery(nextQuery)
                           setOffset(0)
@@ -976,6 +993,7 @@ export default function App() {
                       onMouseDown={(e) => {
                         e.preventDefault()
                         const nextQuery = applyStateFilterToQuery(searchInput, '')
+                        bumpViewAndClearSelection()
                         setSearchInput(nextQuery)
                         setAppliedQuery(nextQuery)
                         setOffset(0)
@@ -1087,6 +1105,7 @@ export default function App() {
                 nav={nav}
                 selection={selection}
                 onSelect={(sel) => {
+                  bumpViewAndClearSelection()
                   setSelection(sel)
                   setQuickFilters(EMPTY_QUICK_FILTERS)
                   setOffset(0)
@@ -1116,6 +1135,7 @@ export default function App() {
                     await api.deleteFolder(id)
                     notify(`已删除处理夹「${p}」（本地归档原件保留完好）`)
                     if (selection.kind === 'folder' && selection.folderPath === p) {
+                      bumpViewAndClearSelection()
                       setSelection({ kind: 'view', view: 'inbox', label: '收件箱' })
                     }
                     await refreshWorkspace()
@@ -1182,11 +1202,13 @@ export default function App() {
                   quickFilters={quickFilters}
                   isStarredView={isUnifiedViewSelected(selection, 'starred')}
                   onChangeQuickFilters={(next) => {
+                    bumpViewAndClearSelection()
                     setQuickFilters(next)
                     setOffset(0)
                   }}
                   onSelectMessage={handleSelectMessage}
                   onToggleCheck={(id) => {
+                    selectionGenRef.current += 1
                     setCheckedIds((prev) => {
                       const next = new Set(prev)
                       if (next.has(id)) next.delete(id)
@@ -1195,6 +1217,7 @@ export default function App() {
                     })
                   }}
                   onToggleCheckAll={() => {
+                    selectionGenRef.current += 1
                     setCheckedIds((prev) => {
                       if (messages.length > 0 && messages.every((m) => prev.has(m.id))) {
                         return new Set()
@@ -1202,11 +1225,17 @@ export default function App() {
                       return new Set(messages.map((m) => m.id))
                     })
                   }}
-                  onClearChecked={() => setCheckedIds(new Set())}
+                  onClearChecked={() => {
+                    selectionGenRef.current += 1
+                    setCheckedIds(new Set())
+                  }}
                   onBatchFlags={handleBatchFlags}
                   onBatchRemoveRemote={handleBatchRemoveRemote}
                   onToggleStar={async (m) => handleToggleFlags(m.id, { is_starred: !m.is_starred })}
-                  onPageChange={(nextOffset) => setOffset(nextOffset)}
+                  onPageChange={(nextOffset) => {
+                    bumpViewAndClearSelection()
+                    setOffset(nextOffset)
+                  }}
                 />
               )}
             </div>
