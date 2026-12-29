@@ -19,7 +19,7 @@ public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
     private let onImageLoaded: (@MainActor () -> Void)?
 
     private var activeFetches: [ObjectIdentifier: ActiveFetch] = [:]
-    private var stoppedTasks = Set<ObjectIdentifier>()
+    private var stoppedFetchIDs = Set<UUID>()
 
     public init(
         session: SessionCoordinator?,
@@ -38,7 +38,6 @@ public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
 
     public func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         let taskKey = ObjectIdentifier(urlSchemeTask as AnyObject)
-        stoppedTasks.remove(taskKey)
 
         guard let url = urlSchemeTask.request.url,
               let resolution = InlineImagePolicy.validateRequest(
@@ -63,17 +62,25 @@ public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
+        let budgetRef = budget
         let task = Task { @MainActor [weak self] in
+            // P1-7 fix: release reserved budget ONLY in defer after the underlying network transfer
+            // finishes or unwinds cancellation, preventing stop()+restart churn from exceeding caps.
             defer {
+                budgetRef.release(reservation)
                 if let self {
-                    self.activeFetches.removeValue(forKey: taskKey)
-                    self.budget.release(reservation)
+                    self.stoppedFetchIDs.remove(reservation.id)
+                    if self.activeFetches[taskKey]?.reservation.id == reservation.id {
+                        self.activeFetches.removeValue(forKey: taskKey)
+                    }
                 }
             }
-            guard let self else { return }
+            guard !Task.isCancelled, let self, !self.stoppedFetchIDs.contains(reservation.id) else {
+                return
+            }
             do {
                 let data = try await session.request(resolution.apiPath, expectedScope: capturedScope)
-                guard !Task.isCancelled, !self.stoppedTasks.contains(taskKey) else { return }
+                guard !Task.isCancelled, !self.stoppedFetchIDs.contains(reservation.id) else { return }
                 guard self.budget.finalize(reservation, data: data, mimeType: resolution.mimeType) else {
                     self.failNotFound(urlSchemeTask, url: url)
                     return
@@ -81,7 +88,7 @@ public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
                 self.deliver(data: data, mimeType: resolution.mimeType, url: url, to: urlSchemeTask)
                 self.onImageLoaded?()
             } catch {
-                guard !Task.isCancelled, !self.stoppedTasks.contains(taskKey) else { return }
+                guard !Task.isCancelled, !self.stoppedFetchIDs.contains(reservation.id) else { return }
                 self.failNotFound(urlSchemeTask, url: url)
             }
         }
@@ -90,10 +97,11 @@ public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
 
     public func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
         let taskKey = ObjectIdentifier(urlSchemeTask as AnyObject)
-        stoppedTasks.insert(taskKey)
         if let active = activeFetches.removeValue(forKey: taskKey) {
+            stoppedFetchIDs.insert(active.reservation.id)
+            // Cancel propagates through SessionCoordinator to underlying URLSession; budget is
+            // released exclusively in the fetch task's defer once transfer unwinds.
             active.task.cancel()
-            budget.release(active.reservation)
         }
     }
 
@@ -101,8 +109,8 @@ public final class InlineImageSchemeHandler: NSObject, WKURLSchemeHandler {
         let items = activeFetches.values
         activeFetches.removeAll()
         for item in items {
+            stoppedFetchIDs.insert(item.reservation.id)
             item.task.cancel()
-            budget.release(item.reservation)
         }
     }
 

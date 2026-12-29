@@ -87,12 +87,19 @@ public struct SecurityCenterView: View {
             set: { if $0 == nil { enrollment = nil; enrollVerifyCode = "" } }
         )) { item in
             totpEnrollSheet(item.dto)
+                .lrSecurityOverlay()
+                .lrReauthPresenter(
+                    session: session,
+                    preferences: session.preferences,
+                    hostID: "security-enroll-\(item.id)"
+                )
         }
         .sheet(item: Binding(
             get: { oneTimeRecoveryCodes.map { RecoveryCodesItem(codes: $0) } },
             set: { if $0 == nil { oneTimeRecoveryCodes = nil } }
         )) { item in
             recoveryCodesSheet(item.codes)
+                .lrSecurityOverlay()
         }
         .alert("重新生成一次性恢复码", isPresented: $showRegenRecoveryAlert) {
             TextField("当前 6 位动态码", text: $regenTOTPCode)

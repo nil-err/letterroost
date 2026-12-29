@@ -51,7 +51,6 @@ public struct SettingsView: View {
                 FullWebView(session: store.session)
                     .lrSecurityOverlay()
             }
-            .lrReauthPresenter(session: store.session, preferences: preferences, hostID: reauthHostID)
             .confirmationDialog("清空本地缓存与联系人索引？", isPresented: $confirmClearCache, titleVisibility: .visible) {
                 Button("立即清空", role: .destructive) {
                     Task {
@@ -81,6 +80,9 @@ public struct SettingsView: View {
                 Text(notice ?? "")
             }
         }
+        // P1-4 fix: attach reauth presenter OUTSIDE NavigationStack so pushing SecurityCenterView
+        // via NavigationLink does not fire Form.onDisappear and pop the Settings reauth host.
+        .lrReauthPresenter(session: store.session, preferences: preferences, hostID: reauthHostID)
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 560)
         #endif

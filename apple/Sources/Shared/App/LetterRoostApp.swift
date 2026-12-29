@@ -48,15 +48,162 @@ public final class ComposeWindowManager {
     }
 }
 
+#if os(macOS)
+private final class NotificationTokenBag: @unchecked Sendable {
+    private let center: NotificationCenter
+    private let tokens: [NSObjectProtocol]
+
+    init(center: NotificationCenter, tokens: [NSObjectProtocol]) {
+        self.center = center
+        self.tokens = tokens
+    }
+
+    deinit {
+        for token in tokens {
+            center.removeObserver(token)
+        }
+    }
+}
+#endif
+
+/// App-level security & lifecycle coordinator that lives for the entire process lifetime (P1-5).
+/// - On macOS, observes `NSApplication` hide/unhide/becomeActive at the application level so hiding
+///   while ONLY standalone Compose or Settings windows are open still triggers privacy mask & lock.
+/// - On iOS, keeps privacy mask strictly `.background`-only (never `.inactive`).
+@MainActor
+@Observable
+final class AppSecurityCoordinator {
+    let session: SessionCoordinator
+    let store: MailStore
+    let overlay: AppSecurityOverlayState
+    private var isPromptingBiometrics = false
+
+    #if os(macOS)
+    private var tokenBag: NotificationTokenBag?
+    #endif
+
+    init(
+        session: SessionCoordinator,
+        store: MailStore,
+        overlay: AppSecurityOverlayState,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        self.session = session
+        self.store = store
+        self.overlay = overlay
+
+        // Ensure logout / session invalidation from ANY window (including standalone macOS Settings)
+        // clears overlay lock/mask state even when the main window is closed.
+        let previousReset = session.onSessionReset
+        session.onSessionReset = { [weak overlay, weak session] in
+            previousReset?()
+            overlay?.handleAuthenticationChange(isAuthenticated: session?.isAuthenticated ?? false)
+        }
+
+        #if os(macOS)
+        let hideToken = notificationCenter.addObserver(
+            forName: NSApplication.didHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMacHidden(true)
+            }
+        }
+        let unhideToken = notificationCenter.addObserver(
+            forName: NSApplication.didUnhideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMacHidden(false)
+            }
+        }
+        let activeToken = notificationCenter.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMacHidden(false)
+            }
+        }
+        self.tokenBag = NotificationTokenBag(
+            center: notificationCenter,
+            tokens: [hideToken, unhideToken, activeToken]
+        )
+        #endif
+    }
+
+    #if os(macOS)
+    private func handleMacHidden(_ hidden: Bool) {
+        let needsPrompt = overlay.updateMacHidden(
+            hidden,
+            preferences: session.preferences,
+            isAuthenticated: session.isAuthenticated
+        )
+        if !hidden {
+            if needsPrompt {
+                triggerBiometricUnlock()
+            }
+            if session.isAuthenticated {
+                Task { await store.refreshOnForegroundIfStale() }
+            }
+        }
+    }
+    #endif
+
+    #if os(iOS)
+    func handleIOSScenePhase(_ newPhase: ScenePhase) {
+        let mapped: PrivacyMaskEvaluator.Phase = switch newPhase {
+        case .active: .active
+        case .inactive: .inactive
+        case .background: .background
+        @unknown default: .active
+        }
+        let needsUnlock = overlay.updateIOSPhase(
+            mapped,
+            preferences: session.preferences,
+            isAuthenticated: session.isAuthenticated
+        )
+        if mapped == .active {
+            if needsUnlock {
+                triggerBiometricUnlock()
+            }
+            if session.isAuthenticated {
+                Task { await store.refreshOnForegroundIfStale() }
+            }
+        }
+    }
+    #endif
+
+    func triggerBiometricUnlock() {
+        guard !isPromptingBiometrics, overlay.isBiometricLocked else { return }
+        isPromptingBiometrics = true
+        overlay.biometricUnlockError = nil
+        Task {
+            defer { isPromptingBiometrics = false }
+            let result = await BiometricAuthenticator.evaluate(reason: "验证身份以解锁 LetterRoost（信巢）")
+            switch result {
+            case .success:
+                overlay.isBiometricLocked = false
+                overlay.biometricUnlockError = nil
+            case .failure(let error):
+                overlay.biometricUnlockError = error.localizedDescription
+            }
+        }
+    }
+}
+
 @main
 @MainActor
 struct LetterRoostApp: App {
     @State private var session: SessionCoordinator
     @State private var store: MailStore
     @State private var securityOverlay: AppSecurityOverlayState
+    @State private var securityCoordinator: AppSecurityCoordinator
     @State private var commandRouter = MacCommandRouter()
     @State private var composeWindows = ComposeWindowManager()
-    @State private var isPromptingBiometrics = false
 
     @Environment(\.scenePhase) private var scenePhase
 
@@ -69,9 +216,15 @@ struct LetterRoostApp: App {
             biometricLockEnabled: coordinator.preferences.biometricLockEnabled,
             isAuthenticated: coordinator.isAuthenticated
         )
+        let appSecurity = AppSecurityCoordinator(
+            session: coordinator,
+            store: mailStore,
+            overlay: overlay
+        )
         _session = State(initialValue: coordinator)
         _store = State(initialValue: mailStore)
         _securityOverlay = State(initialValue: overlay)
+        _securityCoordinator = State(initialValue: appSecurity)
     }
 
     private var preferences: AppPreferences { session.preferences }
@@ -83,7 +236,7 @@ struct LetterRoostApp: App {
                 .lrReauthPresenter(session: session, preferences: preferences, hostID: "root")
                 .environment(\.lrSecurityOverlayState, securityOverlay)
                 .environment(\.lrIsAuthenticated, session.isAuthenticated)
-                .environment(\.lrBiometricUnlockAction, triggerBiometricUnlock)
+                .environment(\.lrBiometricUnlockAction, securityCoordinator.triggerBiometricUnlock)
                 .tint(DesignTokens.brand)
                 .preferredColorScheme(preferences.appearanceMode.colorScheme)
         }
@@ -118,7 +271,7 @@ struct LetterRoostApp: App {
             .lrSecurityOverlay()
             .environment(\.lrSecurityOverlayState, securityOverlay)
             .environment(\.lrIsAuthenticated, session.isAuthenticated)
-            .environment(\.lrBiometricUnlockAction, triggerBiometricUnlock)
+            .environment(\.lrBiometricUnlockAction, securityCoordinator.triggerBiometricUnlock)
             .tint(DesignTokens.brand)
             .preferredColorScheme(preferences.appearanceMode.colorScheme)
         }
@@ -139,7 +292,7 @@ struct LetterRoostApp: App {
             .lrSecurityOverlay()
             .environment(\.lrSecurityOverlayState, securityOverlay)
             .environment(\.lrIsAuthenticated, session.isAuthenticated)
-            .environment(\.lrBiometricUnlockAction, triggerBiometricUnlock)
+            .environment(\.lrBiometricUnlockAction, securityCoordinator.triggerBiometricUnlock)
             .tint(DesignTokens.brand)
             .preferredColorScheme(preferences.appearanceMode.colorScheme)
         }
@@ -172,7 +325,7 @@ struct LetterRoostApp: App {
         .task {
             if session.isAuthenticated {
                 if securityOverlay.isBiometricLocked {
-                    triggerBiometricUnlock()
+                    securityCoordinator.triggerBiometricUnlock()
                 }
                 await store.bootstrap()
                 await session.refreshTokenIfNeeded()
@@ -180,64 +333,9 @@ struct LetterRoostApp: App {
         }
         #if os(iOS)
         .onChange(of: scenePhase) { _, newPhase in
-            handleIOSScenePhase(newPhase)
-        }
-        #elseif os(macOS)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
-            _ = securityOverlay.updateMacHidden(true, preferences: preferences, isAuthenticated: session.isAuthenticated)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
-            let needsPrompt = securityOverlay.updateMacHidden(false, preferences: preferences, isAuthenticated: session.isAuthenticated)
-            if needsPrompt { triggerBiometricUnlock() }
-            Task { await store.refreshOnForegroundIfStale() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            let needsPrompt = securityOverlay.updateMacHidden(false, preferences: preferences, isAuthenticated: session.isAuthenticated)
-            if needsPrompt { triggerBiometricUnlock() }
-            Task { await store.refreshOnForegroundIfStale() }
+            securityCoordinator.handleIOSScenePhase(newPhase)
         }
         #endif
-    }
-
-    #if os(iOS)
-    private func handleIOSScenePhase(_ newPhase: ScenePhase) {
-        let mapped: PrivacyMaskEvaluator.Phase = switch newPhase {
-        case .active: .active
-        case .inactive: .inactive
-        case .background: .background
-        @unknown default: .active
-        }
-        let needsUnlock = securityOverlay.updateIOSPhase(
-            mapped,
-            preferences: preferences,
-            isAuthenticated: session.isAuthenticated
-        )
-        if mapped == .active {
-            if needsUnlock {
-                triggerBiometricUnlock()
-            }
-            if session.isAuthenticated {
-                Task { await store.refreshOnForegroundIfStale() }
-            }
-        }
-    }
-    #endif
-
-    private func triggerBiometricUnlock() {
-        guard !isPromptingBiometrics, securityOverlay.isBiometricLocked else { return }
-        isPromptingBiometrics = true
-        securityOverlay.biometricUnlockError = nil
-        Task {
-            defer { isPromptingBiometrics = false }
-            let result = await BiometricAuthenticator.evaluate(reason: "验证身份以解锁 LetterRoost（信巢）")
-            switch result {
-            case .success:
-                securityOverlay.isBiometricLocked = false
-                securityOverlay.biometricUnlockError = nil
-            case .failure(let error):
-                securityOverlay.biometricUnlockError = error.localizedDescription
-            }
-        }
     }
 
     #if os(macOS)

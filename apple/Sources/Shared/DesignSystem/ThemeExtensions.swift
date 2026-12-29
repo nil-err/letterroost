@@ -289,6 +289,8 @@ private struct ReauthHostModifier: ViewModifier {
     let preferences: AppPreferences
     let hostID: String
 
+    @State private var activeRequestID: UUID?
+
     func body(content: Content) -> some View {
         content
             .onAppear {
@@ -301,18 +303,26 @@ private struct ReauthHostModifier: ViewModifier {
                 item: Binding(
                     get: { session.pendingReauth?.hostID == hostID ? session.pendingReauth : nil },
                     set: { next in
-                        if next == nil && session.pendingReauth?.hostID == hostID {
-                            session.finishReauthPrompt(succeeded: false)
+                        if next == nil {
+                            let targetID = activeRequestID ?? (session.pendingReauth?.hostID == hostID ? session.pendingReauth?.id : nil)
+                            if let targetID {
+                                session.finishReauthPrompt(requestID: targetID, succeeded: false)
+                            }
                         }
                     }
                 ),
                 onDismiss: {
-                    if session.pendingReauth?.hostID == hostID {
-                        session.finishReauthPrompt(succeeded: false)
+                    let dismissedID = activeRequestID
+                    activeRequestID = nil
+                    if let dismissedID {
+                        session.finishReauthPrompt(requestID: dismissedID, succeeded: false)
+                    } else if let pending = session.pendingReauth, pending.hostID == hostID {
+                        session.finishReauthPrompt(requestID: pending.id, succeeded: false)
                     }
                 }
             ) { req in
                 ReauthSheet(session: session, request: req)
+                    .onAppear { activeRequestID = req.id }
                     .preferredColorScheme(preferences.appearanceMode.colorScheme)
                     .lrSecurityOverlay()
             }

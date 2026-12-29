@@ -116,7 +116,7 @@ public struct ReauthSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
-                        session.finishReauthPrompt(succeeded: false)
+                        session.finishReauthPrompt(requestID: request.id, succeeded: false)
                     }
                     .disabled(isSubmitting)
                 }
@@ -130,10 +130,8 @@ public struct ReauthSheet: View {
         .onDisappear {
             countdownTask?.cancel()
             // P1-4 safeguard: if dismissed externally (window close / swipe / parent teardown),
-            // always resume continuation so callers never hang permanently.
-            if session.pendingReauth?.id == request.id {
-                session.finishReauthPrompt(succeeded: false)
-            }
+            // resume continuation strictly by request ID so newer prompts are unaffected.
+            session.finishReauthPrompt(requestID: request.id, succeeded: false)
         }
     }
 
@@ -144,9 +142,9 @@ public struct ReauthSheet: View {
         Task {
             defer { isSubmitting = false }
             do {
-                _ = try await session.reauthenticate(password: password)
+                _ = try await session.reauthenticate(password: password, expectedScope: request.scope)
                 password = ""
-                session.finishReauthPrompt(succeeded: true)
+                session.finishReauthPrompt(requestID: request.id, succeeded: true)
             } catch let apiError as APIError {
                 switch apiError {
                 case .rateLimited(let seconds, _):

@@ -742,4 +742,301 @@ final class AuditFixRegressionTests: XCTestCase {
         let bucketAfter = await cache.loadBucket(filter: MailFilter(), scope: scope, now: fixedNow)
         XCTAssertNil(bucketAfter)
     }
+
+    // MARK: - R2 P0: Switching Server While Rotation Blocks Aborts Waiting Reauth/TOTP With ZERO HTTP Requests
+
+    func testR2P0RotationBlockedServerSwitchAbortsReauthAndTOTPWithZeroRequests() async throws {
+        let fixedNow = RFC3339Date.parse("2026-12-30T02:00:00Z")!
+        let tokenA = "lr_app_" + String(repeating: "A", count: 43)
+        let tokenA2 = "lr_app_" + String(repeating: "A", count: 42) + "2"
+        let tokenB = "lr_app_" + String(repeating: "B", count: 43)
+
+        let refreshStarted = RegressionGate()
+        let refreshRelease = RegressionGate()
+
+        let transport = RegressionHTTPTransport { req in
+            let host = req.url?.host ?? ""
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/api/mobile/auth/login") {
+                if host == "server-a.example.org" {
+                    return (regLoginPayload(username: "alice", sessionId: "ses_a", token: tokenA), regHTTPResponse(url: req.url!, status: 200))
+                } else {
+                    return (regLoginPayload(username: "bob", sessionId: "ses_b", token: tokenB), regHTTPResponse(url: req.url!, status: 200))
+                }
+            }
+            if path.hasSuffix("/api/mobile/auth/refresh") {
+                await refreshStarted.open()
+                await refreshRelease.wait()
+                try Task.checkCancellation()
+                return (regLoginPayload(username: "alice", sessionId: "ses_a", token: tokenA2), regHTTPResponse(url: req.url!, status: 200))
+            }
+            if path.hasSuffix("/api/auth/sessions/ses_other") && host == "server-a.example.org" {
+                let body = try JSONSerialization.data(withJSONObject: [
+                    "code": "reauth_required",
+                    "error": "reauth_required",
+                    "details": ["reauth_window_seconds": 600]
+                ])
+                return (body, regHTTPResponse(url: req.url!, status: 403))
+            }
+            return (Data("{}".utf8), regHTTPResponse(url: req.url!, status: 200))
+        }
+
+        let coordinator = SessionCoordinator(
+            transport: transport,
+            keychain: InMemoryKeychainStore(),
+            cacheStore: MailCacheStore(baseDirectory: tempDir),
+            contactIndex: LocalContactIndex(baseDirectory: tempDir),
+            quickLookStore: QuickLookTempStore(temporaryDirectory: tempDir),
+            preferences: makePreferences(),
+            clock: { fixedNow }
+        )
+
+        // 1. Login to Server A and start a blocked token rotation on Server A.
+        _ = try await coordinator.login(address: "https://server-a.example.org", username: "alice", password: "pwA")
+        let rotationTask = Task { await coordinator.refreshTokenIfNeeded(force: true) }
+        await refreshStarted.wait()
+
+        // 2. While Server A's rotation is blocked, invoke reauth / TOTP / recovery-code calls WITHOUT explicit expectedScope.
+        let reauthTask = Task<APIError?, Never> {
+            do {
+                _ = try await coordinator.reauthenticate(password: "SERVER_A_SECRET_PASSWORD")
+                return nil
+            } catch let err as APIError { return err }
+            catch { return nil }
+        }
+        let disableTOTPTask = Task<APIError?, Never> {
+            do {
+                try await coordinator.disableTOTP(totpCode: "123456", recoveryCode: "AAAA-BBBB-CCCC")
+                return nil
+            } catch let err as APIError { return err }
+            catch { return nil }
+        }
+        let regenRecoveryTask = Task<APIError?, Never> {
+            do {
+                _ = try await coordinator.regenerateRecoveryCodes(totpCode: "654321")
+                return nil
+            } catch let err as APIError { return err }
+            catch { return nil }
+        }
+
+        try await Task.sleep(for: .milliseconds(40))
+
+        // 3. Switch directly to Server B while rotation is still blocked (and also release old gate afterward).
+        _ = try await coordinator.login(address: "https://server-b.example.org", username: "bob", password: "pwB")
+        await refreshRelease.open()
+        await rotationTask.value
+
+        let reauthErr = await reauthTask.value
+        let disableErr = await disableTOTPTask.value
+        let regenErr = await regenRecoveryTask.value
+
+        XCTAssertEqual(reauthErr, .cancelled)
+        XCTAssertEqual(disableErr, .cancelled)
+        XCTAssertEqual(regenErr, .cancelled)
+
+        // 4. CRITICAL: Verify ZERO HTTP requests were sent for reauth, TOTP disable, or recovery codes (neither to A nor to B)!
+        let allRequests = await transport.recordedRequests()
+        let sensitivePaths = ["/api/auth/reauth", "/api/auth/totp/disable", "/api/auth/totp/recovery-codes"]
+        let leakedOrSent = allRequests.filter { req in
+            let path = req.url?.path ?? ""
+            return sensitivePaths.contains(where: { path.hasSuffix($0) })
+        }
+        XCTAssertTrue(leakedOrSent.isEmpty, "Expected 0 HTTP requests for waiting reauth/TOTP after server switch, got: \(leakedOrSent.compactMap(\.url?.absoluteString))")
+
+        // 5. Also verify 403 reauth_required replay strictly aborts if server switches during interactive reauth.
+        _ = try await coordinator.login(address: "https://server-a.example.org", username: "alice", password: "pwA")
+        coordinator.customReauthPrompter = { _ in
+            _ = try? await coordinator.login(address: "https://server-b.example.org", username: "bob", password: "pwB")
+            return true
+        }
+        do {
+            try await coordinator.revokeSession(id: "ses_other", isCurrent: false)
+            XCTFail("Expected cancelled when session switched before 403 replay")
+        } catch let err as APIError {
+            XCTAssertEqual(err, .cancelled)
+        }
+        let postReplayRequests = await transport.recordedRequests()
+        let replayedToB = postReplayRequests.filter { $0.url?.host == "server-b.example.org" && ($0.url?.path.contains("/api/auth/sessions/") == true) }
+        XCTAssertTrue(replayedToB.isEmpty, "403 replay MUST NOT execute against Server B")
+    }
+
+    // MARK: - R2 P1-4: Request-ID-Scoped Reauth Dismissal & Nested Security Center Host Stack
+
+    func testR2P1_4ReauthFinishByRequestIDIgnoresStaleDismissAndPreservesSettingsHost() async throws {
+        let fixedNow = RFC3339Date.parse("2026-12-30T02:00:00Z")!
+        let token = "lr_app_" + String(repeating: "R", count: 43)
+        let site = try SiteURL("https://mail.example.org")
+        let initial = NativeSessionRecord(
+            site: site, token: token, sessionId: "ses_r2_p14", subjectId: "alice", username: "alice",
+            platform: "ios", deviceLabel: "iPhone",
+            expiresAt: fixedNow.addingTimeInterval(30 * 86_400),
+            absoluteExpiresAt: fixedNow.addingTimeInterval(90 * 86_400),
+            lastRotatedAt: fixedNow, totpEnabled: false, remainingRecoveryCodes: 0, reauthExpiresAt: nil
+        )
+        let transport = RegressionHTTPTransport { req in
+            let body = try JSONSerialization.data(withJSONObject: [
+                "code": "reauth_required",
+                "error": "reauth_required",
+                "details": ["reauth_window_seconds": 600]
+            ])
+            return (body, regHTTPResponse(url: req.url!, status: 403))
+        }
+        let coordinator = SessionCoordinator(
+            transport: transport,
+            keychain: InMemoryKeychainStore(initial: initial),
+            cacheStore: MailCacheStore(baseDirectory: tempDir),
+            contactIndex: LocalContactIndex(baseDirectory: tempDir),
+            quickLookStore: QuickLookTempStore(temporaryDirectory: tempDir),
+            preferences: makePreferences(),
+            clock: { fixedNow }
+        )
+
+        // Settings NavigationStack pushes settings host; TOTP enrollment sheet pushes nested host on top.
+        coordinator.pushReauthHost("settings-nav")
+        coordinator.pushReauthHost("security-enroll-1")
+        XCTAssertEqual(coordinator.currentReauthHostID, "security-enroll-1")
+
+        let op1 = Task<APIError?, Never> {
+            do {
+                _ = try await coordinator.confirmTOTPEnrollment(enrollmentId: "e1", totpCode: "123456")
+                return nil
+            } catch let err as APIError { return err }
+            catch { return nil }
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        let req1 = try XCTUnwrap(coordinator.pendingReauth)
+        XCTAssertEqual(req1.hostID, "security-enroll-1")
+        XCTAssertEqual(req1.scope, coordinator.currentScope)
+
+        // Closing enroll sheet pops ONLY enroll host -> settings-nav remains active (NOT root!).
+        coordinator.popReauthHost("security-enroll-1")
+        let op1Err = await op1.value
+        XCTAssertEqual(op1Err, .cancelled)
+        XCTAssertEqual(coordinator.currentReauthHostID, "settings-nav")
+
+        // Next operation inside SecurityCenterView targets settings-nav.
+        let op2 = Task<APIError?, Never> {
+            do {
+                try await coordinator.revokeMCPToken(id: "tok_1")
+                return nil
+            } catch let err as APIError { return err }
+            catch { return nil }
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        let req2 = try XCTUnwrap(coordinator.pendingReauth)
+        XCTAssertEqual(req2.hostID, "settings-nav")
+        XCTAssertNotEqual(req2.id, req1.id)
+
+        // Stale onDismiss for req1 MUST NOT cancel active req2!
+        coordinator.finishReauthPrompt(requestID: req1.id, succeeded: false)
+        XCTAssertEqual(coordinator.pendingReauth?.id, req2.id)
+
+        // Matching request ID finishes req2 cleanly.
+        coordinator.finishReauthPrompt(requestID: req2.id, succeeded: false)
+        let op2Err = await op2.value
+        XCTAssertEqual(op2Err, .cancelled)
+        XCTAssertNil(coordinator.pendingReauth)
+    }
+
+    // MARK: - R2 P1-7: Outer Cancellation Propagates Into Transport & Pre-Cancelled Task Issues 0 Requests
+
+    func testR2P1_7OuterCancellationPropagatesToUnderlyingTransportAndBlocksCancelledStart() async throws {
+        let fixedNow = RFC3339Date.parse("2026-12-30T02:00:00Z")!
+        let token = "lr_app_" + String(repeating: "C", count: 43)
+        let site = try SiteURL("https://mail.example.org")
+        let initial = NativeSessionRecord(
+            site: site, token: token, sessionId: "ses_cancel", subjectId: "alice", username: "alice",
+            platform: "macos", deviceLabel: "Mac",
+            expiresAt: fixedNow.addingTimeInterval(30 * 86_400),
+            absoluteExpiresAt: fixedNow.addingTimeInterval(90 * 86_400),
+            lastRotatedAt: fixedNow, totpEnabled: false, remainingRecoveryCodes: 0, reauthExpiresAt: nil
+        )
+
+        actor CancellableProbeTransport: HTTPTransport {
+            private(set) var startedPaths: [String] = []
+            private(set) var cancelledCount = 0
+            private var inFlightStarted: CheckedContinuation<Void, Never>?
+            private var activeContinuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+
+            func waitForStart() async {
+                if !startedPaths.isEmpty { return }
+                await withCheckedContinuation { cont in
+                    inFlightStarted = cont
+                }
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                startedPaths.append(request.url?.path ?? "")
+                if let waiter = inFlightStarted {
+                    inFlightStarted = nil
+                    waiter.resume()
+                }
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        if Task.isCancelled {
+                            cancelledCount += 1
+                            cont.resume(throwing: CancellationError())
+                            return
+                        }
+                        activeContinuation = cont
+                    }
+                } onCancel: {
+                    Task { await self.handleCancel() }
+                }
+            }
+
+            private func handleCancel() {
+                cancelledCount += 1
+                if let cont = activeContinuation {
+                    activeContinuation = nil
+                    cont.resume(throwing: CancellationError())
+                }
+            }
+        }
+
+        let probe = CancellableProbeTransport()
+        let coordinator = SessionCoordinator(
+            transport: probe,
+            keychain: InMemoryKeychainStore(initial: initial),
+            cacheStore: MailCacheStore(baseDirectory: tempDir),
+            contactIndex: LocalContactIndex(baseDirectory: tempDir),
+            quickLookStore: QuickLookTempStore(temporaryDirectory: tempDir),
+            preferences: makePreferences(),
+            clock: { fixedNow }
+        )
+        let scope = try XCTUnwrap(coordinator.currentScope)
+
+        // Part A: Cancelling outer task (as InlineImageSchemeHandler.stop does) MUST cancel underlying transport!
+        let outerTask = Task<APIError?, Never> {
+            do {
+                _ = try await coordinator.request("/api/messages/m1/attachments/att1?inline=1", expectedScope: scope)
+                return nil
+            } catch let err as APIError { return err }
+            catch { return nil }
+        }
+        await probe.waitForStart()
+        outerTask.cancel()
+        let outerErr = await outerTask.value
+        XCTAssertEqual(outerErr, .cancelled)
+        let cancelCount = await probe.cancelledCount
+        XCTAssertGreaterThanOrEqual(cancelCount, 1, "Outer Task cancellation MUST propagate to underlying transport task")
+
+        // Part B: An already-cancelled task MUST NEVER start a transport call!
+        let preCancelledGate = RegressionGate()
+        let preCancelledTask = Task<APIError?, Never> {
+            await preCancelledGate.wait()
+            do {
+                _ = try await coordinator.request("/api/messages/m1/attachments/att2?inline=1", expectedScope: scope)
+                return nil
+            } catch let err as APIError { return err }
+            catch { return nil }
+        }
+        preCancelledTask.cancel()
+        await preCancelledGate.open()
+        let preCancelledErr = await preCancelledTask.value
+        XCTAssertEqual(preCancelledErr, .cancelled)
+
+        let startedPaths = await probe.startedPaths
+        XCTAssertFalse(startedPaths.contains(where: { $0.contains("att2") }), "Cancelled task MUST NOT initiate any transport request")
+    }
 }
