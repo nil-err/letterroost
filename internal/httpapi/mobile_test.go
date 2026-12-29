@@ -58,19 +58,19 @@ func TestMobileWebSession(t *testing.T) {
 	const state = "0123456789abcdef0123456789abcdef"
 	authorize := "/api/mobile/authorize?state=" + state + "&code_challenge=" + base64.RawURLEncoding.EncodeToString(hash[:])
 	const exchange = "/api/mobile/exchange"
-	for _, extra := range []string{"=", "&state=" + state, "&redirect_uri=https://other.example.invalid"} {
+	for _, extra := range []string{"=", "&state=" + state, "&code_challenge=extra"} {
 		request("GET", authorize+extra, "", host, "", "none", browserCookie, 400)
 	}
 	request("GET", authorize, "", host, "", "cross-site", browserCookie, 403)
 	request("GET", authorize, "", host, "https://"+other, "", browserCookie, 403)
 	request("HEAD", authorize, "", host, "", "", browserCookie, 403)
 	for _, external := range []string{host, other} {
-		w := request("GET", authorize, "", external, "", "none", browserCookie, 302)
+		w := request("GET", authorize+"&client_version=2&redirect_uri=https://other.example.invalid", "", external, "", "none", browserCookie, 302)
 		loc, err := url.Parse(w.Header().Get("Location"))
 		if err != nil || loc.Scheme != "letterroost-ios" || loc.Host != "oauth" || loc.Path != "/callback" || len(loc.Query()) != 2 || loc.Query().Get("state") != state || loc.Query().Get("code") == "" || w.Header().Get("Cache-Control") != "no-store" || w.Body.Len() != 0 {
 			t.Fatal("invalid callback")
 		}
-		payload, _ := json.Marshal(map[string]string{"code": loc.Query().Get("code"), "code_verifier": verifier})
+		payload, _ := json.Marshal(map[string]string{"code": loc.Query().Get("code"), "code_verifier": verifier, "client_version": "2"})
 		body := string(payload)
 		origin := "https://" + external
 		request("POST", exchange, body, "foreign.example.invalid", "", "", nil, 400)

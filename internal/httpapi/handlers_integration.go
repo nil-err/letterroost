@@ -44,6 +44,7 @@ type integrationMessageDTO struct {
 	Snippet            string                     `json:"snippet,omitempty"`
 	TextBody           string                     `json:"text_body,omitempty"`
 	SanitizedHTML      string                     `json:"sanitized_html,omitempty"`
+	ParseWarning       string                     `json:"parse_warning,omitempty"`
 	BodyRedacted       bool                       `json:"body_redacted,omitempty"`
 	DateUTC            time.Time                  `json:"date_utc"`
 	ReceivedAt         time.Time                  `json:"received_at"`
@@ -179,7 +180,8 @@ func (s *Server) handleIntegrationGetMessage(w http.ResponseWriter, r *http.Requ
 	if isWork {
 		dto.BodyRedacted = true
 	} else {
-		rawHTML := s.loadMessageHTML(msg)
+		rawHTML, warning := s.loadMessageHTML(msg)
+		dto.ParseWarning = warning
 		dto.SanitizedHTML = RewriteInlineCIDImages(SanitizeEmailHTML(rawHTML), msg.ID, atts)
 		dto.Snippet = msg.Snippet
 		textBody := msg.TextBody

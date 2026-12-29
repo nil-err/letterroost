@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -75,10 +76,16 @@ func (s *Server) handleRenameFolder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Re-link physical collections/ hard links to match renamed folder path (never touching archive/ originals).
+	failures := 0
 	for _, item := range itemsBefore {
+		failed := func(stage string, err error) {
+			failures++
+			s.logger.Warn("folder rename collection link failed", "folder_id", item.FolderID, "message_id", item.MessageID, "stage", stage, "error_type", fmt.Sprintf("%T", err))
+		}
 		folderNow, ferr := db.GetFolderByID(ctx, s.store.DB(), item.FolderID)
 		msg, merr := db.GetMessageByID(ctx, s.store.DB(), item.MessageID)
 		if ferr != nil || merr != nil {
+			failed("lookup", errors.Join(ferr, merr))
 			continue
 		}
 		acc, aerr := db.GetAccountByID(ctx, s.store.DB(), msg.AccountID)
@@ -88,17 +95,25 @@ func (s *Server) handleRenameFolder(w http.ResponseWriter, r *http.Request) {
 		}
 		linkName := storage.CollectionLinkFilename(accName, msg.ID, msg.ArchiveRelPath)
 		newRel, lerr := s.storage.EnsureCollectionLink(msg.ArchiveRelPath, folderNow.Path, linkName)
-		if lerr == nil {
-			oldRel := item.CollectionRelPath
-			item.CollectionRelPath = newRel
-			_ = db.UpsertFolderItem(ctx, s.store.DB(), item)
-			if oldRel != "" && oldRel != newRel {
-				_ = s.storage.RemoveCollectionLink(oldRel)
+		if lerr != nil {
+			failed("link", lerr)
+			continue
+		}
+		oldRel := item.CollectionRelPath
+		item.CollectionRelPath = newRel
+		if err := db.UpsertFolderItem(ctx, s.store.DB(), item); err != nil {
+			failed("update", err)
+			continue
+		}
+		if oldRel != "" && oldRel != newRel {
+			if err := s.storage.RemoveCollectionLink(oldRel); err != nil {
+				failed("cleanup", err)
 			}
 		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
+		"relink_failures": failures,
 		"folder": navFolderDTO{
 			ID:         updated.ID,
 			Path:       updated.Path,

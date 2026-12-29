@@ -12,6 +12,8 @@ struct MailReader: View {
     @State private var working = false
     @State private var confirmArchive = false
     @State private var showPlainText = false
+    @State private var allowRemoteImages = false
+    @State private var externalLink: URL?
     @State private var htmlHeight: CGFloat = 240
     @State private var resolvedHTML: String?
     @State private var expanded = false
@@ -50,6 +52,11 @@ struct MailReader: View {
             export = nil
             if case .failure = result { failure = "未能保存文件。" }
         }
+        .alert("打开外部链接？", isPresented: Binding(get: { externalLink != nil }, set: { if !$0 { externalLink = nil } }),
+               presenting: externalLink) { url in
+            Button("打开") { UIApplication.shared.open(url) }
+            Button("取消", role: .cancel) {}
+        } message: { url in Text(verbatim: url.absoluteString) }
         .alert("操作未完成", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("好") {}
         } message: { Text(failure ?? "") }
@@ -70,6 +77,11 @@ struct MailReader: View {
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 Divider()
+                if let warning = mail.parseWarning, !warning.isEmpty {
+                    Label("解析提示：\(warning)", systemImage: "info.circle")
+                        .font(.footnote).foregroundStyle(.secondary).padding(10)
+                        .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                }
                 if hasHTML && hasText {
                     Picker("正文视图", selection: $showPlainText) {
                         Text("排版视图").tag(false)
@@ -78,7 +90,14 @@ struct MailReader: View {
                     .pickerStyle(.segmented)
                 }
                 if hasHTML && !showPlainText {
-                    MailHTML(html: resolvedHTML ?? (mail.sanitizedHtml ?? ""), contentHeight: $htmlHeight)
+                    if mail.sanitizedHtml?.range(of: #"<img\b[^>]*\bsrc\s*=\s*["']?(https?:)?//"#,
+                                                 options: [.regularExpression, .caseInsensitive]) != nil {
+                        Toggle("加载本邮件的远程图片（可能被追踪）", isOn: $allowRemoteImages)
+                            .font(.footnote)
+                    }
+                    MailHTML(html: resolvedHTML ?? (mail.sanitizedHtml ?? ""), allowRemoteImages: allowRemoteImages,
+                             contentHeight: $htmlHeight, externalLink: $externalLink)
+                        .id(allowRemoteImages)
                         .frame(height: htmlHeight)
                         .frame(maxWidth: .infinity)
                 } else if let text = mail.textBody, !text.isEmpty {
@@ -288,6 +307,7 @@ struct MailReader: View {
         do {
             let response = try await store.session.mailGet(MailDetailResponse.self, "/api/messages/" + mailSegment(id))
             guard !Task.isCancelled, response.message.id == id else { return }
+            if item?.id != response.message.id { allowRemoteImages = false }
             item = response.message
             resolvedHTML = response.message.sanitizedHtml
             showPlainText = (response.message.sanitizedHtml ?? "").isEmpty
