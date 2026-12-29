@@ -675,36 +675,36 @@ export function ComposeModal({
 
   return (
     <div
-      className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-2 sm:p-4 z-50"
+      className="fixed inset-0 bg-ds-scrim flex items-center justify-center p-2 sm:p-4 z-50"
       role="dialog"
       aria-modal="true"
       aria-label={titleText}
     >
-      <div className="bg-white border border-[#D0D5DD] rounded-xl w-full max-w-3xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+      <div className="bg-ds-elevated border border-ds-border-strong rounded-[var(--ds-radius-xl)] w-full max-w-3xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
         {/* Modal Header */}
-        <div className="px-4 py-3 bg-[#F7F8FA] border-b border-[#E4E7EC] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 py-3 bg-ds-subtle border-b border-ds-border flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
-            <h2 className="text-sm font-semibold text-[#101828] truncate">{titleText}</h2>
+            <h2 className="text-sm font-semibold text-ds-ink truncate">{titleText}</h2>
             {saving && (
-              <span className="text-[11px] text-[#667085] inline-flex items-center gap-1">
+              <span className="text-[11px] text-ds-ink-secondary inline-flex items-center gap-1">
                 <Loader2 className="w-3 h-3 animate-spin" />
                 保存中...
               </span>
             )}
             {!saving && savedLabel && (
-              <span className="text-[11px] text-emerald-700 inline-flex items-center gap-1">
+              <span className="text-[11px] text-ds-success inline-flex items-center gap-1 tabular-nums">
                 <CheckCircle2 className="w-3 h-3" />
                 {savedLabel}
               </span>
             )}
             {!saving && dirty && !savedLabel && (
-              <span className="text-[11px] text-amber-700">未保存修改</span>
+              <span className="text-[11px] text-ds-warning">未保存修改</span>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 text-[#667085] hover:text-[#101828] hover:bg-slate-200/70 rounded-lg cursor-pointer"
+            className="p-1 text-ds-ink-secondary hover:text-ds-ink hover:bg-ds-surface rounded-[var(--ds-radius-sm)] cursor-pointer"
             title="关闭窗口"
           >
             <X className="w-4 h-4" />
@@ -713,8 +713,8 @@ export function ComposeModal({
 
         {/* Agent / MCP Origin Review Banner */}
         {isMCPCreated && (
-          <div className="px-4 py-2 bg-violet-50 border-b border-violet-200 flex items-center gap-2 text-xs text-violet-900 shrink-0">
-            <Bot className="w-4 h-4 shrink-0 text-violet-700" />
+          <div className="px-4 py-2 bg-ds-ai-soft border-b border-ds-ai/25 flex items-center gap-2 text-xs text-ds-ai shrink-0">
+            <Bot className="w-4 h-4 shrink-0" />
             <span>
               此草稿由 AI 助理（<span className="font-mono font-medium">{createdBy}</span>
               ）创建 — 请核对发件地址、收件人与正文后手动发送{!isWorkAccount ? '，或点击「允许 AI 发送此草稿」' : ''}。
@@ -724,8 +724,11 @@ export function ComposeModal({
 
         {/* Work Account High-Visibility Warning Bar */}
         {isWorkAccount && (
-          <div className="px-4 py-2.5 bg-red-50 border-b border-red-200 flex items-center gap-2 text-xs font-medium text-[#B91C1C] shrink-0">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+          <div
+            data-testid="compose-work-warning"
+            className="px-4 py-2.5 bg-ds-danger-soft border-b border-ds-danger/30 flex items-center gap-2 text-xs font-medium text-ds-danger shrink-0"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
               正在使用工作邮箱（{selectedAccount.name}）外发，请仔细核对收件人与内容，避免敏感信息泄露。
               {isMCPCreated ? '（工作邮箱已锁定禁止 AI 直发，仅允许在此手动发送）' : ''}
@@ -734,9 +737,9 @@ export function ComposeModal({
         )}
 
         {/* Composer Form Body */}
-        <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3">
+        <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3 bg-ds-elevated">
           {accounts.length === 0 ? (
-            <div className="p-4 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
+            <div className="p-4 text-xs text-ds-warning bg-ds-warning-soft border border-ds-warning/25 rounded-[var(--ds-radius-md)]">
               尚未配置任何邮箱账号，请先在「设置」页面添加账号与凭据。
             </div>
           ) : (
@@ -744,12 +747,12 @@ export function ComposeModal({
               {/* Account + From Row */}
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-start">
                 <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-medium text-[#667085] mb-1">发信账号</label>
+                  <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">发信账号</label>
                   <select
                     value={accountId}
                     onChange={(e) => handleAccountChange(e.target.value)}
                     disabled={sending}
-                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
                   >
                     {accounts.map((a) => (
                       <option key={a.id} value={a.id}>
@@ -761,10 +764,10 @@ export function ComposeModal({
 
                 <div className="sm:col-span-8">
                   <div className="flex items-center justify-between gap-2 mb-1">
-                    <label className="text-[11px] font-medium text-[#667085] flex items-center gap-1.5">
+                    <label className="text-[11px] font-medium text-ds-ink-secondary flex items-center gap-1.5">
                       <span>发件人 (From)</span>
                       {matchLabel && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-blue-50 text-[#1D4ED8] border border-blue-200 rounded">
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium bg-ds-brand-soft text-ds-brand border border-ds-brand/25 rounded-[var(--ds-radius-xs)]">
                           <Sparkles className="w-2.5 h-2.5" />
                           自动匹配 · {matchLabel}
                         </span>
@@ -773,7 +776,7 @@ export function ComposeModal({
                     <button
                       type="button"
                       onClick={() => setShowSenderMeta((v) => !v)}
-                      className="text-[11px] text-[#1D4ED8] hover:underline cursor-pointer"
+                      className="text-[11px] text-ds-brand hover:underline cursor-pointer"
                     >
                       {showSenderMeta ? '隐藏显示名/Reply-To' : '设置显示名/Reply-To'}
                     </button>
@@ -792,10 +795,10 @@ export function ComposeModal({
                           }}
                           disabled={sending}
                           placeholder={`输入任意别名，如 billing@${selectedAccount.allowed_from_domains[0] || 'example.org'}`}
-                          className={`flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border rounded-lg focus:outline-none ${
+                          className={`flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono text-ds-ink placeholder:text-ds-ink-tertiary border rounded-[var(--ds-radius-sm)] focus:outline-none ${
                             customDomainError
-                              ? 'border-red-400 bg-red-50/40 focus:border-red-500'
-                              : 'border-[#D0D5DD] focus:border-[#1D4ED8]'
+                              ? 'border-ds-danger bg-ds-danger-soft focus:border-ds-danger'
+                              : 'bg-ds-surface border-ds-border-strong focus:border-ds-border-focus'
                           }`}
                         />
                         {presetIdentities.length > 0 && (
@@ -812,7 +815,7 @@ export function ComposeModal({
                               if (e.target.value) handleSelectIdentity(e.target.value)
                             }}
                             disabled={sending}
-                            className="w-36 shrink-0 px-2 py-1.5 text-xs bg-[#F7F8FA] border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                            className="w-36 shrink-0 px-2 py-1.5 text-xs bg-ds-subtle text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
                           >
                             <option value="">预设身份...</option>
                             {presetIdentities.map((idn) => (
@@ -825,9 +828,9 @@ export function ComposeModal({
                       </div>
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         {customDomainError ? (
-                          <span className="text-[#B91C1C]">{customDomainError}</span>
+                          <span className="text-ds-danger">{customDomainError}</span>
                         ) : (
-                          <span className="text-emerald-700">
+                          <span className="text-ds-success">
                             支持自由编辑动态别名 · 允许域名：
                             <span className="font-mono font-medium">
                               {(selectedAccount.allowed_from_domains || []).join(', ') || '(未配置)'}
@@ -841,7 +844,7 @@ export function ComposeModal({
                       value={fromAddress}
                       onChange={(e) => handleSelectIdentity(e.target.value)}
                       disabled={sending}
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                      className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
                     >
                       {presetIdentities.map((idn) => (
                         <option key={idn.id} value={idn.email}>
@@ -856,9 +859,9 @@ export function ComposeModal({
 
               {/* Optional From Display Name & Reply-To */}
               {showSenderMeta && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-2.5 bg-[#F7F8FA] border border-[#E4E7EC] rounded-lg">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-2.5 bg-ds-subtle border border-ds-border rounded-[var(--ds-radius-md)]">
                   <div>
-                    <label className="block text-[11px] font-medium text-[#667085] mb-1">发件人显示名</label>
+                    <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">发件人显示名</label>
                     <input
                       type="text"
                       value={fromName}
@@ -868,11 +871,11 @@ export function ComposeModal({
                       }}
                       disabled={sending}
                       placeholder="如 示例用户"
-                      className="w-full px-2.5 py-1 text-xs bg-white border border-[#D0D5DD] rounded-md"
+                      className="w-full px-2.5 py-1 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-xs)]"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-medium text-[#667085] mb-1">
+                    <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">
                       回复地址 (Reply-To，可选)
                     </label>
                     <input
@@ -884,7 +887,7 @@ export function ComposeModal({
                       }}
                       disabled={sending}
                       placeholder="留空则回复到发件人地址"
-                      className="w-full px-2.5 py-1 text-xs font-mono bg-white border border-[#D0D5DD] rounded-md"
+                      className="w-full px-2.5 py-1 text-xs font-mono bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-xs)]"
                     />
                   </div>
                 </div>
@@ -893,13 +896,13 @@ export function ComposeModal({
               {/* To + Cc/Bcc Toggle */}
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] font-medium text-[#667085]">
+                  <label className="text-[11px] font-medium text-ds-ink-secondary">
                     收件人 (To，多个地址用逗号分隔)
                   </label>
                   <button
                     type="button"
                     onClick={() => setShowCcBcc((v) => !v)}
-                    className="text-[11px] text-[#1D4ED8] hover:underline cursor-pointer"
+                    className="text-[11px] text-ds-brand hover:underline cursor-pointer"
                   >
                     {showCcBcc ? '收起抄送/密送' : '添加抄送 (Cc) / 密送 (Bcc)'}
                   </button>
@@ -914,14 +917,14 @@ export function ComposeModal({
                   }}
                   disabled={sending}
                   placeholder="alice@example.com, 张三 <zhang@example.com>"
-                  className="w-full px-3 py-1.5 text-sm border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                  className="w-full px-3 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
                 />
               </div>
 
               {showCcBcc && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
-                    <label className="block text-[11px] font-medium text-[#667085] mb-1">抄送 (Cc)</label>
+                    <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">抄送 (Cc)</label>
                     <input
                       type="text"
                       value={ccInput}
@@ -932,11 +935,11 @@ export function ComposeModal({
                       }}
                       disabled={sending}
                       placeholder="cc@example.com"
-                      className="w-full px-3 py-1.5 text-xs border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                      className="w-full px-3 py-1.5 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-medium text-[#667085] mb-1">
+                    <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">
                       密送
                     </label>
                     <input
@@ -949,7 +952,7 @@ export function ComposeModal({
                       }}
                       disabled={sending}
                       placeholder="bcc@example.com"
-                      className="w-full px-3 py-1.5 text-xs border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                      className="w-full px-3 py-1.5 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
                     />
                   </div>
                 </div>
@@ -957,7 +960,7 @@ export function ComposeModal({
 
               {/* Subject */}
               <div>
-                <label className="block text-[11px] font-medium text-[#667085] mb-1">主题</label>
+                <label className="block text-[11px] font-medium text-ds-ink-secondary mb-1">主题</label>
                 <input
                   type="text"
                   value={subject}
@@ -967,7 +970,7 @@ export function ComposeModal({
                   }}
                   disabled={sending}
                   placeholder="输入邮件主题"
-                  className="w-full px-3 py-1.5 text-sm border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                  className="w-full px-3 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus"
                 />
               </div>
 
@@ -982,14 +985,14 @@ export function ComposeModal({
                   }}
                   disabled={sending}
                   placeholder="输入邮件正文..."
-                  className="w-full px-3 py-2 text-sm border border-[#D0D5DD] rounded-lg focus:outline-none focus:border-[#1D4ED8] leading-relaxed resize-y"
+                  className="w-full px-3 py-2 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:outline-none focus:border-ds-border-focus leading-relaxed resize-y"
                 />
               </div>
 
               {htmlBody && (
                 <div>
-                  <div className="mb-1 text-[11px] font-medium text-[#667085]">HTML 正文源码（随邮件发送）</div>
-                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[#D0D5DD] p-2 text-xs">
+                  <div className="mb-1 text-[11px] font-medium text-ds-ink-secondary">HTML 正文源码（随邮件发送）</div>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-[var(--ds-radius-sm)] bg-ds-subtle text-ds-ink border border-ds-border-strong p-2.5 text-xs font-mono">
                     {htmlBody}
                   </pre>
                 </div>
@@ -998,22 +1001,22 @@ export function ComposeModal({
               {/* Attachments */}
               {(draftAttachments.length > 0 || pendingForwardAtts.length > 0) && (
                 <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-[#667085]">
+                  <div className="text-[11px] font-medium text-ds-ink-secondary tabular-nums">
                     附件 ({draftAttachments.length + pendingForwardAtts.length})
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {draftAttachments.map((att) => (
                       <span
                         key={att.id}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs bg-[#F7F8FA] border border-[#E4E7EC] rounded-lg text-[#344054]"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs bg-ds-subtle border border-ds-border rounded-[var(--ds-radius-sm)] text-ds-ink"
                       >
-                        <Paperclip className="w-3 h-3 text-[#667085]" />
+                        <Paperclip className="w-3 h-3 text-ds-ink-tertiary" />
                         <span className="max-w-[180px] truncate" title={att.filename}>
                           {att.filename}
                         </span>
-                        <span className="text-[10px] text-[#667085] tabular-nums">{formatBytes(att.size)}</span>
+                        <span className="text-[10px] text-ds-ink-secondary tabular-nums">{formatBytes(att.size)}</span>
                         {att.is_forwarded && (
-                          <span className="px-1 py-0.5 text-[10px] bg-blue-50 text-[#1D4ED8] rounded">
+                          <span className="px-1 py-0.5 text-[10px] bg-ds-brand-soft text-ds-brand rounded-[var(--ds-radius-xs)]">
                             转发原附件
                           </span>
                         )}
@@ -1022,7 +1025,7 @@ export function ComposeModal({
                           disabled={sending}
                           onClick={() => void handleRemoveDraftAttachment(att)}
                           title="移除附件"
-                          className="text-[#667085] hover:text-[#B91C1C] cursor-pointer"
+                          className="text-ds-ink-tertiary hover:text-ds-danger cursor-pointer"
                         >
                           <X className="w-3 h-3" />
                         </button>
@@ -1032,14 +1035,14 @@ export function ComposeModal({
                     {pendingForwardAtts.map((att) => (
                       <span
                         key={att.id}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs bg-blue-50/60 border border-blue-200 rounded-lg text-[#344054]"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs bg-ds-brand-soft border border-ds-brand/25 rounded-[var(--ds-radius-sm)] text-ds-ink"
                       >
-                        <Paperclip className="w-3 h-3 text-[#1D4ED8]" />
+                        <Paperclip className="w-3 h-3 text-ds-brand" />
                         <span className="max-w-[180px] truncate" title={att.filename}>
                           {att.filename || `part-${att.part_id}`}
                         </span>
-                        <span className="text-[10px] text-[#667085] tabular-nums">{formatBytes(att.size)}</span>
-                        <span className="px-1 py-0.5 text-[10px] bg-white text-[#1D4ED8] rounded">转发原附件</span>
+                        <span className="text-[10px] text-ds-ink-secondary tabular-nums">{formatBytes(att.size)}</span>
+                        <span className="px-1 py-0.5 text-[10px] bg-ds-surface text-ds-brand rounded-[var(--ds-radius-xs)]">转发原附件</span>
                         <button
                           type="button"
                           disabled={sending}
@@ -1048,7 +1051,7 @@ export function ComposeModal({
                             markDirty()
                           }}
                           title="不携带此附件"
-                          className="text-[#667085] hover:text-[#B91C1C] cursor-pointer"
+                          className="text-ds-ink-tertiary hover:text-ds-danger cursor-pointer"
                         >
                           <X className="w-3 h-3" />
                         </button>
@@ -1060,38 +1063,38 @@ export function ComposeModal({
 
               {/* Account Status / Error Alerts */}
               {selectedAccount && (!selectedAccount.has_credentials || selectedAccount.sync_status === 'disabled') && (
-                <div className="px-3 py-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
+                <div className="px-3 py-2 text-xs text-ds-warning bg-ds-warning-soft border border-ds-warning/25 rounded-[var(--ds-radius-md)]">
                   当前账号尚未配置凭据或已停用，仅可暂存草稿，无法通过 SMTP 外发。
                 </div>
               )}
 
               {mcpApproval && (
-                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg space-y-1.5 text-xs">
+                <div className="p-3 bg-ds-success-soft border border-ds-success/25 rounded-[var(--ds-radius-md)] space-y-1.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-emerald-900 inline-flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
+                    <span className="font-semibold text-ds-success inline-flex items-center gap-1.5 tabular-nums">
+                      <KeyRound className="w-3.5 h-3.5" />
                       已生成一次性 AI 发送授权码（到期：{formatFullDateTime(mcpApproval.expires_at)}）
                     </span>
                     <button
                       type="button"
                       onClick={() => void copyApprovalToken(mcpApproval.approval_token)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-emerald-800 bg-white border border-emerald-300 hover:bg-emerald-100 rounded cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-ds-success bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-xs)] cursor-pointer"
                     >
                       {copiedApprovalToken ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                       {copiedApprovalToken ? '已复制' : '复制授权码'}
                     </button>
                   </div>
-                  <code className="block px-2 py-1 bg-white border border-emerald-200 rounded text-[11px] font-mono text-[#101828] break-all">
+                  <code className="block px-2 py-1 bg-ds-surface border border-ds-border rounded-[var(--ds-radius-xs)] text-[11px] font-mono text-ds-ink break-all">
                     {mcpApproval.approval_token}
                   </code>
-                  <p className="text-[11px] text-emerald-800">
+                  <p className="text-[11px] text-ds-success">
                     授权码已绑定当前草稿内容；修改正文、收件人或附件将自动失效。
                   </p>
                 </div>
               )}
 
               {errorMsg && (
-                <div className="px-3 py-2 text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg flex items-start gap-2">
+                <div className="px-3 py-2 text-xs text-ds-danger bg-ds-danger-soft border border-ds-danger/25 rounded-[var(--ds-radius-md)] flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span className="break-all">{errorMsg}</span>
                 </div>
@@ -1101,7 +1104,7 @@ export function ComposeModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-4 py-3 bg-[#F7F8FA] border-t border-[#E4E7EC] flex items-center justify-between gap-2 flex-wrap shrink-0">
+        <div className="px-4 py-3 bg-ds-subtle border-t border-ds-border flex items-center justify-between gap-2 flex-wrap shrink-0">
           <div className="flex items-center gap-2">
             <input
               ref={fileInputRef}
@@ -1114,7 +1117,7 @@ export function ComposeModal({
               type="button"
               disabled={sending || uploading || accounts.length === 0}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 disabled:opacity-50 rounded-lg cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle disabled:opacity-50 rounded-[var(--ds-radius-sm)] cursor-pointer"
             >
               {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Paperclip className="w-3.5 h-3.5" />}
               添加附件 (≤25MB)
@@ -1123,7 +1126,7 @@ export function ComposeModal({
               type="button"
               disabled={sending || saving || accounts.length === 0}
               onClick={() => void persistDraft(false)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 disabled:opacity-50 rounded-lg cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle disabled:opacity-50 rounded-[var(--ds-radius-sm)] cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
               存草稿
@@ -1132,7 +1135,7 @@ export function ComposeModal({
               type="button"
               disabled={sending}
               onClick={() => void handleDiscard()}
-              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-[#667085] hover:text-[#B91C1C] hover:bg-red-50 rounded-lg cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs text-ds-ink-secondary hover:text-ds-danger hover:bg-ds-danger-soft rounded-[var(--ds-radius-sm)] cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
               {draftId ? '删除草稿' : '舍弃'}
@@ -1146,7 +1149,7 @@ export function ComposeModal({
                 disabled={sending || approvingMCP || accounts.length === 0 || Boolean(customDomainError)}
                 onClick={() => void handleApproveMCPSend()}
                 title="审阅无误后生成一次性短时效授权码，允许 AI 助理发送此草稿"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-lg disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ds-success bg-ds-success-soft hover:bg-ds-surface border border-ds-success/30 rounded-[var(--ds-radius-sm)] disabled:opacity-50 cursor-pointer"
               >
                 {approvingMCP ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
                 允许 AI 发送此草稿
@@ -1156,8 +1159,8 @@ export function ComposeModal({
               type="button"
               disabled={sending || uploading || accounts.length === 0 || Boolean(customDomainError)}
               onClick={() => void handleSend()}
-              className={`inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white rounded-lg transition-colors disabled:opacity-50 cursor-pointer ${
-                isWorkAccount ? 'bg-red-600 hover:bg-red-700' : 'bg-[#1D4ED8] hover:bg-blue-800'
+              className={`inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-ds-on-fill rounded-[var(--ds-radius-sm)] transition-colors disabled:opacity-50 cursor-pointer ${
+                isWorkAccount ? 'bg-ds-danger-fill hover:opacity-90' : 'bg-ds-brand-fill hover:bg-ds-brand-hover'
               }`}
             >
               {sending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}

@@ -22,19 +22,21 @@ export interface AccountBadgeStyle {
 }
 
 const BADGE_PALETTE: AccountBadgeStyle[] = [
-  { bg: 'bg-blue-50', text: 'text-blue-700', border: 'border-blue-200', dot: 'bg-blue-600' },
-  { bg: 'bg-emerald-50', text: 'text-emerald-700', border: 'border-emerald-200', dot: 'bg-emerald-600' },
-  { bg: 'bg-indigo-50', text: 'text-indigo-700', border: 'border-indigo-200', dot: 'bg-indigo-600' },
-  { bg: 'bg-amber-50', text: 'text-amber-800', border: 'border-amber-200', dot: 'bg-amber-600' },
-  { bg: 'bg-rose-50', text: 'text-rose-700', border: 'border-rose-200', dot: 'bg-rose-600' },
-  { bg: 'bg-cyan-50', text: 'text-cyan-800', border: 'border-cyan-200', dot: 'bg-cyan-600' },
-  { bg: 'bg-violet-50', text: 'text-violet-700', border: 'border-violet-200', dot: 'bg-violet-600' },
-  { bg: 'bg-teal-50', text: 'text-teal-800', border: 'border-teal-200', dot: 'bg-teal-600' },
+  { bg: 'bg-[var(--ds-domain-avatar-0-bg)]', text: 'text-[var(--ds-domain-avatar-0-fg)]', border: 'border-[var(--ds-domain-avatar-0-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-0-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-1-bg)]', text: 'text-[var(--ds-domain-avatar-1-fg)]', border: 'border-[var(--ds-domain-avatar-1-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-1-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-2-bg)]', text: 'text-[var(--ds-domain-avatar-2-fg)]', border: 'border-[var(--ds-domain-avatar-2-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-2-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-3-bg)]', text: 'text-[var(--ds-domain-avatar-3-fg)]', border: 'border-[var(--ds-domain-avatar-3-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-3-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-4-bg)]', text: 'text-[var(--ds-domain-avatar-4-fg)]', border: 'border-[var(--ds-domain-avatar-4-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-4-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-5-bg)]', text: 'text-[var(--ds-domain-avatar-5-fg)]', border: 'border-[var(--ds-domain-avatar-5-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-5-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-6-bg)]', text: 'text-[var(--ds-domain-avatar-6-fg)]', border: 'border-[var(--ds-domain-avatar-6-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-6-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-7-bg)]', text: 'text-[var(--ds-domain-avatar-7-fg)]', border: 'border-[var(--ds-domain-avatar-7-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-7-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-8-bg)]', text: 'text-[var(--ds-domain-avatar-8-fg)]', border: 'border-[var(--ds-domain-avatar-8-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-8-fg)]' },
+  { bg: 'bg-[var(--ds-domain-avatar-9-bg)]', text: 'text-[var(--ds-domain-avatar-9-fg)]', border: 'border-[var(--ds-domain-avatar-9-fg)]/20', dot: 'bg-[var(--ds-domain-avatar-9-fg)]' },
 ]
 
 export function getAccountBadgeStyle(accountName: string, sensitivity?: string): AccountBadgeStyle {
   if (sensitivity === 'work') {
-    return { bg: 'bg-sky-50', text: 'text-sky-800', border: 'border-sky-200', dot: 'bg-sky-600' }
+    return { bg: 'bg-ds-danger-soft', text: 'text-ds-danger', border: 'border-ds-danger/25', dot: 'bg-ds-danger' }
   }
   let hash = 0
   for (let i = 0; i < accountName.length; i++) {
@@ -106,17 +108,17 @@ export type {
 export function syncLampClass(status: string): { dot: string; label: string } {
   switch (status) {
     case 'ok':
-      return { dot: 'bg-emerald-500', label: '同步正常' }
+      return { dot: 'bg-ds-success', label: '同步正常' }
     case 'syncing':
-      return { dot: 'bg-amber-500 animate-pulse', label: '同步中' }
+      return { dot: 'bg-ds-warning animate-pulse', label: '同步中' }
     case 'auth_error':
-      return { dot: 'bg-red-600', label: '认证失效' }
+      return { dot: 'bg-ds-danger', label: '认证失效' }
     case 'error':
-      return { dot: 'bg-red-500', label: '同步异常' }
+      return { dot: 'bg-ds-danger', label: '同步异常' }
     case 'disabled':
-      return { dot: 'bg-slate-400', label: '已停用' }
+      return { dot: 'bg-ds-ink-tertiary', label: '已停用' }
     default:
-      return { dot: 'bg-slate-300', label: '待配置/空闲' }
+      return { dot: 'bg-ds-border-strong', label: '待配置/空闲' }
   }
 }
 
@@ -208,23 +210,27 @@ export function buildSandboxedEmailDoc(
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
+<meta name="color-scheme" content="light only" />
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
 <style>
+  :root {
+    color-scheme: light only;
+  }
   html, body {
     margin: 0;
-    padding: 16px 20px;
+    padding: 0;
     background: #ffffff;
     color: #101828;
-    font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
     font-size: 14px;
     line-height: 1.65;
     word-wrap: break-word;
     overflow-wrap: anywhere;
   }
   img { max-width: 100%; height: auto; }
-  pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
-  pre { background: #f8fafc; padding: 10px 12px; border-radius: 6px; overflow-x: auto; }
-  blockquote { margin: 10px 0; padding-left: 12px; border-left: 3px solid #d0d5dd; color: #475467; }
+  pre, code { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 12.5px; }
+  pre { background: #f0f2f5; color: #14181f; padding: 10px 12px; border-radius: 6px; overflow-x: auto; }
+  blockquote { margin: 10px 0; padding-left: 12px; border-left: 3px solid #cbd2dc; color: #475467; }
   a { color: #1d4ed8; }
   table { max-width: 100%; border-collapse: collapse; }
 </style>

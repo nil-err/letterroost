@@ -4,8 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LetterRoost（信巢） — 本地优先多邮箱归档与分拣工作台</title>
+    <script>
+      (function () {
+        try {
+          var m = localStorage.getItem('ds_theme_mode');
+          if (m === 'light' || m === 'dark') document.documentElement.dataset.theme = m;
+          else document.documentElement.removeAttribute('data-theme');
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#F7F8FA] text-[#101828] antialiased selection:bg-blue-100 selection:text-blue-900">
+  <body class="bg-ds-canvas text-ds-ink antialiased selection:bg-ds-brand-soft selection:text-ds-brand">
     <div id="root"></div>
     <script type="module" src="./src/main.tsx"></script>
   </body>

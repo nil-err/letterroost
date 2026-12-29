@@ -55,7 +55,7 @@ export function stateBadgeInfo(
     return {
       label: '已发送',
       description: '已发送邮件，已存本地按月归档，不参与远端收件箱移出',
-      className: 'bg-teal-50 text-teal-700 border-teal-200',
+      className: 'bg-ds-success-soft text-ds-success border-ds-success/25',
       kind: 'sent',
     }
   }
@@ -65,7 +65,7 @@ export function stateBadgeInfo(
       return {
         label: '线上保留',
         description: '已存本地按月归档，远端收件箱仍保留',
-        className: 'bg-blue-50 text-[#1D4ED8] border-blue-200',
+        className: 'bg-ds-brand-soft text-ds-brand border-ds-brand/25',
         kind: 'online',
       }
     case 'ARCHIVE_REQUESTED':
@@ -73,21 +73,21 @@ export function stateBadgeInfo(
       return {
         label: '移出线上中',
         description: '正在核验本地原件并从远端收件箱移除',
-        className: 'bg-amber-50 text-amber-800 border-amber-200',
+        className: 'bg-ds-warning-soft text-ds-warning border-ds-warning/25',
         kind: 'removing',
       }
     case 'REMOTE_REMOVED':
       return {
         label: '仅存本地',
         description: '已存本地按月归档，已从远端收件箱移出',
-        className: 'bg-slate-100 text-slate-600 border-slate-200',
+        className: 'bg-ds-subtle text-ds-ink-secondary border-ds-border',
         kind: 'local_only',
       }
     case 'REMOTE_REMOVE_FAILED':
       return {
         label: '移出线上失败',
         description: '本地原件完好，远端移除失败，可点击重试',
-        className: 'bg-red-50 text-[#B91C1C] border-red-200',
+        className: 'bg-ds-danger-soft text-ds-danger border-ds-danger/25',
         kind: 'failed',
       }
     default: {
@@ -95,7 +95,7 @@ export function stateBadgeInfo(
       return {
         label: normalized || '未知状态',
         description: '当前邮件处于非常规状态，本地原件受保护',
-        className: 'bg-slate-100 text-slate-600 border-slate-200',
+        className: 'bg-ds-subtle text-ds-ink-secondary border-ds-border',
         kind: 'unknown',
       }
     }

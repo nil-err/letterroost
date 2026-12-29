@@ -9,6 +9,7 @@ import { MessageReader } from './components/MessageReader'
 import { SettingsView } from './components/SettingsView'
 import { Sidebar } from './components/Sidebar'
 import { SyncAlertBanner } from './components/SyncAlertBanner'
+import { ThemeToggle } from './components/ThemeToggle'
 import type {
   AccountDTO,
   ActiveSelection,
@@ -639,7 +640,7 @@ export default function App() {
 
   if (authState === 'loading') {
     return (
-      <div className="h-full flex items-center justify-center bg-[#F7F8FA] text-sm text-[#667085]">
+      <div className="h-full flex items-center justify-center bg-ds-canvas text-sm text-ds-ink-secondary">
         正在检查会话...
       </div>
     )
@@ -655,15 +656,15 @@ export default function App() {
   }
 
   return (
-    <div className="h-full flex flex-col bg-[#F7F8FA] overflow-hidden">
+    <div className="h-full flex flex-col bg-ds-canvas text-ds-ink overflow-hidden">
       {/* Top Global Header Bar */}
-      <header className="h-13 px-3 sm:px-4 bg-white border-b border-[#E4E7EC] flex items-center justify-between gap-3 shrink-0 z-20">
-        <div className="flex items-center gap-2 shrink-0">
+      <header className="h-13 px-2.5 sm:px-4 bg-ds-surface border-b border-ds-border flex items-center justify-between gap-2 sm:gap-3 shrink-0 z-20">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {page === 'mail' && (
             <button
               type="button"
               onClick={() => setMobileNavOpen((v) => !v)}
-              className="lg:hidden p-1.5 text-[#475467] hover:bg-slate-100 rounded-lg cursor-pointer"
+              className="lg:hidden p-1.5 text-ds-ink-secondary hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
               aria-label="切换导航栏"
             >
               <Menu className="w-5 h-5" />
@@ -674,17 +675,17 @@ export default function App() {
             onClick={() => navigatePage('mail')}
             className="flex items-center gap-2 cursor-pointer"
           >
-            <div className="w-7 h-7 rounded-md bg-[#1D4ED8] text-white flex items-center justify-center">
+            <div className="w-7 h-7 rounded-[var(--ds-radius-xs)] bg-ds-brand-fill text-ds-on-fill flex items-center justify-center">
               <Mail className="w-4 h-4" />
             </div>
-            <span className="font-semibold text-sm text-[#101828] tracking-tight">LetterRoost</span>
+            <span className="hidden sm:inline font-semibold text-sm text-ds-ink tracking-tight">LetterRoost</span>
           </button>
-          <a href="./source.tar.gz" download className="text-xs text-[#475467] underline">源码</a>
+          <a href="./source.tar.gz" download className="hidden sm:inline text-xs text-ds-ink-secondary hover:text-ds-brand underline">源码</a>
         </div>
 
         {/* Unified Structured Search Bar */}
         {page === 'mail' && (
-          <div className="relative flex-1 max-w-2xl">
+          <div className="relative flex-1 min-w-0 max-w-2xl">
             <form
               onSubmit={(e) => {
                 e.preventDefault()
@@ -694,7 +695,7 @@ export default function App() {
               }}
               className="relative"
             >
-              <Search className="w-4 h-4 text-[#98A2B3] absolute left-3 top-2.5" />
+              <Search className="w-4 h-4 text-ds-ink-tertiary absolute left-3 top-2.5" />
               <input
                 ref={searchInputRef}
                 type="text"
@@ -703,7 +704,7 @@ export default function App() {
                 onBlur={() => setTimeout(() => setSearchFocused(false), 180)}
                 onChange={(e) => setSearchInput(e.target.value)}
                 placeholder="全文检索或筛选：account: from: to: folder: has:attachment after:2026-12-01（按 / 聚焦）"
-                className="w-full pl-9 pr-14 py-1.5 text-sm bg-[#F7F8FA] border border-[#E4E7EC] rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-[#1D4ED8]"
+                className="w-full pl-9 pr-14 py-1.5 text-sm bg-ds-subtle text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)] focus:bg-ds-surface focus:outline-none focus:border-ds-border-focus"
               />
               {searchInput && (
                 <button
@@ -713,7 +714,7 @@ export default function App() {
                     setAppliedQuery('')
                     setOffset(0)
                   }}
-                  className="absolute right-2.5 top-2 p-0.5 text-[#667085] hover:text-[#101828] cursor-pointer"
+                  className="absolute right-2.5 top-2 p-0.5 text-ds-ink-tertiary hover:text-ds-ink cursor-pointer"
                   title="清空搜索"
                 >
                   <X className="w-4 h-4" />
@@ -722,9 +723,9 @@ export default function App() {
             </form>
 
             {searchFocused && (
-              <div className="absolute left-0 right-0 mt-1 bg-white border border-[#D0D5DD] rounded-lg shadow-md p-2.5 z-30 space-y-2">
+              <div className="absolute left-0 right-0 mt-1 bg-ds-elevated border border-ds-border-strong rounded-[var(--ds-radius-lg)] shadow-lg p-2.5 z-30 space-y-2">
                 <div className="flex items-center flex-wrap gap-1.5">
-                  <span className="text-[11px] text-[#667085] mr-1">结构化筛选：</span>
+                  <span className="text-[11px] text-ds-ink-secondary mr-1">结构化筛选：</span>
                   {SEARCH_HINTS.map((hint) => (
                     <button
                       key={hint}
@@ -734,14 +735,14 @@ export default function App() {
                         setSearchInput((prev) => (prev ? `${prev.trim()} ${hint}` : hint))
                         searchInputRef.current?.focus()
                       }}
-                      className="px-1.5 py-0.5 text-[11px] font-mono bg-slate-100 hover:bg-blue-50 hover:text-[#1D4ED8] rounded cursor-pointer"
+                      className="px-1.5 py-0.5 text-[11px] font-mono bg-ds-subtle text-ds-ink hover:bg-ds-brand-soft hover:text-ds-brand rounded-[var(--ds-radius-xs)] cursor-pointer"
                     >
                       {hint}
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center flex-wrap gap-1.5 pt-1.5 border-t border-[#F2F4F7]">
-                  <span className="text-[11px] text-[#667085] mr-1">远端状态：</span>
+                <div className="flex items-center flex-wrap gap-1.5 pt-1.5 border-t border-ds-border">
+                  <span className="text-[11px] text-ds-ink-secondary mr-1">远端状态：</span>
                   {REMOTE_STATUS_FILTER_OPTIONS.map((opt) => {
                     const activeState = extractStateFilterFromQuery(searchInput)
                     const active = activeState === opt.value
@@ -761,10 +762,10 @@ export default function App() {
                           setOffset(0)
                           setSearchFocused(false)
                         }}
-                        className={`px-2 py-0.5 text-[11px] rounded border cursor-pointer transition-colors ${
+                        className={`px-2 py-0.5 text-[11px] rounded-[var(--ds-radius-xs)] border cursor-pointer transition-colors ${
                           active
-                            ? 'bg-blue-50 text-[#1D4ED8] border-blue-200 font-medium'
-                            : 'bg-[#F7F8FA] text-[#344054] border-[#E4E7EC] hover:bg-blue-50 hover:text-[#1D4ED8]'
+                            ? 'bg-ds-brand-soft text-ds-brand border-ds-brand/30 font-medium'
+                            : 'bg-ds-subtle text-ds-ink-secondary border-ds-border hover:bg-ds-brand-soft hover:text-ds-brand'
                         }`}
                       >
                         {opt.label}
@@ -782,7 +783,7 @@ export default function App() {
                         setOffset(0)
                         setSearchFocused(false)
                       }}
-                      className="px-1.5 py-0.5 text-[11px] text-[#667085] hover:text-[#101828] cursor-pointer"
+                      className="px-1.5 py-0.5 text-[11px] text-ds-ink-secondary hover:text-ds-ink cursor-pointer"
                     >
                       清除状态
                     </button>
@@ -794,35 +795,39 @@ export default function App() {
         )}
 
         {/* Right Controls */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           {page === 'mail' && (
             <>
               <button
                 type="button"
                 onClick={handleOpenComposeNew}
                 title="撰写新邮件（快捷键 n）"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg shadow-xs transition-colors cursor-pointer"
+                aria-label="写邮件"
+                className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs font-semibold text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer"
               >
                 <PenSquare className="w-3.5 h-3.5" />
-                <span>写邮件</span>
+                <span className="hidden sm:inline">写邮件</span>
               </button>
               <button
                 type="button"
                 onClick={() => void refreshWorkspace()}
                 title="刷新列表与计数"
-                className="p-2 text-[#475467] hover:bg-slate-100 rounded-lg cursor-pointer"
+                className="p-1.5 sm:p-2 text-ds-ink-secondary hover:text-ds-ink hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
             </>
           )}
+          <div className="hidden sm:flex">
+            <ThemeToggle compact />
+          </div>
           <button
             type="button"
             onClick={() => navigatePage(page === 'settings' ? 'mail' : 'settings')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-[var(--ds-radius-sm)] transition-colors cursor-pointer ${
               page === 'settings'
-                ? 'bg-blue-50 text-[#1D4ED8]'
-                : 'text-[#344054] hover:bg-slate-100'
+                ? 'bg-ds-brand-soft text-ds-brand'
+                : 'text-ds-ink-secondary hover:text-ds-ink hover:bg-ds-subtle'
             }`}
           >
             <Settings className="w-4 h-4" />
@@ -832,7 +837,7 @@ export default function App() {
             type="button"
             onClick={() => void handleLogout()}
             title={`退出登录 (${me?.username || 'admin'})`}
-            className="p-2 text-[#475467] hover:text-[#B91C1C] hover:bg-red-50 rounded-lg cursor-pointer"
+            className="p-1.5 sm:p-2 text-ds-ink-secondary hover:text-ds-danger hover:bg-ds-danger-soft rounded-[var(--ds-radius-sm)] cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
           </button>
@@ -928,7 +933,7 @@ export default function App() {
 
             {mobileNavOpen && (
               <div
-                className="fixed inset-0 top-13 bg-slate-900/30 z-20 lg:hidden"
+                className="fixed inset-0 top-13 bg-ds-scrim z-20 lg:hidden"
                 onClick={() => setMobileNavOpen(false)}
               />
             )}
@@ -988,15 +993,15 @@ export default function App() {
             {/* Right Pane: Drafts Prompt OR Sandboxed Message Reader */}
             <div className={`${mobileReaderOpen && !isDraftsView ? 'block' : 'hidden lg:block'} flex-1 min-w-0 h-full`}>
               {isDraftsView ? (
-                <div className="h-full flex flex-col items-center justify-center bg-white px-6 text-center">
-                  <div className="w-12 h-12 rounded-xl bg-[#F7F8FA] border border-[#E4E7EC] flex items-center justify-center text-[#667085] mb-3">
+                <div className="h-full flex flex-col items-center justify-center bg-ds-canvas px-6 text-center">
+                  <div className="w-12 h-12 rounded-[var(--ds-radius-lg)] bg-ds-surface border border-ds-border flex items-center justify-center text-ds-ink-secondary mb-3">
                     <FileEdit className="w-6 h-6" />
                   </div>
-                  <p className="text-sm font-medium text-[#101828]">点击左侧草稿继续编辑或发送</p>
+                  <p className="text-sm font-medium text-ds-ink">点击左侧草稿继续编辑或发送</p>
                   <button
                     type="button"
                     onClick={handleOpenComposeNew}
-                    className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
+                    className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer"
                   >
                     <PenSquare className="w-3.5 h-3.5" />
                     撰写新邮件
@@ -1050,10 +1055,10 @@ export default function App() {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-lg text-xs font-medium shadow-lg border ${
+          className={`fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-[var(--ds-radius-md)] text-xs font-medium shadow-lg border ${
             toast.isError
-              ? 'bg-red-600 text-white border-red-700'
-              : 'bg-[#101828] text-white border-slate-800'
+              ? 'bg-ds-danger-fill text-ds-on-fill border-ds-danger'
+              : 'bg-ds-elevated text-ds-ink border-ds-border-strong'
           }`}
         >
           {toast.text}

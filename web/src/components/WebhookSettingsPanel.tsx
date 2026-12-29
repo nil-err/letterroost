@@ -45,7 +45,7 @@ function ReplayHistory({ subscription, busy, cursors, onReplay }: {
   )
   if (!options.length) return null
   const label = (event: string) => cursors[id + updated_at + event] ? '继续回放' : '回放近 30 天'
-  const className = 'inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50'
+  const className = 'inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer disabled:opacity-50'
   if (options.length === 1) {
     return (
       <button type="button" disabled={busy} onClick={() => onReplay(options[0])} className={className}>
@@ -66,15 +66,15 @@ function ReplayHistory({ subscription, busy, cursors, onReplay }: {
 function deliveryStatusBadge(status: string): { label: string; cls: string } {
   switch (status) {
     case 'delivered':
-      return { label: '已送达', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+      return { label: '已送达', cls: 'bg-ds-success-soft text-ds-success border-ds-success/25' }
     case 'dead_letter':
-      return { label: '投递失败', cls: 'bg-red-50 text-[#B91C1C] border-red-200' }
+      return { label: '投递失败', cls: 'bg-ds-danger-soft text-ds-danger border-ds-danger/25' }
     case 'failed':
-      return { label: '重试中', cls: 'bg-amber-50 text-amber-800 border-amber-200' }
+      return { label: '重试中', cls: 'bg-ds-warning-soft text-ds-warning border-ds-warning/25' }
     case 'delivering':
-      return { label: '投递中', cls: 'bg-blue-50 text-[#1D4ED8] border-blue-200' }
+      return { label: '投递中', cls: 'bg-ds-brand-soft text-ds-brand border-ds-brand/25' }
     default:
-      return { label: '待投递', cls: 'bg-slate-100 text-[#475467] border-[#E4E7EC]' }
+      return { label: '待投递', cls: 'bg-ds-subtle text-ds-ink-secondary border-ds-border' }
   }
 }
 
@@ -407,41 +407,41 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
   }
 
   if (loading && webhooks.length === 0) {
-    return <div className="text-sm text-[#667085] py-12 text-center">加载事件推送配置中...</div>
+    return <div className="text-sm text-ds-ink-secondary py-12 text-center">加载事件推送配置中...</div>
   }
 
   return (
     <div className="space-y-6">
       {/* One-time HMAC Secret Banner */}
       {revealedSecret && (
-        <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-2">
+        <div className="bg-ds-warning-soft border border-ds-warning/30 rounded-[var(--ds-radius-lg)] p-4 space-y-2">
           <div className="flex items-start justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <div className="flex items-center gap-2 text-xs font-semibold text-ds-warning">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>订阅「{revealedSecret.name}」的签名密钥（仅展示这一次，请妥善保存）</span>
             </div>
             <button
               type="button"
               onClick={() => setRevealedSecret(null)}
-              className="p-0.5 text-amber-800 hover:bg-amber-100 rounded cursor-pointer"
+              className="p-0.5 text-ds-warning hover:bg-ds-surface/50 rounded-[var(--ds-radius-xs)] cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
           <div className="flex items-center gap-2">
-            <code className="flex-1 px-3 py-1.5 bg-white border border-amber-200 rounded-lg text-xs font-mono text-[#101828] break-all">
+            <code className="flex-1 px-3 py-1.5 bg-ds-surface border border-ds-border-strong rounded-[var(--ds-radius-sm)] text-xs font-mono text-ds-ink break-all">
               {revealedSecret.secret}
             </code>
             <button
               type="button"
               onClick={() => void copySecret(revealedSecret.secret)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer shrink-0"
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer shrink-0"
             >
               {copiedSecret ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copiedSecret ? '已复制' : '复制密钥'}
             </button>
           </div>
-          <p className="text-[11px] text-amber-800">
+          <p className="text-[11px] text-ds-warning">
             验签请求头：<code className="font-mono">X-MailHub-Signature-256</code>（HMAC-SHA256）
           </p>
         </div>
@@ -451,15 +451,15 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div>
-            <h2 className="text-sm font-semibold text-[#101828]">事件推送（Webhook）</h2>
-            <p className="text-xs text-[#667085] mt-0.5">
+            <h2 className="text-sm font-semibold text-ds-ink">事件推送（Webhook）</h2>
+            <p className="text-xs text-ds-ink-secondary mt-0.5">
               邮件入库、归类或认证异常时自动推送给外部服务或手机通知，失败自动重试并支持重放。
             </p>
           </div>
           <button
             type="button"
             onClick={openCreate}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             新增推送
@@ -469,18 +469,18 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
         {formOpen && (
           <form
             onSubmit={submitSubscription}
-            className="bg-white border border-[#E4E7EC] rounded-xl p-5 space-y-4"
+            className="bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] p-5 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-[#101828]">
+              <h3 className="text-sm font-semibold text-ds-ink">
                 {editingId ? '编辑事件推送' : '新增事件推送'}
               </h3>
-              <label className="inline-flex items-center gap-1.5 text-xs text-[#344054] cursor-pointer">
+              <label className="inline-flex items-center gap-1.5 text-xs text-ds-ink cursor-pointer">
                 <input
                   type="checkbox"
                   checked={enabled}
                   onChange={(e) => setEnabled(e.target.checked)}
-                  className="rounded border-[#D0D5DD] text-[#1D4ED8]"
+                  className="rounded border-ds-border-strong accent-[var(--ds-brand-fill)]"
                 />
                 启用
               </label>
@@ -488,17 +488,17 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-[#344054] mb-1">订阅名称</label>
+                <label className="block text-xs font-medium text-ds-ink-secondary mb-1">订阅名称</label>
                 <input
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="如：账单 / 日程推送"
-                  className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg"
+                  className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[#344054] mb-1">推送渠道</label>
+                <label className="block text-xs font-medium text-ds-ink-secondary mb-1">推送渠道</label>
                 <select
                   value={targetType}
                   onChange={(e) => {
@@ -506,26 +506,26 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                     setSecretInput('')
                     setRotateSecret(false)
                   }}
-                  className="w-full px-2.5 py-1.5 text-sm border border-[#D0D5DD] rounded-lg bg-white"
+                  className="w-full px-2.5 py-1.5 text-sm bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                 >
                   <option value="generic">标准 Webhook（JSON + 签名）</option>
                   <option value="scmax">Server酱 Max（手机通知）</option>
                 </select>
               </div>
               {isSCMax ? (
-                <p className="text-xs text-[#667085] sm:col-span-2">
+                <p className="text-xs text-ds-ink-secondary sm:col-span-2">
                   推送地址会自动从 SendKey 解析。
                 </p>
               ) : (
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-[#344054] mb-1">接收地址（URL）</label>
+                  <label className="block text-xs font-medium text-ds-ink-secondary mb-1">接收地址（URL）</label>
                   <input
                     required
                     type="url"
                     value={url}
                     onChange={(e) => setUrl(e.target.value)}
                     placeholder="https://hooks.example.org/letterroost"
-                    className="w-full px-2.5 py-1.5 text-sm font-mono border border-[#D0D5DD] rounded-lg"
+                    className="w-full px-2.5 py-1.5 text-sm font-mono bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                   />
                 </div>
               )}
@@ -533,22 +533,22 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
 
             {/* Event Types */}
             <div>
-              <label className="block text-xs font-medium text-[#344054] mb-1.5">触发事件</label>
+              <label className="block text-xs font-medium text-ds-ink-secondary mb-1.5">触发事件</label>
               <div className="flex flex-wrap gap-2">
                 {EVENT_OPTIONS.map((opt) => (
                   <label
                     key={opt.value}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[var(--ds-radius-sm)] border text-xs cursor-pointer ${
                       events.includes(opt.value)
-                        ? 'bg-blue-50 border-blue-300 text-[#1D4ED8] font-medium'
-                        : 'bg-white border-[#D0D5DD] text-[#475467]'
+                        ? 'bg-ds-brand-soft border-ds-brand/30 text-ds-brand font-medium'
+                        : 'bg-ds-surface border-ds-border-strong text-ds-ink-secondary'
                     }`}
                   >
                     <input
                       type="checkbox"
                       checked={events.includes(opt.value)}
                       onChange={() => setEvents((prev) => toggleInList(prev, opt.value))}
-                      className="rounded border-[#D0D5DD] text-[#1D4ED8]"
+                      className="rounded border-ds-border-strong accent-[var(--ds-brand-fill)]"
                     />
                     <span>{opt.label}</span>
                   </label>
@@ -558,13 +558,13 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-[#344054] mb-1">个人邮箱推送内容</label>
+                <label className="block text-xs font-medium text-ds-ink-secondary mb-1">个人邮箱推送内容</label>
                 <select
                   value={bodyMode}
                   onChange={(e) =>
                     setBodyMode(e.target.value as 'full' | 'snippet_200' | 'metadata_only')
                   }
-                  className="w-full px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg bg-white"
+                  className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                 >
                   <option value="snippet_200">仅推送前 200 字摘要（推荐）</option>
                   <option value="metadata_only">仅推送标题与发件人</option>
@@ -572,7 +572,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-medium text-[#344054] mb-1">
+                <label className="block text-xs font-medium text-ds-ink-secondary mb-1">
                   {isSCMax
                     ? `SendKey${keepsSCMaxKey ? '（留空保持不变）' : ''}`
                     : `签名密钥${keepsHMACSecret ? '（留空保持不变）' : '（留空自动生成）'}`}
@@ -584,29 +584,29 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                   autoComplete="new-password"
                   onChange={(e) => setSecretInput(e.target.value)}
                   placeholder={isSCMax ? 'scx-<uid>-...' : '留空自动生成随机密钥'}
-                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-[#D0D5DD] rounded-lg"
+                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                 />
               </div>
             </div>
 
             {isSCMax ? (
               <div>
-                <label className="block text-xs font-medium text-[#344054] mb-1">默认标签（可选，最多 10 个）</label>
+                <label className="block text-xs font-medium text-ds-ink-secondary mb-1">默认标签（可选，最多 10 个）</label>
                 <input
                   value={scmaxTags}
                   onChange={(e) => setSCMaxTags(e.target.value)}
                   placeholder="用逗号或 | 分隔"
-                  className="w-full max-w-md px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg"
+                  className="w-full max-w-md px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                 />
               </div>
             ) : (
               keepsHMACSecret && (
-                <label className="inline-flex items-center gap-2 text-xs text-[#344054] cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-xs text-ds-ink cursor-pointer">
                   <input
                     type="checkbox"
                     checked={rotateSecret}
                     onChange={(e) => setRotateSecret(e.target.checked)}
-                    className="rounded border-[#D0D5DD] text-[#1D4ED8]"
+                    className="rounded border-ds-border-strong accent-[var(--ds-brand-fill)]"
                   />
                   保存时重新生成签名密钥
                 </label>
@@ -614,25 +614,25 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
             )}
 
             {/* Work Account Protection Callout */}
-            <div className="p-3.5 bg-red-50/70 border border-red-200 rounded-lg space-y-2">
+            <div className="p-3.5 bg-ds-danger-soft border border-ds-danger/25 rounded-[var(--ds-radius-md)] space-y-2">
               <div className="flex items-start gap-2">
-                <ShieldAlert className="w-4 h-4 text-[#B91C1C] shrink-0 mt-0.5" />
+                <ShieldAlert className="w-4 h-4 text-ds-danger shrink-0 mt-0.5" />
                 <div className="flex-1 space-y-1.5">
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#991B1B] cursor-pointer">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-ds-danger cursor-pointer">
                     <input
                       type="checkbox"
                       checked={includeWorkAccounts}
                       onChange={(e) => setIncludeWorkAccounts(e.target.checked)}
-                      className="rounded border-red-300 text-red-600"
+                      className="rounded border-ds-danger/50 accent-[var(--ds-danger-fill)]"
                     />
                     允许推送工作邮箱事件
                   </label>
-                  <p className="text-[11px] text-[#7F1D1D]">
+                  <p className="text-[11px] text-ds-danger">
                     默认关闭。即使开启，默认也仅推送标题与发件人，不泄露正文和附件文件名。
                   </p>
                   {includeWorkAccounts && (
                     <div className="pt-1 max-w-sm">
-                      <label className="block text-[11px] font-medium text-[#7F1D1D] mb-1">
+                      <label className="block text-[11px] font-medium text-ds-danger mb-1">
                         工作邮箱推送范围
                       </label>
                       <select
@@ -642,7 +642,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                             e.target.value as 'full' | 'snippet_200' | 'metadata_only',
                           )
                         }
-                        className="w-full px-2.5 py-1.5 text-xs border border-red-300 rounded-lg bg-white"
+                        className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink border border-ds-danger/40 rounded-[var(--ds-radius-sm)]"
                       >
                         <option value="metadata_only">仅推送标题与发件人（默认脱敏，不含附件名）</option>
                         <option value="snippet_200">仅推送前 200 字摘要（谨慎开启）</option>
@@ -655,11 +655,11 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
             </div>
 
             {/* Collapsible Filters */}
-            <div className="pt-2 border-t border-[#F2F4F7]">
+            <div className="pt-2 border-t border-ds-border">
               <button
                 type="button"
                 onClick={() => setFiltersOpen((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[#475467] hover:text-[#101828] cursor-pointer"
+                className="inline-flex items-center gap-1 text-xs font-medium text-ds-ink-secondary hover:text-ds-ink cursor-pointer"
               >
                 {filtersOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                 按邮箱、文件夹或关键词筛选（可选）
@@ -669,19 +669,20 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                 <div className="mt-3 space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-medium text-[#344054] mb-1">
+                      <label className="block text-xs font-medium text-ds-ink-secondary mb-1">
                         仅限这些邮箱（不选则匹配全部个人邮箱）
                       </label>
                       <div className="flex flex-wrap gap-1.5">
                         {accounts.map((a) => (
                           <label
                             key={a.id}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] bg-[#F7F8FA] border border-[#E4E7EC] rounded cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] bg-ds-subtle text-ds-ink border border-ds-border rounded-[var(--ds-radius-xs)] cursor-pointer"
                           >
                             <input
                               type="checkbox"
                               checked={accountFilter.includes(a.id)}
                               onChange={() => setAccountFilter((prev) => toggleInList(prev, a.id))}
+                              className="accent-[var(--ds-brand-fill)]"
                             />
                             <span>
                               {a.name}
@@ -693,17 +694,18 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-[#344054] mb-1">排除这些邮箱</label>
+                      <label className="block text-xs font-medium text-ds-ink-secondary mb-1">排除这些邮箱</label>
                       <div className="flex flex-wrap gap-1.5">
                         {accounts.map((a) => (
                           <label
                             key={a.id}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] bg-[#F7F8FA] border border-[#E4E7EC] rounded cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] bg-ds-subtle text-ds-ink border border-ds-border rounded-[var(--ds-radius-xs)] cursor-pointer"
                           >
                             <input
                               type="checkbox"
                               checked={accountExclude.includes(a.id)}
                               onChange={() => setAccountExclude((prev) => toggleInList(prev, a.id))}
+                              className="accent-[var(--ds-brand-fill)]"
                             />
                             <span>{a.name}</span>
                           </label>
@@ -714,25 +716,25 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-medium text-[#344054] mb-1">
+                      <label className="block text-xs font-medium text-ds-ink-secondary mb-1">
                         文件夹过滤（逗号分隔，留空不限）
                       </label>
                       <input
                         value={folderFilterText}
                         onChange={(e) => setFolderFilterText(e.target.value)}
                         placeholder="如：Collect, Finance/Invoices"
-                        className="w-full px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-[#344054] mb-1">
+                      <label className="block text-xs font-medium text-ds-ink-secondary mb-1">
                         关键词过滤（匹配主题或收发件人，逗号分隔）
                       </label>
                       <input
                         value={keywordFilter}
                         onChange={(e) => setKeywordFilter(e.target.value)}
                         placeholder="如：发票, invoice, 账单"
-                        className="w-full px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink placeholder:text-ds-ink-tertiary border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
                       />
                     </div>
                   </div>
@@ -740,17 +742,17 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
               )}
             </div>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-[#F2F4F7]">
+            <div className="flex justify-end gap-2 pt-2 border-t border-ds-border">
               <button
                 type="button"
                 onClick={() => setFormOpen(false)}
-                className="px-3 py-1.5 text-xs font-medium text-[#344054] border border-[#D0D5DD] rounded-lg hover:bg-slate-50 cursor-pointer"
+                className="px-3 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong rounded-[var(--ds-radius-sm)] hover:bg-ds-subtle cursor-pointer"
               >
                 取消
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-blue-800 rounded-lg cursor-pointer"
+                className="px-4 py-1.5 text-xs font-medium text-ds-on-fill bg-ds-brand-fill hover:bg-ds-brand-hover rounded-[var(--ds-radius-sm)] cursor-pointer"
               >
                 保存订阅
               </button>
@@ -759,12 +761,12 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
         )}
 
         {/* Subscription List Surface */}
-        <div className="bg-white border border-[#E4E7EC] rounded-xl divide-y divide-[#F2F4F7]">
+        <div className="bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] divide-y divide-ds-border">
           {webhooks.length === 0 ? (
             <div className="p-8 text-center">
-              <Webhook className="w-7 h-7 mx-auto mb-2 text-[#98A2B3]" />
-              <p className="text-sm font-medium text-[#344054]">尚未配置事件推送</p>
-              <p className="text-xs text-[#667085] mt-1">
+              <Webhook className="w-7 h-7 mx-auto mb-2 text-ds-ink-tertiary" />
+              <p className="text-sm font-medium text-ds-ink">尚未配置事件推送</p>
+              <p className="text-xs text-ds-ink-secondary mt-1">
                 添加 Webhook 或 Server酱 Max 推送，即可将新邮件与告警实时发送到外部服务。
               </p>
             </div>
@@ -777,33 +779,33 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                 <div className="min-w-0 space-y-1.5">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span
-                      className={`w-2 h-2 rounded-full ${wh.enabled ? 'bg-emerald-500' : 'bg-slate-300'}`}
+                      className={`w-2 h-2 rounded-full ${wh.enabled ? 'bg-ds-success' : 'bg-ds-border-strong'}`}
                     />
-                    <span className="text-sm font-semibold text-[#101828]">{wh.name}</span>
-                    <span className="px-1.5 py-0.5 text-[10px] bg-slate-100 text-[#475467] rounded">
+                    <span className="text-sm font-semibold text-ds-ink">{wh.name}</span>
+                    <span className="px-1.5 py-0.5 text-[10px] bg-ds-subtle text-ds-ink-secondary rounded-[var(--ds-radius-xs)]">
                       {bodyModeLabel(wh.body_mode)}
                     </span>
                     {wh.include_work_accounts ? (
-                      <span className="px-1.5 py-0.5 text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200 rounded">
+                      <span className="px-1.5 py-0.5 text-[10px] font-medium bg-ds-warning-soft text-ds-warning border border-ds-warning/25 rounded-[var(--ds-radius-xs)]">
                         含工作邮箱（{bodyModeLabel(wh.work_body_mode)}）
                       </span>
                     ) : (
-                      <span className="px-1.5 py-0.5 text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 rounded">
+                      <span className="px-1.5 py-0.5 text-[10px] font-medium bg-ds-success-soft text-ds-success border border-ds-success/25 rounded-[var(--ds-radius-xs)]">
                         已排除工作邮箱
                       </span>
                     )}
-                    <span className="px-1.5 py-0.5 text-[10px] bg-slate-100 text-[#475467] rounded">
+                    <span className="px-1.5 py-0.5 text-[10px] bg-ds-subtle text-ds-ink-secondary rounded-[var(--ds-radius-xs)]">
                       {wh.target_type === 'scmax' ? 'Server酱 Max' : 'Webhook'}
                     </span>
                   </div>
-                  <div className="text-xs font-mono text-[#667085] truncate" title={wh.url}>
+                  <div className="text-xs font-mono text-ds-ink-secondary truncate" title={wh.url}>
                     {wh.url}
                   </div>
-                  <div className="flex items-center flex-wrap gap-1.5 text-[11px] text-[#667085]">
+                  <div className="flex items-center flex-wrap gap-1.5 text-[11px] text-ds-ink-secondary">
                     {wh.events.map((ev) => (
                       <span
                         key={ev}
-                        className="px-1.5 py-0.5 font-mono bg-[#F7F8FA] rounded text-[#475467]"
+                        className="px-1.5 py-0.5 font-mono bg-ds-subtle rounded-[var(--ds-radius-xs)] text-ds-ink-secondary"
                       >
                         {ev}
                       </span>
@@ -818,7 +820,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                     type="button"
                     disabled={testingId === wh.id}
                     onClick={() => void handleTest(wh)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-ds-brand bg-ds-brand-soft hover:bg-ds-subtle border border-ds-brand/30 rounded-[var(--ds-radius-sm)] cursor-pointer disabled:opacity-50"
                   >
                     <Send className="w-3.5 h-3.5" />
                     {testingId === wh.id ? '推送中...' : '测试'}
@@ -834,7 +836,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                   <button
                     type="button"
                     onClick={() => void handleToggleEnabled(wh)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
                   >
                     <Play className="w-3 h-3" />
                     {wh.enabled ? '暂停' : '启用'}
@@ -842,14 +844,14 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                   <button
                     type="button"
                     onClick={() => openEdit(wh)}
-                    className="px-2.5 py-1.5 text-xs text-[#344054] border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer"
+                    className="px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
                   >
                     编辑
                   </button>
                   <button
                     type="button"
                     onClick={() => void handleDelete(wh)}
-                    className="p-1.5 text-[#667085] hover:text-[#B91C1C] hover:bg-red-50 rounded-lg cursor-pointer"
+                    className="p-1.5 text-ds-ink-secondary hover:text-ds-danger hover:bg-ds-danger-soft rounded-[var(--ds-radius-sm)] cursor-pointer"
                     title="删除订阅"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -862,11 +864,11 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
       </div>
 
       {/* Deliveries & Dead Letter Queue */}
-      <div className="space-y-3 pt-2 border-t border-[#E4E7EC]">
+      <div className="space-y-3 pt-2 border-t border-ds-border">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div>
-            <h2 className="text-sm font-semibold text-[#101828]">投递记录 ({deliveriesTotal})</h2>
-            <p className="text-xs text-[#667085]">失败记录可随时一键重放，保持原事件编号避免重复消费。</p>
+            <h2 className="text-sm font-semibold text-ds-ink tabular-nums">投递记录 ({deliveriesTotal})</h2>
+            <p className="text-xs text-ds-ink-secondary">失败记录可随时一键重放，保持原事件编号避免重复消费。</p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <select
@@ -875,7 +877,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                 setFilterSubId(e.target.value)
                 void loadDeliveries(filterStatus, e.target.value)
               }}
-              className="px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg bg-white"
+              className="px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
             >
               <option value="">全部订阅</option>
               {webhooks.map((w) => (
@@ -890,7 +892,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                 setFilterStatus(e.target.value)
                 void loadDeliveries(e.target.value, filterSubId)
               }}
-              className="px-2.5 py-1.5 text-xs border border-[#D0D5DD] rounded-lg bg-white"
+              className="px-2.5 py-1.5 text-xs bg-ds-surface text-ds-ink border border-ds-border-strong rounded-[var(--ds-radius-sm)]"
             >
               <option value="">全部状态</option>
               <option value="dead_letter">投递失败</option>
@@ -902,7 +904,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
               type="button"
               disabled={loadingDeliveries}
               onClick={() => void loadDeliveries(filterStatus, filterSubId)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingDeliveries ? 'animate-spin' : ''}`} />
               刷新
@@ -910,11 +912,11 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
           </div>
         </div>
 
-        <div className="bg-white border border-[#E4E7EC] rounded-xl overflow-hidden">
+        <div className="bg-ds-surface border border-ds-border rounded-[var(--ds-radius-lg)] overflow-hidden">
           {deliveries.length === 0 ? (
-            <div className="p-8 text-center text-xs text-[#667085]">暂无投递记录。</div>
+            <div className="p-8 text-center text-xs text-ds-ink-secondary">暂无投递记录。</div>
           ) : (
-            <div className="divide-y divide-[#F2F4F7]">
+            <div className="divide-y divide-ds-border">
               {deliveries.map((d) => {
                 const badge = deliveryStatusBadge(d.status)
                 return (
@@ -924,21 +926,21 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className={`px-1.5 py-0.5 text-[10px] font-medium border rounded ${badge.cls}`}>
+                        <span className={`px-1.5 py-0.5 text-[10px] font-medium border rounded-[var(--ds-radius-xs)] ${badge.cls}`}>
                           {badge.label}
                         </span>
-                        <span className="font-mono font-medium text-[#101828]">{d.event_type}</span>
-                        <span className="text-[#475467]">{d.subscription_name || d.subscription_id}</span>
+                        <span className="font-mono font-medium text-ds-ink">{d.event_type}</span>
+                        <span className="text-ds-ink-secondary">{d.subscription_name || d.subscription_id}</span>
                         {d.account_name && (
-                          <span className="px-1.5 py-0.5 text-[10px] bg-slate-100 text-[#475467] rounded">
+                          <span className="px-1.5 py-0.5 text-[10px] bg-ds-subtle text-ds-ink-secondary rounded-[var(--ds-radius-xs)]">
                             {d.account_name}
                           </span>
                         )}
-                        <span className="text-[11px] text-[#667085] tabular-nums">
+                        <span className="text-[11px] text-ds-ink-secondary tabular-nums">
                           尝试 {d.attempts} 次{d.last_status_code > 0 ? ` · HTTP ${d.last_status_code}` : ''}
                         </span>
                       </div>
-                      <div className="text-[11px] text-[#667085] flex items-center gap-3 flex-wrap">
+                      <div className="text-[11px] text-ds-ink-secondary flex items-center gap-3 flex-wrap tabular-nums">
                         <span className="font-mono">{d.event_id}</span>
                         <span>{formatFullDateTime(d.created_at)}</span>
                         {d.next_retry_at && d.status === 'failed' && (
@@ -946,7 +948,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                         )}
                       </div>
                       {(d.last_error || d.last_response_body) && (
-                        <div className="text-[11px] text-[#B91C1C] font-mono break-all bg-red-50/60 px-2 py-1 rounded">
+                        <div className="text-[11px] text-ds-danger font-mono break-all bg-ds-danger-soft px-2 py-1 rounded-[var(--ds-radius-xs)]">
                           {d.last_error}
                           {d.last_response_body ? ` — ${d.last_response_body.slice(0, 180)}` : ''}
                         </div>
@@ -957,7 +959,7 @@ export function WebhookSettingsPanel({ accounts, onNotify }: WebhookSettingsPane
                       type="button"
                       disabled={replayingId === d.id || d.status === 'delivering'}
                       onClick={() => void handleReplay(d)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#344054] bg-white border border-[#D0D5DD] hover:bg-slate-50 rounded-lg cursor-pointer disabled:opacity-50 shrink-0"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-ds-ink bg-ds-surface border border-ds-border-strong hover:bg-ds-subtle rounded-[var(--ds-radius-sm)] cursor-pointer disabled:opacity-50 shrink-0"
                     >
                       <RotateCcw className={`w-3.5 h-3.5 ${replayingId === d.id ? 'animate-spin' : ''}`} />
                       {replayingId === d.id ? '重放中...' : '重放'}
