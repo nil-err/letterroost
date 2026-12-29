@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nil-err/letterroost/internal/archive"
@@ -46,6 +47,7 @@ type Config struct {
 
 // Server serves LetterRoost's REST API, Streamable HTTP MCP endpoint (/mcp), and embedded React SPA.
 type Server struct {
+	writes                  sync.RWMutex
 	store                   *db.Store
 	storage                 *storage.Manager
 	cipher                  *crypto.Cipher
@@ -164,11 +166,10 @@ func NewServer(
 	s.mux.HandleFunc("POST /api/auth/security", s.securityPage)
 	s.registerRoutes()
 
-	csrf := auth.CSRFMiddlewareWithProxies(cfg.TrustedProxies, cfg.PublicBaseURL)
-	csrfProtected := csrf(s.mux)
+	csrf := auth.NewCSRFCheck(cfg.TrustedProxies, cfg.PublicBaseURL)
 
 	// Read-only Scoped PAT integration endpoints (/api/integration/*): mounted outside browser
-	// CSRF middleware alongside /mcp; strictly authenticate via Bearer mh_pat_* (zero cookies).
+	// CSRF middleware alongside /mcp; strictly authenticate via Bearer PATs (zero cookies).
 	integrationMux := http.NewServeMux()
 	integrationMux.HandleFunc("GET /api/integration/messages/{id}", s.handleIntegrationGetMessage)
 	integrationMux.HandleFunc("GET /api/integration/messages/{id}/attachments/{attId}", s.handleIntegrationGetAttachment)
@@ -177,6 +178,17 @@ func NewServer(
 	})
 
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w = apiWriter{w, wantsProblem(r)}
+		}
+		if len(r.Header.Values("Authorization")) > 1 {
+			expired(w)
+			return
+		}
+		if strings.HasPrefix(bearer(r), "lr_app_") && (r.URL.Path == "/mcp" || r.URL.Path == "/mcp/" || strings.HasPrefix(r.URL.Path, "/api/integration/")) {
+			failure(w, 403, "credential_not_allowed", "credential not allowed")
+			return
+		}
 		if r.URL.Path == "/mcp" || r.URL.Path == "/mcp/" {
 			s.mcpServer.ServeHTTP(w, r)
 			return
@@ -185,7 +197,7 @@ func NewServer(
 			integrationMux.ServeHTTP(w, r)
 			return
 		}
-		csrfProtected.ServeHTTP(w, r)
+		s.interactive(w, r, csrf)
 	})
 	s.handler = s.securityHeaders(root)
 	return s, nil
@@ -217,7 +229,24 @@ func (s *Server) registerRoutes() {
 	// Authentication endpoints.
 	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
-	s.mux.HandleFunc("GET /api/auth/me", s.handleMe)
+	s.mux.HandleFunc("POST /api/mobile/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/mobile/auth/logout", s.handleLogout)
+	for pattern, handler := range map[string]http.HandlerFunc{
+		"GET /api/auth/me":                   s.handleMe,
+		"POST /api/auth/reauth":              s.handleReauth,
+		"GET /api/auth/sessions":             s.handleSessions,
+		"DELETE /api/auth/sessions/{id}":     s.handleRevoke,
+		"POST /api/auth/sessions/revoke-all": s.handleRevokeAll,
+		"POST /api/mobile/auth/refresh":      s.handleRefresh,
+		"GET /api/auth/totp":                 s.handleTOTP,
+		"POST /api/auth/totp/start":          s.handleTOTP,
+		"POST /api/auth/totp/confirm":        s.handleTOTP,
+		"POST /api/auth/totp/disable":        s.handleTOTP,
+		"POST /api/auth/totp/recovery-codes": s.handleTOTP,
+		"POST /api/messages/batch-flags":     s.handleBatchFlags,
+	} {
+		s.mux.Handle(pattern, s.requireAuth(handler))
+	}
 
 	// Mobile auth handoff endpoints (Web + iOS).
 	s.mux.HandleFunc("GET /api/mobile/authorize", s.mobileAuthorize)
@@ -321,19 +350,6 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) requireAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := s.sessions.AuthenticateRequest(r); err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"error":         "unauthorized",
-				"totp_required": s.totpRequired(),
-			})
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -388,6 +404,9 @@ func (s *Server) servePlaceholderUI(w http.ResponseWriter) {
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if body, ok := payload.(map[string]any); ok && status >= 400 {
+		errorBody(w, status, body)
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }

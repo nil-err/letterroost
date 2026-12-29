@@ -601,7 +601,7 @@ func ListMCPTokens(ctx context.Context, q DBTX) ([]*MCPToken, error) {
 }
 
 func TouchMCPTokenLastUsed(ctx context.Context, q DBTX, id string, usedAt time.Time) error {
-	_, err := q.ExecContext(ctx, `UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?`, FormatTime(usedAt.UTC()), id)
+	_, err := q.ExecContext(ctx, `UPDATE mcp_tokens SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)`, FormatTime(usedAt.UTC()), id, FormatTime(usedAt.Add(-time.Minute)))
 	return err
 }
 

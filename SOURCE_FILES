@@ -10,6 +10,7 @@ README.md
 SECURITY.md
 SOURCE_FILES
 THIRD_PARTY.md
+api/openapi.yaml
 ci/build.sh
 ci/image.py
 ci/smoke.py
@@ -51,7 +52,10 @@ internal/db/repository_m1b.go
 internal/db/repository_m2.go
 internal/db/repository_m3.go
 internal/db/sessions.go
+internal/httpapi/auth_http.go
+internal/httpapi/auth_v12_test.go
 internal/httpapi/authenticator.go
+internal/httpapi/batch_flags.go
 internal/httpapi/compose_test.go
 internal/httpapi/handlers_accounts.go
 internal/httpapi/handlers_auth.go
@@ -74,6 +78,8 @@ internal/httpapi/security_page_test.go
 internal/httpapi/server.go
 internal/httpapi/server_test.go
 internal/httpapi/session_revocation_test.go
+internal/httpapi/sessions.go
+internal/httpapi/totp.go
 internal/httpapi/wave2_test.go
 internal/imapsync/cleaner.go
 internal/imapsync/gmail_api.go

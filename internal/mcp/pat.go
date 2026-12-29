@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	PATPrefix           = "mh_pat_"
-	PATDisplayPrefixLen = len(PATPrefix) + 8 // e.g. "mh_pat_a1b2c3d4"
+	PATPrefix           = "lr_pat_"
+	LegacyPATPrefix     = "mh_pat_"
+	PATDisplayPrefixLen = len(PATPrefix) + 8 // e.g. "lr_pat_a1b2c3d4"
 	ApprovalTokenPrefix = "mh_apv_"
 
 	ScopeRead     = "read"
@@ -45,7 +46,7 @@ var validScopeSet = map[string]struct{}{
 	ScopeSend:     {},
 }
 
-// GeneratePAT creates a cryptographically random Scoped PAT ("mh_pat_<64 hex chars>"),
+// GeneratePAT creates a cryptographically random Scoped PAT ("lr_pat_<64 hex chars>"),
 // returning its one-time plaintext, its SHA-256 hex hash (stored in SQLite), and a safe non-secret prefix.
 func GeneratePAT() (plaintext, hashHex, displayPrefix string, err error) {
 	buf := make([]byte, 32)
@@ -54,13 +55,16 @@ func GeneratePAT() (plaintext, hashHex, displayPrefix string, err error) {
 	}
 	plaintext = PATPrefix + hex.EncodeToString(buf)
 	hashHex = HashToken(plaintext)
-	displayPrefix = plaintext[:PATDisplayPrefixLen] // e.g. "mh_pat_a1b2c3d4"
+	displayPrefix = plaintext[:PATDisplayPrefixLen] // e.g. "lr_pat_a1b2c3d4"
 	return plaintext, hashHex, displayPrefix, nil
 }
 
 // ExtractPATPrefix extracts the non-secret lookup prefix ("mh_pat_<8 chars>") from a raw PAT.
 func ExtractPATPrefix(raw string) (string, bool) {
-	if !strings.HasPrefix(raw, PATPrefix) || len(raw) < PATDisplayPrefixLen {
+	if (!strings.HasPrefix(raw, PATPrefix) && !strings.HasPrefix(raw, LegacyPATPrefix)) || len(raw) != len(PATPrefix)+64 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(raw[len(PATPrefix):]); err != nil {
 		return "", false
 	}
 	return raw[:PATDisplayPrefixLen], true

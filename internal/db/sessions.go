@@ -69,10 +69,11 @@ func PruneRevokedSessions(ctx context.Context, q DBTX, now time.Time) error {
 // web_authenticator. Only the epoch is changed; the authenticator secret,
 // the used-code counter and the password fingerprint are preserved.
 type authenticatorState struct {
-	Epoch               string `json:"Epoch"`
-	Secret              string `json:"Secret"`
-	LastStep            int64  `json:"LastStep"`
-	PasswordFingerprint string `json:"PasswordFingerprint,omitempty"`
+	ConfirmedAt         *time.Time `json:",omitempty"`
+	Epoch               string     `json:"Epoch"`
+	Secret              string     `json:"Secret"`
+	LastStep            int64      `json:"LastStep"`
+	PasswordFingerprint string     `json:"PasswordFingerprint,omitempty"`
 }
 
 // RevokeOfflineSessions invalidates every Web and iOS session in a quiescent offline
@@ -95,8 +96,7 @@ func RevokeOfflineSessions(ctx context.Context, sqlitePath string, cipher *crypt
 	if err != nil {
 		return err
 	}
-	// Keep the snapshot's own journal mode and schema. Only the authenticator
-	// row is written, in one transaction, and no migration runs.
+	// Rotate the epoch and revoke v12 rows together, without migrating older snapshots.
 	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(sqlitePath)}
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
@@ -108,7 +108,12 @@ func RevokeOfflineSessions(ctx context.Context, sqlitePath string, cipher *crypt
 	}
 	defer sqlDB.Close()
 	sqlDB.SetMaxOpenConns(1)
-	result, err := sqlDB.ExecContext(ctx, "UPDATE web_authenticator SET sealed=? WHERE id=1 AND sealed=?", updated, sealed)
+	tx, err := sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "UPDATE web_authenticator SET sealed=? WHERE id=1 AND sealed=?", updated, sealed)
 	if err != nil {
 		return err
 	}
@@ -118,7 +123,16 @@ func RevokeOfflineSessions(ctx context.Context, sqlitePath string, cipher *crypt
 	// The new epoch already invalidates every earlier token. Keep the
 	// per-token list so tokens that were logged out before the snapshot stay
 	// logged out even if a later restore brings back an older epoch.
-	return nil
+	var exists bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')").Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		if _, err := tx.ExecContext(ctx, "UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL", FormatTime(time.Now())); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func readOfflineAuthenticator(ctx context.Context, path, adminUser string, c *crypto.Cipher) (string, error) {

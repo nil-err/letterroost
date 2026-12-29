@@ -250,6 +250,10 @@ func TestRestoreSnapshotThenRevokeSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	var live int
+	if err := store.DB().QueryRow("SELECT count(*) FROM sessions WHERE revoked_at IS NULL").Scan(&live); err != nil || live != 0 {
+		t.Fatal("offline revoke left live rows", err)
+	}
 	s = open()
 	f.call(s, "GET", "/api/auth/me", web, "", 401)
 	f.call(s, "GET", "/api/auth/me", ios, "", 401)

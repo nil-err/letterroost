@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"database/sql"
 	"encoding/base64"
 	"html/template"
 	"net/http"
@@ -65,7 +66,11 @@ func (s *Server) securityPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
 	v := securityView{User: s.cfg.AdminUser}
-	claims, err := s.sessions.AuthenticateRequest(r)
+	if r.Method == "POST" {
+		s.writes.Lock()
+		defer s.writes.Unlock()
+	}
+	claims, err := s.authenticate(r)
 	if err != nil {
 		if r.Method == "GET" {
 			w.Header().Set("Location", "../../")
@@ -87,7 +92,7 @@ func (s *Server) securityPage(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 403, "invalid form")
 			return
 		}
-		status = s.updateFactor(r.PostForm, claims, &v)
+		status = s.updateFactor(r, r.PostForm, claims, &v)
 		if v.Done {
 			s.sessions.ClearCookie(w, r)
 		}
@@ -99,7 +104,7 @@ func (s *Server) securityPage(w http.ResponseWriter, r *http.Request) {
 	_ = securityTemplate.Execute(w, v)
 }
 
-func (s *Server) updateFactor(form url.Values, c *auth.SessionClaims, v *securityView) int {
+func (s *Server) updateFactor(r *http.Request, form url.Values, c *session, v *securityView) int {
 	a := s.factor
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -151,11 +156,15 @@ func (s *Server) updateFactor(form url.Values, c *auth.SessionClaims, v *securit
 		}
 		v.QR = template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(code.PNG()))
 		v.ID, v.Secret = p.id, p.secret
+		p.secret, err = a.cipher.EncryptBound([]byte(p.secret), []byte(p.id))
+		if err != nil {
+			return unavailable()
+		}
 		a.pending = p
 		return 200
 	case "confirm", "cancel":
 		p := a.pending
-		if p == nil || p.session != c.Nonce || p.epoch != f.Epoch || p.id != form.Get("id") {
+		if p == nil || p.api || p.session != c.Nonce || p.epoch != f.Epoch || p.id != form.Get("id") {
 			return fail(409, "本次绑定已失效，请重新开始。")
 		}
 		if action == "cancel" {
@@ -163,17 +172,26 @@ func (s *Server) updateFactor(form url.Values, c *auth.SessionClaims, v *securit
 			v.Message = "已取消，原设置未变。"
 			return 200
 		}
-		step, ok := auth.MatchTOTP(p.secret, form.Get("new_code"), s.now())
+		secret, err := a.cipher.DecryptBound(p.secret, []byte(p.id))
+		if err != nil {
+			return unavailable()
+		}
+		step, ok := auth.MatchTOTP(string(secret), form.Get("new_code"), s.now())
 		if !ok {
 			a.attempts.RecordFailure("settings")
 			v.ID = p.id
 			return fail(400, "新动态码错误，请核对后重试，或取消后重新扫码。")
 		}
-		f.Epoch, f.Secret, f.LastStep = randomBase32(), p.secret, step
-		if err := a.save(f); err != nil {
+		if err := s.changeFactor(r, c, "", func(f *factorState, tx *sql.Tx) error {
+			now := s.now().UTC()
+			f.Secret, f.LastStep, f.ConfirmedAt = string(secret), step, &now
+			_, err := s.replaceRecovery(tx, false)
+			return err
+		}); err != nil {
 			return unavailable()
 		}
 		a.pending = nil
+		s.audit(r, c, "totp_enable", "")
 		v.Done, v.Enabled = true, true
 		return 200
 	default:

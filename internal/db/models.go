@@ -475,6 +475,7 @@ type SearchFilter struct {
 	LegacyTempOnly    bool
 	ExcludeLegacyTemp bool
 	HasAttachment     bool
+	UnreadOnly        bool
 	Month             string // YYYY-MM UTC month filter
 	After             *time.Time
 	Before            *time.Time

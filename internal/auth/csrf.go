@@ -17,6 +17,26 @@ func CSRFMiddleware(allowedBaseURLs ...string) func(http.Handler) http.Handler {
 // CSRFMiddlewareWithProxies is like CSRFMiddleware and additionally honors X-Forwarded-Host /
 // X-Forwarded-Proto from the explicitly configured trustedProxies (in addition to loopback peers).
 func CSRFMiddlewareWithProxies(trustedProxies []netip.Prefix, allowedBaseURLs ...string) func(http.Handler) http.Handler {
+	check := NewCSRFCheck(trustedProxies, allowedBaseURLs...)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet, http.MethodHead, http.MethodOptions:
+			default:
+				if !check(r) {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"error":"csrf validation failed"}`))
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// NewCSRFCheck shares the origin policy with handlers that negotiate error formats.
+func NewCSRFCheck(trustedProxies []netip.Prefix, allowedBaseURLs ...string) func(*http.Request) bool {
 	extraOrigins := make(map[string]struct{}, len(allowedBaseURLs))
 	for _, raw := range allowedBaseURLs {
 		if origin := normalizeOrigin(raw); origin != "" {
@@ -25,23 +45,7 @@ func CSRFMiddlewareWithProxies(trustedProxies []netip.Prefix, allowedBaseURLs ..
 	}
 	proxies := append([]netip.Prefix(nil), trustedProxies...)
 
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.Method {
-			case http.MethodGet, http.MethodHead, http.MethodOptions:
-				next.ServeHTTP(w, r)
-				return
-			}
-
-			if !CheckCSRFWithProxies(r, extraOrigins, proxies) {
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"error":"csrf validation failed"}`))
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
+	return func(r *http.Request) bool { return CheckCSRFWithProxies(r, extraOrigins, proxies) }
 }
 
 // CheckCSRF evaluates Origin, Referer, Sec-Fetch-Site, and Content-Type for a write request.

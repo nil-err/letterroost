@@ -899,6 +899,7 @@ func TestWave2AccountTestConnectionAndOAuthReadiness(t *testing.T) {
 		if resp.StatusCode != 200 {
 			t.Fatalf("login status=%d", resp.StatusCode)
 		}
+		requireTestReauth(t, client, ts.URL, "pass123456")
 		return client
 	}()
 

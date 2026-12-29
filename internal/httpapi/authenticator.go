@@ -46,9 +46,10 @@ type authenticator struct {
 }
 
 type factorState struct {
-	Epoch    string
-	Secret   string
-	LastStep int64
+	ConfirmedAt *time.Time `json:",omitempty"`
+	Epoch       string
+	Secret      string
+	LastStep    int64
 	// PasswordFingerprint is an HMAC of the configured password hash under a
 	// key derived from the master key. It reveals nothing about the password
 	// and changes whenever MAILHUB_ADMIN_PASSWORD_HASH changes.
@@ -66,6 +67,7 @@ func (a *authenticator) passwordFingerprint(passwordHash string) string {
 }
 
 type enrollment struct {
+	api                        bool
 	session, epoch, id, secret string
 	expires                    time.Time
 }
@@ -125,9 +127,22 @@ func (s *Server) initAuthenticator() error {
 		f.PasswordFingerprint, f.Epoch = fingerprint, randomBase32()
 		passwordChanged = true
 	}
-	if err := a.save(f); err != nil {
+	if err := s.store.WithTx(context.Background(), func(tx *sql.Tx) error {
+		if err := a.saveTo(tx, f); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL AND epoch!=?", db.FormatTime(s.now()), f.Epoch)
+		if err != nil {
+			return err
+		}
+		if passwordChanged {
+			_, err = tx.Exec("INSERT INTO auth_audit_logs(id,occurred_at,actor_kind,event,outcome) VALUES(?,?,'system','password_change','ok')", randomBase32(), db.FormatTime(s.now()))
+		}
+		return err
+	}); err != nil {
 		return err
 	}
+	a.publishEpoch(f.Epoch)
 	if passwordChanged {
 		s.logger.Warn("administrator password changed; all previous sessions revoked")
 	}
@@ -139,14 +154,15 @@ func (s *Server) initAuthenticator() error {
 		return errFactor
 	}
 	s.sessions = s.sessions.WithValidation(func(c *auth.SessionClaims) bool {
-		if c.Username != s.cfg.AdminUser {
+		if c.Username != s.cfg.AdminUser || c.Nonce == "" {
 			return false
 		}
-		epoch, err := a.currentEpochCached()
+		state, err := a.read()
+		epoch := state.Epoch
 		if err != nil || c.Epoch != epoch {
 			return false
 		}
-		revoked, err := a.isRevokedCached(c.Nonce)
+		revoked, err := db.IsSessionRevoked(context.Background(), a.db, c.Nonce)
 		return err == nil && !revoked
 	})
 	return nil
@@ -251,8 +267,12 @@ func (a *authenticator) isRevokedCached(jti string) (bool, error) {
 }
 
 func (a *authenticator) read() (factorState, error) {
+	return a.readFrom(a.db)
+}
+
+func (a *authenticator) readFrom(q db.DBTX) (factorState, error) {
 	var f factorState
-	if err := a.db.QueryRow("SELECT sealed FROM web_authenticator WHERE id=1").Scan(&f.sealed); err != nil {
+	if err := q.QueryRowContext(context.Background(), "SELECT sealed FROM web_authenticator WHERE id=1").Scan(&f.sealed); err != nil {
 		return f, errFactor
 	}
 	data, err := a.cipher.DecryptBound(f.sealed, a.purpose)
@@ -270,6 +290,14 @@ func (a *authenticator) read() (factorState, error) {
 // Compare the exact authenticated snapshot to prevent concurrent stale writes,
 // including duplicate counter consumption across server processes.
 func (a *authenticator) save(f factorState) error {
+	if err := a.saveTo(a.db, f); err != nil {
+		return err
+	}
+	a.publishEpoch(f.Epoch)
+	return nil
+}
+
+func (a *authenticator) saveTo(q db.DBTX, f factorState) error {
 	data, err := json.Marshal(f)
 	if err != nil {
 		return errFactor
@@ -278,19 +306,22 @@ func (a *authenticator) save(f factorState) error {
 	if err != nil {
 		return errFactor
 	}
-	result, err := a.db.Exec("UPDATE web_authenticator SET sealed=? WHERE id=1 AND sealed=?", sealed, f.sealed)
+	result, err := q.ExecContext(context.Background(), "UPDATE web_authenticator SET sealed=? WHERE id=1 AND sealed=?", sealed, f.sealed)
 	if err != nil {
 		return errFactor
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return errFactor
 	}
+	return nil
+}
+
+func (a *authenticator) publishEpoch(epoch string) {
 	a.cacheMu.Lock()
 	a.epochGen++
-	a.cachedEpoch = f.Epoch
+	a.cachedEpoch = epoch
 	a.cachedEpochAt = a.now()
 	a.cacheMu.Unlock()
-	return nil
 }
 
 func (s *Server) currentFactor() (factorState, error) {

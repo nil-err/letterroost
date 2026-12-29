@@ -69,7 +69,7 @@ func (s *Server) authenticateIntegrationPAT(w http.ResponseWriter, r *http.Reque
 	tc, ok := s.mcpServer.AuthenticatePAT(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="letterroost-integration"`)
-		writeError(w, http.StatusUnauthorized, "unauthorized: valid Bearer mh_pat_* token required")
+		writeError(w, http.StatusUnauthorized, "unauthorized: valid Bearer PAT required")
 		return nil, false
 	}
 	return tc, true

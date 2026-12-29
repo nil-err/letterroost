@@ -681,13 +681,20 @@ func TestMCPSendDraftTripleSafetyGatesAndAudit(t *testing.T) {
 	if err := db.SetDraftApproval(ctx, h.store.DB(), workDraftID, HashToken("forged"), "any", h.clock.Now().Add(time.Hour), h.clock.Now()); err != nil {
 		t.Fatalf("SetDraftApproval forged: %v", err)
 	}
-	isErr, sendWork := h.callTool(t, sendPAT, "send_draft", map[string]any{
-		"draft_id":        workDraftID,
-		"approval_token":  "forged",
-		"idempotency_key": "work-send-1",
-	})
-	if !isErr || sendWork["code"] != "work_account_mcp_send_blocked" {
-		t.Fatalf("WorkMail work account hard lock failed: isErr=%v res=%v", isErr, sendWork)
+	legacy, old := h.issuePAT(t, "Legacy", AllScopes, nil, 2, 5, 2, nil)
+	legacy = LegacyPATPrefix + strings.TrimPrefix(legacy, PATPrefix)
+	if _, err := h.store.DB().Exec("UPDATE mcp_tokens SET token_hash=?,token_prefix='' WHERE id=?", HashToken(legacy), old.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, credential := range []string{sendPAT, legacy} {
+		isErr, sendWork := h.callTool(t, credential, "send_draft", map[string]any{
+			"draft_id":        workDraftID,
+			"approval_token":  "forged",
+			"idempotency_key": "work-send-1",
+		})
+		if !isErr || sendWork["code"] != "work_account_mcp_send_blocked" {
+			t.Fatalf("WorkMail work account hard lock failed: isErr=%v res=%v", isErr, sendWork)
+		}
 	}
 	if len(h.smtpDialer.sends) != 0 {
 		t.Fatalf("SMTP must NEVER be called for blocked work account, got %d sends", len(h.smtpDialer.sends))

@@ -156,7 +156,15 @@ func newAuthedClient(t *testing.T, h *testAPIHarness) *http.Client {
 		raw, _ := io.ReadAll(resp.Body)
 		t.Fatalf("expected 200 login, got %d: %s", resp.StatusCode, string(raw))
 	}
+	requireTestReauth(t, client, h.server.URL, h.password)
 	return client
+}
+func requireTestReauth(t *testing.T, client *http.Client, base, password string) {
+	t.Helper()
+	resp, raw := doJSON(t, client, http.MethodPost, base+"/api/auth/reauth", map[string]string{"password": password}, base)
+	if resp.StatusCode != 200 {
+		t.Fatalf("reauth: %d %s", resp.StatusCode, raw)
+	}
 }
 
 func doJSON(t *testing.T, client *http.Client, method, endpoint string, payload any, origin string, ifMatch ...string) (*http.Response, []byte) {
