@@ -1,9 +1,15 @@
 name: LetterRoost
 options:
   minimumXcodeGenVersion: "2.38.0"
+  postGenCommand: mkdir -p LetterRoost.xcodeproj/project.xcworkspace/xcshareddata/swiftpm && cp Package.resolved LetterRoost.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
   deploymentTarget:
     iOS: "17.0"
     macOS: "14.0"
+
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: "2.11.1"
 
 settings:
   base:
@@ -40,6 +46,7 @@ targets:
         CFBundleDisplayName: LetterRoost
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         NSFaceIDUsageDescription: "用于解锁 LetterRoost 应用锁及确认敏感安全操作。"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
@@ -67,10 +74,18 @@ targets:
       - path: Resources/Assets.xcassets
     entitlements:
       path: Resources/macOS.entitlements
+    dependencies:
+      - package: Sparkle
+        product: Sparkle
     settings:
       base:
         PRODUCT_NAME: LetterRoost
         COMBINE_HIDPI_IMAGES: "YES"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+        ENABLE_HARDENED_RUNTIME: "YES"
+        ENABLE_APP_SANDBOX: "NO"
+        LETTERROOST_SU_FEED_URL: ""
+        LETTERROOST_SU_PUBLIC_ED_KEY: ""
     info:
       path: Resources/macOS-Info.plist
       properties:
@@ -78,6 +93,10 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSApplicationCategoryType: public.app-category.productivity
+        SUFeedURL: "$(LETTERROOST_SU_FEED_URL)"
+        SUPublicEDKey: "$(LETTERROOST_SU_PUBLIC_ED_KEY)"
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
         CFBundleURLTypes:
           - CFBundleURLName: letterroost-ios
             CFBundleURLSchemes: [letterroost-ios]

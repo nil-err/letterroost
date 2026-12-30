@@ -368,4 +368,33 @@ final class CorePoliciesTests: XCTestCase {
         XCTAssertEqual(MailDateFormatting.listDate(earlierSameYear, now: now, calendar: cal), "5月4日")
         XCTAssertEqual(MailDateFormatting.listDate(priorYear, now: now, calendar: cal), "2025/11/2")
     }
+
+    // MARK: - Sparkle 2 Configuration Validation
+
+    func testSparkleUpdateConfigurationValidation() {
+        let validKey = Data(repeating: 0x42, count: 32).base64EncodedString()
+        let shortKey = Data(repeating: 0x42, count: 16).base64EncodedString()
+
+        let valid = SparkleUpdateConfiguration.validate(
+            feedURLString: "  https://updates.letterroost.test/releases/appcast.xml  ",
+            publicEDKeyString: " \(validKey) "
+        )
+        XCTAssertEqual(valid?.feedURL.absoluteString, "https://updates.letterroost.test/releases/appcast.xml")
+        XCTAssertEqual(valid?.publicEDKey, validKey)
+
+        // Community / unconfigured builds leave both empty or unexpanded -> nil (updater stays disabled)
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: nil, publicEDKeyString: nil))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "", publicEDKeyString: validKey))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "$(LETTERROOST_SU_FEED_URL)", publicEDKeyString: validKey))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "https://updates.letterroost.test/appcast.xml", publicEDKeyString: "$(LETTERROOST_SU_PUBLIC_ED_KEY)"))
+
+        // Reject insecure HTTP, userinfo, placeholder hosts, and malformed/wrong-length Ed25519 keys
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "http://updates.letterroost.test/appcast.xml", publicEDKeyString: validKey))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "https://user:pass@updates.letterroost.test/appcast.xml", publicEDKeyString: validKey))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "https://example.com/releases/appcast.xml", publicEDKeyString: validKey))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "https://releases.example.org/appcast.xml", publicEDKeyString: validKey))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "https://updates.invalid/appcast.xml", publicEDKeyString: validKey))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "https://updates.letterroost.test/appcast.xml", publicEDKeyString: shortKey))
+        XCTAssertNil(SparkleUpdateConfiguration.validate(feedURLString: "https://updates.letterroost.test/appcast.xml", publicEDKeyString: "not-valid-base64!!!"))
+    }
 }
