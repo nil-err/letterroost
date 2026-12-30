@@ -13,6 +13,7 @@ THIRD_PARTY.md
 api/openapi.yaml
 apple/.gitignore
 apple/LICENSE
+apple/Package.resolved
 apple/README.md
 apple/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
 apple/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
@@ -35,6 +36,7 @@ apple/Sources/Core/RecipientParser.swift
 apple/Sources/Core/SessionCoordinator.swift
 apple/Sources/Core/SessionModels.swift
 apple/Sources/Core/SiteURL.swift
+apple/Sources/Core/SparkleUpdatePolicy.swift
 apple/Sources/Shared/App/LetterRoostApp.swift
 apple/Sources/Shared/Auth/LoginView.swift
 apple/Sources/Shared/Auth/ReauthSheet.swift
@@ -58,11 +60,13 @@ apple/Sources/iOS/iOSRootView.swift
 apple/Sources/macOS/HTMLWebView+macOS.swift
 apple/Sources/macOS/MacRootView.swift
 apple/Sources/macOS/MailboxSidebarView.swift
+apple/Sources/macOS/SparkleUpdaterController.swift
 apple/Tests/CoreTests/AuditFixRegressionTests.swift
 apple/Tests/CoreTests/CorePoliciesTests.swift
 apple/Tests/CoreTests/RedTeamC1SessionTests.swift
 apple/Tools/icon.py
 apple/project.yml
+apple/release.sh
 ci/build.sh
 ci/image.py
 ci/smoke.py

@@ -204,6 +204,9 @@ struct LetterRoostApp: App {
     @State private var securityCoordinator: AppSecurityCoordinator
     @State private var commandRouter = MacCommandRouter()
     @State private var composeWindows = ComposeWindowManager()
+    #if os(macOS)
+    @State private var updater = SparkleUpdaterController()
+    #endif
 
     @Environment(\.scenePhase) private var scenePhase
 
@@ -341,6 +344,18 @@ struct LetterRoostApp: App {
     #if os(macOS)
     @CommandsBuilder
     private var macCommands: some Commands {
+        CommandGroup(after: .appInfo) {
+            if updater.isConfigured {
+                Button("检查更新…") {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updater.canCheckForUpdates)
+            } else {
+                Button("检查更新…（当前构建未配置更新源）") {}
+                    .disabled(true)
+            }
+        }
+
         CommandGroup(replacing: .newItem) {
             Button("新建邮件") {
                 commandRouter.onComposeNew?()
